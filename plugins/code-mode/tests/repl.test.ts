@@ -1130,3 +1130,89 @@ test("guide.ts, for a launcher's system prompt, takes the backgroundAfterSeconds
   expect(off).toContain("A call waits for its script to end, however long it runs.");
   expect(off).not.toContain("repl({ wait");
 });
+
+// A script's own running time (issue 54): the drive loop cancels a script past `timeout`, not counting its host calls.
+
+/** A script that never ends: it awaits a promise nobody settles. */
+const forever = { at: 1e12, events: [{ status: "done", output: "", value: "never" }] };
+const overTime = (s: number) => `Error: the script ran longer than ${s} s (time in tool calls not counted)`;
+
+test("a script past its timeout is cancelled", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { forever });
+  let returned = false;
+  const r = call($, { code: "forever", timeout: 5 }).then((x: any) => ((returned = true), x));
+  await k.advance(4999);
+  expect(returned).toBe(false);
+  await k.advance(1);
+  expect(returned).toBe(true);
+  expect((await r).isError).toBe(true);
+  expect(String((await r).result)).toBe(overTime(5));
+  expect(k.posts.find(p => p.path === "/cancel")?.body).toMatchObject({ cell: "k1" });
+});
+
+test("time in host calls doesn't count towards the timeout", SLOW, async ($, on) => {
+  let release!: () => void;
+  on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => (release = r)), { result: { stdout: "ok" } as never, text: "ok" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "npm test" } } };
+  // 1 s of its own, a 10 s test run, then it waits forever: its own clock runs out 4 s after the test run.
+  const k = await startTimed($, on, { tests: { at: 1000, events: [bash] } });
+  k.after(11_000, () => release());
+  let returned = false;
+  const r = call($, { code: "tests", timeout: 5 }).then((x: any) => ((returned = true), x));
+  await k.advance(14_999);
+  expect(returned).toBe(false);
+  expect(k.paths()).not.toContain("/cancel");
+  expect(k.paths()).toContain("/resume");
+  await k.advance(1);
+  expect(String((await r).result)).toBe(`${overTime(5)}\nTool calls at the stop:\n- Bash npm test: finished`);
+});
+
+test("a background script's timeout counts from its start and arrives as its failed result", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { forever });
+  const r = call($, { code: "forever", timeout: 40 });
+  await k.advance(30_000);
+  expect(String((await r).result)).toMatch(/^#1 is still running/);
+  await k.advance(9999);
+  expect(k.submits).toEqual([]);
+  await k.advance(1);
+  expect(k.submits).toEqual([`#1 failed (a repl script in the background):\n${overTime(40)}`]);
+  expect(k.posts.find(p => p.path === "/cancel")?.body).toMatchObject({ cell: "k1" });
+});
+
+test("scriptTimeoutSeconds sets the default timeout; a call's own timeout, 0 for none, overrides it", { ...SLOW, options: { scriptTimeoutSeconds: 5 } }, async ($, on) => {
+  const k = await startTimed($, on, { forever, quick: ends(20_000, "20") });
+  const r = call($, { code: "forever" });
+  await k.advance(5000);
+  expect(String((await r).result)).toBe(overTime(5));
+  const longer = call($, { code: "forever", timeout: 8 });
+  await k.advance(8000);
+  expect(String((await longer).result)).toBe(overTime(8));
+  const none = call($, { code: "quick", timeout: 0 });
+  await k.advance(20_000);
+  expect(String((await none).result)).toBe("=> 20");
+});
+
+test("timeout is a number of seconds that goes with code; null counts as absent", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { quick: ends(0, "1") });
+  for (const [input, says] of [[{ code: "quick", timeout: -1 }, "timeout is a number of seconds"], [{ code: "quick", timeout: "5" }, "timeout is a number of seconds"], [{ wait: 1, timeout: 5 }, "timeout goes with code"], [{ timeout: 5 }, "timeout goes with code"]] as const) {
+    const r = await call($, input);
+    expect(r.isError).toBe(true);
+    expect(String(r.result)).toContain(says);
+  }
+  expect(k.paths()).not.toContain("/run");
+  const r = call($, { code: "quick", timeout: null });
+  await k.advance(1);
+  expect(String((await r).result)).toBe("=> 1");
+});
+
+test("the schema and the guide describe timeout", async ($, on) => {
+  const registered: any[] = [];
+  await start($, on, () => ({ status: "done", output: "" }), registered);
+  expect(registered[0].inputSchema.properties.timeout).toMatchObject({ type: "number" });
+  expect(registered[0].inputSchema.properties.timeout.description).toContain("seconds");
+  const d = section("preferred");
+  for (const t of ["`timeout`", "own running time", "tool calls", "doesn't count"]) expect(d).toContain(t);
+  expect(d).not.toContain("Without `timeout`");
+  expect(section("preferred", "shared", 30, 120)).toContain("Without `timeout`, a script stops after 120 s");
+  expect(systemGuide(["preferred", "30", "120"])).toBe(section("preferred", "shared", 30, 120));
+});
