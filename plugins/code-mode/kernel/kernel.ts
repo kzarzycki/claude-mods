@@ -6,7 +6,7 @@
 // answers with /resume. Every host call therefore goes through Claude Code's permissions and hooks.
 //
 //   POST /run     { code, cwd?, waitMs? }         -> Event & { cell }  (start a script; cell names it)
-//   POST /resume  { callId, ok, value?, error? }  -> Event   (answer a call, then that script's next event)
+//   POST /resume  { callId, ok, value?, error?, cell?, waitMs? } -> Event (answer a call, then that script's next event)
 //   POST /answer  { callId, ok, value?, error? }  -> { ok }  (answer a call without waiting)
 //   POST /next    { cell, waitMs? }               -> Event   (that script's next event)
 //   POST /sleep   { ms }                          -> { ok }  (answers after ms: a timer the mod's hook budget doesn't count)
@@ -620,7 +620,7 @@ Bun.serve({
       return nextOf(start(code, cwd ?? process.cwd()), waitMs);
     }
     if (req.method === "POST" && (url.pathname === "/resume" || url.pathname === "/answer")) {
-      const { callId, ok, value, error, cell } = (await req.json()) as { callId: string; ok: boolean; value?: unknown; error?: string; cell?: string };
+      const { callId, ok, value, error, cell, waitMs } = (await req.json()) as { callId: string; ok: boolean; value?: unknown; error?: string; cell?: string; waitMs?: number };
       // An answer to a call of an earlier kernel: /answer drops it, /resume says its script is gone.
       if (!mine(String(callId))) {
         if (url.pathname === "/answer") return json({ ok: true, dropped: "from an earlier kernel" });
@@ -630,7 +630,7 @@ Bun.serve({
       if (!p && cancelled.delete(callId)) {
         if (url.pathname === "/answer") return json({ ok: true });
         const c = cells.get(cell ?? "");
-        return c ? nextOf(c) : missing(String(cell));
+        return c ? nextOf(c, waitMs) : missing(String(cell));
       }
       if (!p) return json({ status: "error", output: "", error: `no pending call ${callId}` }, 404);
       pending.delete(callId);
@@ -639,7 +639,7 @@ Bun.serve({
       // Let the script run on the answer until it blocks again (a rejection may end it), so a call it
       // queued before that is not handed out to run after the script is gone.
       await new Promise(r => setImmediate(r));
-      return nextOf(p.cell);
+      return nextOf(p.cell, waitMs);
     }
     if (req.method === "POST" && url.pathname === "/next") {
       const { cell, waitMs } = (await req.json().catch(() => ({}))) as { cell?: string; waitMs?: number };

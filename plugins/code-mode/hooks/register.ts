@@ -435,7 +435,7 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
         if (spawned.deny !== undefined || !spawned.agentId) throw new Error(spawned.deny ?? "no agent id");
         agentId = spawned.agentId;
       } catch (err) {
-        ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}` });
+        ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}`, waitMs: await waitMs() });
         continue;
       }
       agentCalls.set(agentId, { callId, schema: payload.schema, at });
@@ -456,8 +456,9 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     for (let l = await left(); l !== undefined && l > 0 && !settled; l = await left()) {
       await Promise.race([answer.catch(() => {}), post($, "/sleep", { ms: Math.min(KERNEL_WAIT_MS, l) }, at).catch(() => $.clock.sleep(Math.min(1000, l)))]);
     }
-    if (!settled) await due();
-    ev = await reply("/resume", { callId, ...(await answer) });
+    // Past the threshold, even when the answer landed in the same tick: the receipt doesn't wait for the next event.
+    await due();
+    ev = await reply("/resume", { callId, ...(await answer), waitMs: await waitMs() });
   }
   // A script that ended while the interrupt was on its way still reports the interrupt, not its value.
   return run.signal?.aborted ? interrupted : ev;

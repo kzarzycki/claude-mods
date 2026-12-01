@@ -341,7 +341,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
     else if (path === "/resume") {
       const c = cells.get(body.cell);
       if (c?.rest.length) push(body.cell, c.rest.shift()!);
-      reply = await next(body.cell);
+      reply = await next(body.cell, body.waitMs);
     } else if (path === "/sleep") reply = await new Promise(r => after(body.ms, () => r({ ok: true })));
     else if (path === "/cancel" && cells.has(body.cell)) {
       push(body.cell, { status: "error", output: "", error: body.why });
@@ -369,7 +369,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
     t = target;
     await settle();
   };
-  return { posts, submits, advance, settle, state, paths: () => posts.map(p => p.path) };
+  return { posts, submits, advance, settle, state, after, paths: () => posts.map(p => p.path) };
 }
 
 const call = ($: any, input: object) => $.tool.call({ tool: "mcp__code-mode__repl", ...input });
@@ -428,6 +428,32 @@ test("a host call in flight at the threshold doesn't hold the receipt back", SLO
   expect(k.paths()).toContain("/resume");
   expect(k.submits.length).toBe(1);
   expect(k.submits[0]).toContain("=> built");
+});
+
+test("a quick host call before the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  const read = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: {} } };
+  // The script reads at 25 s, then waits in the kernel (a raw fetch, say) and never ends.
+  const k = await startTimed($, on, { reads: { at: 25_000, events: [read] } });
+  let returned = false;
+  const r = call($, { code: "reads" }).then((x: any) => ((returned = true), x));
+  await k.advance(30_000);
+  expect(returned).toBe(true);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  // /resume waited only the 5 s left to the threshold.
+  expect(k.posts.find(p => p.path === "/resume")!.body.waitMs).toBe(5000);
+});
+
+test("a host call whose answer lands in the same tick as the threshold: the call detaches before the answer goes in", SLOW, async ($, on) => {
+  let release!: () => void;
+  on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => (release = r)), { result: "y" as never, text: "y" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
+  const k = await startTimed($, on, { builds: { at: 1000, events: [bash] } });
+  k.after(30_000, () => release());
+  const r = call($, { code: "builds" });
+  await k.advance(30_000);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  expect(k.posts.find(p => p.path === "/resume")!.body.waitMs).toBeUndefined();
 });
 
 test("a finished background script's result is submitted once, in the foreground shape", SLOW, async ($, on) => {

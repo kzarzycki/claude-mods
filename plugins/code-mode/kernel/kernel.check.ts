@@ -165,10 +165,15 @@ try {
   const nw3 = await timed("/next", { cell: nw1.r.cell, waitMs: 60_000 });
   const sl = await timed("/sleep", { ms: 120 });
   await post("/cancel", { cell: nw1.r.cell });
-  check("next waits waitMs; sleep waits ms",
+  // /resume too: a script that waits in the kernel after a host call answers "wait" at the waitMs.
+  const rw0 = await post("/run", { code: "await tools.Read({})\nawait sleep(5000)\n'late'", cwd: dir });
+  const rw = await timed("/resume", { callId: rw0.callId, ok: true, value: {}, cell: rw0.cell, waitMs: 50 });
+  await post("/cancel", { cell: rw0.cell });
+  check("next and resume wait waitMs; sleep waits ms",
     nw1.r.status === "wait" && nw1.ms >= 45 && nw1.ms < WAIT_MS && nw2.r.status === "wait" && nw2.ms >= 75 && nw2.ms < WAIT_MS
-      && nw3.r.status === "wait" && nw3.ms < WAIT_MS * 2 && sl.r.ok === true && sl.ms >= 115 && sl.ms < WAIT_MS,
-    { nw1, nw2, nw3, sl });
+      && nw3.r.status === "wait" && nw3.ms < WAIT_MS * 2 && sl.r.ok === true && sl.ms >= 115 && sl.ms < WAIT_MS
+      && rw0.status === "call" && rw.r.status === "wait" && rw.ms >= 45 && rw.ms < WAIT_MS,
+    { nw1, nw2, nw3, sl, rw0, rw });
 
   const big = await run("'x'.repeat(30000) + 'END'");
   check("a long value keeps head and tail", big.value.length < 21000 && big.value.endsWith("END") && big.value.includes("cut from the middle"), big.value.length);
