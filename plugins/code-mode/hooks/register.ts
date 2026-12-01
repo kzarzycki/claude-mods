@@ -613,6 +613,9 @@ export const register: Register = (on, options) => {
   on("tool.call", { tool: TOOL_ID }, async ($, e, next) => {
     const input = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown };
     if ([input.code, input.wait, input.cancel].filter(v => v !== undefined).length > 1) return { isError: true, result: "give one of code, wait or cancel per call" };
+    // A field the call's kind would ignore is refused, so the model doesn't take it as done.
+    if (input.reset !== undefined && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
+    if (input.seconds !== undefined && input.wait === undefined) return { isError: true, result: "seconds goes with wait" };
     if (input.wait !== undefined || input.cancel !== undefined) {
       const n = Number(input.wait ?? input.cancel);
       const job = jobs.get(n);

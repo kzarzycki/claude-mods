@@ -525,14 +525,22 @@ test("wait returns the result and the message is not sent twice", SLOW, async ($
   expect(still.isError).toBeUndefined();
 });
 
-test("a call with more than one of code, wait and cancel is refused", SLOW, async ($, on) => {
-  await startTimed($, on, {});
+test("a call with more than one of code, wait and cancel, or a field its kind ignores, is refused", SLOW, async ($, on) => {
+  const k = await startTimed($, on, {});
   for (const input of [{ code: "1", wait: 1 }, { wait: 1, cancel: 1 }, { code: "1", cancel: 1 }]) {
     const r = await call($, input);
     expect(r.isError).toBe(true);
     expect(String(r.result)).toContain("one of code, wait or cancel");
   }
   expect(String((await call($, {})).result)).toContain("code, wait or cancel is required");
+  // Fields that would be ignored are refused too, so the model doesn't think they took effect.
+  for (const [input, says] of [[{ reset: true, wait: 1 }, "reset goes with code or alone"], [{ reset: true, cancel: 1 }, "reset goes with code or alone"], [{ code: "1", seconds: 5 }, "seconds goes with wait"], [{ seconds: 5 }, "seconds goes with wait"]] as const) {
+    const r = await call($, input);
+    expect(r.isError).toBe(true);
+    expect(String(r.result)).toContain(says);
+  }
+  expect(k.paths()).not.toContain("/run");
+  expect(k.paths()).not.toContain("/reset");
 });
 
 test("cancel stops a background script", SLOW, async ($, on) => {
