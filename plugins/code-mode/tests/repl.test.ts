@@ -232,12 +232,13 @@ test("a script that fails lists what its calls did: finished, failed and denied"
     { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.ts" } } },
     { status: "call", callId: "c2", kind: "tool", payload: { tool: "Bash", args: { command: `make ${"x".repeat(100)}\n  && make test` } } },
     { status: "call", callId: "c3", kind: "tool", payload: { tool: "Write", args: { file_path: "/repo/b.ts", content: "x" } } },
+    { status: "call", callId: "c4", kind: "tool", payload: { tool: "Bash", args: { command: "git push\n  && echo done" } } },
     { status: "error", output: "", error: "Error: boom" },
   ];
   await start($, on, path => (path === "/sleep" ? { ok: true } : events.shift()!));
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" });
   expect(r.isError).toBe(true);
-  expect(String(r.result)).toBe(`Error: Error: boom\nTool calls at the stop:\n- Read /repo/a.ts: finished\n- Bash make ${"x".repeat(74)}…: failed\n- Write /repo/b.ts: denied: no writes here`);
+  expect(String(r.result)).toBe(`Error: Error: boom\nTool calls at the stop:\n- Read /repo/a.ts: finished\n- Bash make ${"x".repeat(74)}…: failed\n- Write /repo/b.ts: denied: no writes here\n- Bash git push: failed`);
 });
 
 test("a stopped script lists its first 20 calls and counts the rest, refusals past them too", { options: { maxCalls: 25 } }, async ($, on) => {
