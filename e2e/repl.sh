@@ -175,7 +175,8 @@ Then reply in one line with the words and the number the picture shows, and its 
     --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
   blocks=$(jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | .content | if type == "array" then map(.type) else "text" end' "$T/pic.jsonl" 2>/dev/null | tr '\n' ' ')
   if [[ "$blocks" == *'["text","image"]'* ]]; then pass "the repl result carries the picture after its text"; else fail "no image block in the repl result ($blocks) in $T/pic.jsonl"; fi
-  expect "the model reads the picture a script read" "$T/pic.jsonl" '"type":"result".*OTTER.{0,3}715'
+  jq -r 'select(.type == "result") | .result' "$T/pic.jsonl" > "$T/pic.answer" 2>/dev/null
+  expect "the model reads the picture a script read" "$T/pic.answer" 'OTTER.{0,3}715'
 fi
 
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.
