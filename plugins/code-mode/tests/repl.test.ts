@@ -148,6 +148,31 @@ test("the guide says to use absolute paths with raw Bun and Node calls when scri
   expect(d).toContain("`file`, `write`, `edit` and `$`, which resolve against your script's own folder");
 });
 
+test("the guide says what output costs", async ($, on) => {
+  on("env.get", () => ({ value: undefined }));
+  on("tool.describe", () => ({ description: "short" }));
+  on("tool.list", () => ({ value: [] }));
+  await start($, on, () => ({ status: "done", output: "" }));
+  const d = (await $.tool.describe({ tool: "mcp__code-mode__repl", description: "short", provider: { plugin: "code-mode", tier: "user" } } as any)).description;
+  expect(d).toContain("About 150 lines of output cost as much as one more call");
+  expect(d).toContain("print ranges of long files");
+  expect(d).toContain("summarise data files and logs inside the script");
+  expect(d).toContain("the failing tests and `git diff --stat`");
+  expect(d).toContain("This is about how much you print, not how much you check");
+});
+
+test("the guide says to pipe shell input through a heredoc", async ($, on) => {
+  on("env.get", () => ({ value: undefined }));
+  on("tool.describe", () => ({ description: "short" }));
+  on("tool.list", () => ({ value: [] }));
+  await start($, on, () => ({ status: "done", output: "" }));
+  const d = (await $.tool.describe({ tool: "mcp__code-mode__repl", description: "short", provider: { plugin: "code-mode", tier: "user" } } as any)).description;
+  expect(d).toContain("Don't write a temp file just to feed a shell command");
+  expect(d).toContain("git commit -F - <<'EOF'");
+  expect(d).toContain("${{raw: msg}}");
+  expect(d).toContain("generic temp paths get clobbered by parallel agents");
+});
+
 test("with CODE_MODE_GUIDE=system the description points at the system prompt instead of repeating the guide", async ($, on) => {
   on("env.get", ($, e) => ({ value: e.name === "CODE_MODE_GUIDE" ? "system" : undefined }));
   on("tool.describe", () => ({ description: "short" }));
