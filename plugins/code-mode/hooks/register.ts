@@ -266,12 +266,12 @@ function startKernel($: EngineInterface, key: string): string {
   return keepRunning($, at);
 }
 
-/** Make sure a supervisor keeps the kernel at `at` running, unless it was stopped on purpose; returns `at`. */
+/** Make sure a supervisor keeps the kernel at `at` running (supervise starts none that was stopped on purpose); returns `at`. */
 function keepRunning($: EngineInterface, at: string): string {
-  if (!at || supervised.has(at) || stopped.has(at)) return at;
+  if (!at || supervised.has(at)) return at;
   supervised.add(at);
   void supervise($, kernels.get(at)!, session.cwd, at)
-    .catch(err => void lastStop.set(at, `its supervisor ended: ${String(err)}`))
+    .catch(err => $.ui.log(`code-mode kernel: its supervisor ended: ${String(err)}`, { to: "debug" }))
     .finally(() => supervised.delete(at));
   return at;
 }

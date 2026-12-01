@@ -374,15 +374,17 @@ const repl = (code: string, agentId?: string) => ({ tool: "mcp__code-mode__repl"
 const end = ($: any, agentId: string) => $.turn.complete({ agentId, reason: "answer", answer: "done" } as any);
 
 // ---- a kernel that exits ----
-// Each start of the kernel is the nth: "up" runs until the test ends and answers every request; any other
-// exits at once with its code or signal and output, after ranMs on the fake clock. Nothing answers until a
-// kernel is up. A test whose kernel keeps exiting ends the session, so its supervisor stops.
+// Each start of the kernel is the nth: "up" runs until the test ends and answers every request, "slow" runs
+// and never answers, "fails" can't be spawned; any other exits at once with its code or signal and output,
+// after ranMs on the fake clock. A socket answers only while its kernel is up. A test whose kernel keeps
+// exiting ends the session, so its supervisor stops.
 
-type Kernel = "up" | { code: number | null; signal?: string; output?: string; ranMs?: number };
+type Kernel = "up" | "slow" | "fails" | { code: number | null; signal?: string; output?: string; ranMs?: number };
 const tick = () => new Promise(r => setTimeout(r, 1));
 
 async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts: { start?: boolean; sleep?: (ms: number) => void } = {}) {
-  let t = 0, up = false;
+  let t = 0;
+  const up = new Set<string>();
   const k = { starts: [] as (readonly string[])[], sleeps: [] as number[] };
   on("session.id", () => ({ value: "session-one" }));
   on("tool.register", ($, e) => ({ value: { tool: `mcp__code-mode__${e.name}` } }));
@@ -396,8 +398,9 @@ async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts:
     }
     k.starts.push(e.argv);
     const how = kernel(k.starts.length);
-    if (how === "up") {
-      up = true;
+    if (how === "fails") throw new Error("spawn ENOENT");
+    if (how === "up" || how === "slow") {
+      if (how === "up") up.add(e.argv[2]!);
       await new Promise(() => {});
       return { value: { code: 0, signal: null } };
     }
@@ -413,7 +416,7 @@ async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts:
   on("clock.now", () => ({ value: t }));
   on("session.cwd", () => ({ value: "/repo" }));
   on("http.fetch", ($, e) => {
-    if (!up) throw new Error("connect ECONNREFUSED");
+    if (!up.has(String((e.init as any)?.socketPath))) throw new Error("connect ECONNREFUSED");
     const path = new URL(e.url).pathname;
     const reply = path === "/run" ? { status: "done", output: "", value: "1" } : { ok: true };
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
@@ -424,11 +427,13 @@ async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts:
 }
 
 test("a kernel that exits at once fails the call with why", async ($, on) => {
-  await startKernels($, on, () => ({ code: 137, output: "error: out of memory\n" }));
+  await startKernels($, on, () => ({ code: 137, output: `${"x".repeat(1000)}\nerror: out of memory\n` }));
   const r = await $.tool.call(repl("1"));
   await $.session.end({} as any);
   expect(r.isError).toBe(true);
   const text = String(r.result);
+  // The end of its output, not all of it.
+  expect(text.length).toBeLessThan(800);
   expect(text).toContain("exited with code 137");
   expect(text).toContain("error: out of memory");
   expect(text).toContain("/usr/bin/bun");
@@ -443,6 +448,26 @@ test("a kernel killed by a signal fails the call naming the signal", async ($, o
   expect(String(r.result)).not.toContain("output");
 });
 
+test("a kernel that can't be spawned fails the call saying so", async ($, on) => {
+  await startKernels($, on, () => "fails");
+  const r = await $.tool.call(repl("1"));
+  await $.session.end({} as any);
+  // The kit reports a throwing spawn hook as no implementation beneath it.
+  expect(String(r.result)).toContain("it failed to start: HooksError");
+});
+
+test("a kernel that runs but doesn't answer yet fails the call saying it may still be starting", async ($, on) => {
+  await startKernels($, on, () => "slow");
+  const r = await $.tool.call(repl("1"));
+  expect(String(r.result)).toContain("may still be starting");
+});
+
+test("the configured bun runs the kernel", { options: { bun: "/opt/bun/bin/bun" } }, async ($, on) => {
+  const k = await startKernels($, on, () => "up");
+  expect((await $.tool.call(repl("1"))).isError).toBeUndefined();
+  expect(k.starts[0]![0]).toBe("/opt/bun/bin/bun");
+});
+
 test("a kernel that starts after many quick exits answers", SLOW, async ($, on) => {
   const k = await startKernels($, on, n => (n <= 60 ? { code: 1 } : "up"));
   while (k.starts.length <= 60) await tick();
@@ -452,7 +477,7 @@ test("a kernel that starts after many quick exits answers", SLOW, async ($, on) 
 });
 
 test("a kernel that keeps exiting at start waits twice as long before each start, up to 5 s, and one that ran a while starts again at once", SLOW, async ($, on) => {
-  const k = await startKernels($, on, n => (n === 8 ? { code: 0, ranMs: 60_000 } : n >= 10 ? "up" : { code: 1 }));
+  const k = await startKernels($, on, n => (n === 8 ? { code: 0, ranMs: 5_000 } : n >= 10 ? "up" : { code: 1 }));
   while (k.starts.length < 10) await tick();
   expect(k.sleeps).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000, 250]);
 });
@@ -465,6 +490,19 @@ test("a call with no kernel socket starts one", async ($, on) => {
   expect(b.isError).toBeUndefined();
   expect(k.starts.length).toBe(1);
   expect(k.starts[0]![0]).toBe("/usr/bin/bun");
+});
+
+test("a subagent's kernel whose supervisor gave up starts again at its next call", { ...SLOW, options: { subagents: "own" } }, async ($, on) => {
+  // The main kernel is the first start; the subagent's first kernel exits and its supervisor's wait fails.
+  let fail = true;
+  const k = await startKernels($, on, n => (n === 2 ? { code: 1 } : "up"), { sleep: ms => { if (fail && ms >= 250) throw new Error("the timer is gone"); } });
+  expect((await $.tool.call(repl("1", "agent-a"))).isError).toBe(true);
+  for (let i = 0; i < 20; i++) await tick();
+  fail = false;
+  expect(k.starts.length).toBe(2);
+  const again = await $.tool.call(repl("1", "agent-a"));
+  expect(again.isError).toBeUndefined();
+  expect(k.starts[2]![2]).toBe(k.starts[1]![2]!);
 });
 
 test("reset restarts a supervisor that gave up", SLOW, async ($, on) => {
