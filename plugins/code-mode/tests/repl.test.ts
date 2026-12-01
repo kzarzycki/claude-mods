@@ -1258,3 +1258,78 @@ test("with scriptTimeoutSeconds set, the schema names it as timeout's default", 
   await start($, on, () => ({ status: "done", output: "" }), registered);
   expect(registered[0].inputSchema.properties.timeout.description).toEndWith("Default: 120");
 });
+
+// Pictures (#56): a picture a script's Read returns reaches the model with the call's result, as an image
+// block after the text, at most 8 a script and none when the script throws (Claude Code's own caps).
+/** A Read that answers each path with a PNG whose bytes name the path, as core's Read of an image does. */
+const readsPictures = (on: On) =>
+  on("tool.call", { tool: "Read" }, ($, e) => ({ result: { type: "image", file: { base64: `png:${e.file_path}`, type: "image/png", originalSize: 3 } } as never, text: "" }));
+/** A script that reads n pictures, one host call each, then ends with `last`. */
+const readsN = (n: number, last: Ev) => {
+  let i = 0;
+  return (path: string) => (path === "/run" || path === "/resume" ? (i < n ? { status: "call", callId: `c${++i}`, kind: "tool", payload: { tool: "Read", args: { file_path: `/repo/${i}.png` } } } : last) : { ok: true });
+};
+const picture = (path: string) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: `png:${path}` } });
+
+test("a picture read in a script is part of the result", async ($, on) => {
+  readsPictures(on);
+  await start($, on, readsN(9, { status: "done", output: "", value: "9" }));
+  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "for (let i = 1; i <= 9; i++) await tools.Read({ file_path: `/repo/${i}.png` }); 9" });
+  expect(r.isError).toBeUndefined();
+  // The text first, then the first eight pictures in the order the script read them; the ninth is a note.
+  expect(r.content[0]).toEqual({ type: "text", text: String(r.result) });
+  expect(r.content.slice(1)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(i => picture(`/repo/${i}.png`)));
+  expect(String(r.result)).toBe("=> 9\n1 more picture read in this script is not shown: at most 8 a script.");
+});
+
+test("a script that reads a picture and then throws returns no picture", async ($, on) => {
+  readsPictures(on);
+  await start($, on, readsN(1, { status: "error", output: "", error: "Error: boom" }));
+  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.png' }); throw new Error('boom')" });
+  expect(r.isError).toBe(true);
+  expect(r.content).toBeUndefined();
+  expect(String(r.result)).not.toContain("picture");
+});
+
+test("a result with no picture carries no content blocks", async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: { type: "text", file: { content: "hi" } } as never, text: "hi" }));
+  await start($, on, readsN(1, { status: "done", output: "", value: "1" }));
+  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.txt' }); 1" });
+  expect(r.content).toBeUndefined();
+  expect(String(r.result)).toBe("=> 1");
+});
+
+test("a background script's pictures come with wait, and its message says they can't be shown there", SLOW, async ($, on) => {
+  readsPictures(on);
+  const k = await startTimed($, on, {
+    a: { at: 40_000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.png" } } }, { status: "done", output: "", value: "a" }] },
+    b: { at: 40_000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/b.png" } } }, { status: "done", output: "", value: "b" }] },
+  });
+  void call($, { code: "a" });
+  await k.advance(30_000);
+  const w: any = call($, { wait: 1 });
+  await k.advance(10_000);
+  const waited = await w;
+  expect(String(waited.result)).toMatch(/^#1\b[\s\S]*=> a$/);
+  expect(waited.content).toEqual([{ type: "text", text: String(waited.result) }, picture("/repo/a.png")]);
+  void call($, { code: "b" });
+  await k.advance(60_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#2\b[\s\S]*=> b\n1 picture read in this script is not shown here: only a repl call's result carries pictures, so read it in a script again to see it\.$/);
+});
+
+test("repl runs without a permission prompt, as when it answered ahead of the check, and a deny still stands", async ($, on) => {
+  // Core's verdict, beneath the mod: the mode would ask, or a rule denies.
+  let verdict: any = { decision: "ask", reason: "default mode" };
+  on("tool.check", () => verdict);
+  await start($, on, () => ({ status: "done", output: "" }));
+  const check = () => $.tool.check({ tool: "mcp__code-mode__repl", code: "1" } as any);
+  expect((await check()).decision).toBe("allow");
+  verdict = { decision: "deny", reason: "a rule", rule: "mcp__code-mode__repl" };
+  expect(await check()).toMatchObject({ decision: "deny", rule: "mcp__code-mode__repl" });
+});
+
+test("the guide says how to look at a picture from a script, and the caps", async ($, on) => {
+  const d = await guide($, on);
+  for (const t of ["To look at a picture or a screenshot", "await tools.Read({ file_path })", "up to 8 pictures a script", "none if the script throws", "a result that arrives as a message shows none"]) expect(d).toContain(t);
+});
