@@ -1,5 +1,6 @@
 import type { On } from "claude-code";
 import { expect, test } from "claude-code/testing";
+import { systemGuide } from "../hooks/register";
 
 // The kernel itself is checked by kernel/kernel.check.ts. Here a fake kernel answers http.fetch,
 // so this covers the mod's half: the call/resume loop and how each host call is run.
@@ -698,7 +699,7 @@ const guide = async ($: any, on: On) => {
 
 test("the guide says a long call moves to the background, how to wait for it, stop it and read its result once", async ($, on) => {
   const d = await guide($, on);
-  for (const t of ["still running after 30 s moves to the background", "a receipt that names it", "repl({ wait: n })", "repl({ cancel: n })", "arrives as a message", "delivered once", "A subagent's calls always wait"]) expect(d).toContain(t);
+  for (const t of ["still running after 30 s moves to the background", "a receipt that names it", "repl({ wait: n })", "repl({ cancel: n })", "arrives as a message", "delivered once", "At most 8 scripts run at once, waited for or in the background; a call past that is refused.", "A subagent's calls always wait"]) expect(d).toContain(t);
   expect(d).not.toContain("however long it runs");
 });
 
@@ -706,4 +707,12 @@ test("with backgroundAfterSeconds 0 the guide says a call waits for its script",
   const d = await guide($, on);
   expect(d).toContain("A call waits for its script to end, however long it runs.");
   expect(d).not.toContain("repl({ wait");
+});
+
+test("guide.ts, for a launcher's system prompt, takes the backgroundAfterSeconds the mod is given", () => {
+  expect(systemGuide(["preferred"])).toContain("still running after 30 s moves to the background");
+  expect(systemGuide(["preferred", "90"])).toContain("still running after 90 s moves to the background");
+  const off = systemGuide(["exclusive", "0"]);
+  expect(off).toContain("A call waits for its script to end, however long it runs.");
+  expect(off).not.toContain("repl({ wait");
 });

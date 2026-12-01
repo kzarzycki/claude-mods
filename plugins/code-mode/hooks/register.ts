@@ -122,13 +122,19 @@ declare function completion(prompt: string, opts?: { model?: string; system?: st
 declare function judge(question: object, state: unknown): Promise<unknown>;
 \`\`\``;
 
+/** The backgroundAfterSeconds option as seconds: 30 when unset, 0 (off) for anything not a positive number. */
+const afterSeconds = (v: unknown) => Math.max(0, Number(v ?? 30) || 0);
+
 /** What the guide says about a long call, by the backgroundAfterSeconds option (0: off). */
 function longCalls(after: number): string {
   if (after <= 0) return "A call waits for its script to end, however long it runs.";
   return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
 }
 
-/** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. ../guide.ts prints it for a launcher's system prompt. */
+/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds]. */
+export const systemGuide = ([mode, after]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after));
+
+/** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. */
 export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30): string {
   return `# Code Mode
 ${OPENER[mode]}
@@ -562,7 +568,7 @@ export const register: Register = (on, options) => {
   const maxCalls = Number(options.maxCalls ?? 200);
   const mode = String(options.mode || "auto");
   const subagents = options.subagents === "own" ? "own" : "shared";
-  const backgroundAfter = Math.max(0, Number(options.backgroundAfterSeconds ?? 30) || 0);
+  const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
 
   on("session.start", async ($, e, next) => {
     const resolved = await resolveBun($, bun);
