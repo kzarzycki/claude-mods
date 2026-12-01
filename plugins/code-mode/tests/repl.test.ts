@@ -284,6 +284,17 @@ test("a script that ran to its end lists at most 20 refused calls and counts the
   expect(out).toMatch(/and 2 more$/);
 });
 
+test("a stopped script lists its completion and judge calls by their prompt and question", async ($, on) => {
+  const events: Ev[] = [
+    { status: "call", callId: "c1", kind: "complete", payload: { prompt: "Summarise\nthe log" } },
+    { status: "call", callId: "c2", kind: "judge", payload: { question: { type: "noul", instructions: "Is it risky?" }, state: "x" } },
+    { status: "error", output: "", error: "Error: boom" },
+  ];
+  await start($, on, path => (path === "/sleep" ? { ok: true } : events.shift()!));
+  const out = String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result);
+  expect(out).toMatch(/\n- complete Summarise: failed\n- judge Is it risky\?: failed$/);
+});
+
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
 // agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
 // tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
