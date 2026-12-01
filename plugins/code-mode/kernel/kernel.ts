@@ -255,7 +255,7 @@ async function runShell(cmd: string, o: { throws: boolean; timeout?: number; cwd
   const env = Object.entries(o.env ?? {}).map(([k, v]) => `export ${k}=${quote(v)}; `).join("");
   const dir = `cd ${quote(abs(o.cwd ?? "."))} && `;
   const command = `(${env}${dir}${cmd}\n)`;
-  const r = await host("tool", { tool: "Bash", args: { command, description: cmd.split("\n")[0]!.slice(0, 80), ...(o.timeout ? { timeout: o.timeout } : {}) } });
+  const r = await host("tool", { tool: "Bash", args: { command, description: cmd.trim().split("\n")[0]!.slice(0, 80), ...(o.timeout ? { timeout: o.timeout } : {}) } });
   let out: ShellOutput;
   if (!r?.isError) out = new ShellOutput(String(r?.result?.stdout ?? r?.text ?? ""), 0);
   else {
