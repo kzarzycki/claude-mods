@@ -1,6 +1,6 @@
 {
   "name": "self-compact",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Compaction at task boundaries: the model can ask to compact once its turn ends. Above a fill threshold it is asked whether to, after a turn decision-model judges a finished task, or, without decision-model, with each prompt.",
   "userConfig": {
     "threshold": {

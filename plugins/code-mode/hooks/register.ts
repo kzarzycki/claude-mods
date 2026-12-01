@@ -122,17 +122,30 @@ declare function completion(prompt: string, opts?: { model?: string; system?: st
 declare function judge(question: object, state: unknown): Promise<unknown>;
 \`\`\``;
 
-/** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. ../guide.ts prints it for a launcher's system prompt. */
-export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared"): string {
+/** The backgroundAfterSeconds option as seconds: 30 when unset, 0 (off) for anything not a positive number. */
+const afterSeconds = (v: unknown) => Math.max(0, Number(v ?? 30) || 0);
+
+/** What the guide says about a long call, by the backgroundAfterSeconds option (0: off). */
+function longCalls(after: number): string {
+  if (after <= 0) return "A call waits for its script to end, however long it runs.";
+  return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
+}
+
+/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds]. */
+export const systemGuide = ([mode, after]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after));
+
+/** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. */
+export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30): string {
   return `# Code Mode
 ${OPENER[mode]}
 The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations at the start of a line persist; indented ones stay in their script. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. \`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below. The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
+Scripts can run side by side (a subagent in another folder, say) and the process has one working directory, so a relative path in a raw Bun or Node call (\`fs\`, \`Bun.write\`, \`Bun.file\`) may land in another script's folder: pass absolute paths to those, or use \`file\`, \`write\`, \`edit\` and \`$\`, which resolve against your script's own folder.
 What a \`repl\` call costs: each call is a full model round-trip — the whole conversation is re-read before your script runs, and you wait for the reply — while the work inside a script (shell commands, file reads, searches, tool calls) is comparatively free, and runs concurrently when you fan it out with \`Promise.all\`. So the expensive thing is coming back to decide, not doing more in one go: gather what a decision could plausibly need in the script you are already writing, and come back for another call when the next step depends on what this one shows you. On the happy path keep going in the same script: write the next steps with in-script checks (if the tests pass, commit, push and open the PR), and stop and return on the first failure with what failed.
 Merge into one script: independent steps (fan them out with \`Promise.all\`); steps whose outcome you would only check, not reason about (commit, push, open the PR, clone); a poll or wait loop (write the loop inside the script, with a timeout, instead of one call per check, e.g. \`const end = Date.now() + 600_000; while (!(await ready())) { if (Date.now() > end) throw new Error('timed out'); await sleep(10_000); }\`); and the steps of one phase (set up, edit and test, publish). Split only where the next step needs a judgment over this step's output: a failing test to read, a search result to choose from, a diff to review.
 Merging the tests into a script makes it cheap to pick a narrow test command once and never revisit it, so the proof runs the command the repo documents for its tests (its task runner or \`docs/agents/*\`), not a list of changed test files: narrow runs are for iterating, and the last run before you report is the repo's own. When a fake replaces something with structure (a tree, parent/child, cascades), it keeps that structure, so the test goes through it.
 A script's output is its last expression's value plus anything it \`self.log(...)\`s along the way. What it returns is added to your context and stays there; the value itself stays in the REPL whether you return it or not. So return what you want to read now, and keep the rest in variables to slice or search later. Each part of what a script returns (each key of a returned object, what it logged) is shown cut to about 20,000 characters, head and tail kept, with a marker where the middle went. Promise values inside a returned object are awaited for you (\`({status: $\`git status\`, branches: $\`git branch\`})\` needs no awaits); a promise used inline — concatenated, interpolated, passed to another call — needs \`await\`. \`console.*\` goes to a bounded in-memory ring rather than into your context; \`console.tail(n)\` reads it back.
 To keep a long output out of your context, return \`preview(out)\` or \`preview(out, 2000)\` instead of the output itself: it gives the first characters, and when \`out\` is an awaited \`$\` result (not its \`.text()\` string), it starts with the output's size.
-A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). A call waits for its script to end, however long it runs.
+A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${longCalls(backgroundAfter)}
 ${EXAMPLE}
 ## Declarations
 ${DECLARATIONS}`;
@@ -152,8 +165,8 @@ let sock = "";
 const agentKernels = new Map<string, string>();
 /** Kernels stopped on purpose, by socket: supervise doesn't start those again. */
 const stopped = new Set<string>();
-/** Scripts running in each kernel, by socket. A kernel with one isn't stopped until it ends. */
-const running = new Map<string, number>();
+/** Scripts running in each kernel, by socket, one token each. A kernel with one isn't stopped until it ends; a cancelled background script gives its token back at once. */
+const running = new Map<string, Set<object>>();
 /** Kernels whose stop waits for their last running script. */
 const stopWhenIdle = new Set<string>();
 /** Session id and options, kept from session.start for kernels started later. */
@@ -164,6 +177,37 @@ const agentCalls = new Map<string, { callId: string; schema?: unknown; at: strin
 /** Every subagent a script started; their completion notices belong to the script, not the parent. */
 // ponytail: grows for the session's life (a few ids per agent() call).
 const scriptAgents = new Set<string>();
+
+/** The most scripts unsettled at once, waited for or in the background: Claude Code's own cap. */
+const MAX_JOBS = 8;
+/** The kernel's longest wait per request, under the host's ~30 s fetch limit. */
+const KERNEL_WAIT_MS = 20_000;
+
+/** One script that ran on past the threshold: its call has returned, its result is delivered once. */
+type Job = {
+  n: number;
+  at: string;
+  run: Run;
+  /** The script's last event; set once, when its drive ends (a cancel's too). */
+  final?: Event;
+  /** Cancelled: it no longer counts as running, and its result says why once its drive unwinds. */
+  cancelled: boolean;
+  /** Its result reached the model: through a wait, or as a message. */
+  delivered: boolean;
+  /** repl({ wait }) calls on it now: one of them takes the result, so no message is sent. */
+  waiting: number;
+  ended: Promise<void>;
+  end: (ev: Event) => void;
+  /** Submits the result as a prompt; false when the engine refused it. */
+  submit: (text: string) => Promise<boolean>;
+};
+/** Background scripts by number; the number counts per session. */
+const jobs = new Map<number, Job>();
+let jobSeq = 0;
+/** Timed scripts (a call with a deadline) not yet settled: running in the foreground, or as a job. The cap counts these. */
+let unsettled = 0;
+/** A main-session turn is running: a result that ends now waits for its end, so a wait in the turn can still take it. */
+let busy = false;
 
 /** The agent ids a delivered notice is about: task-notification tags or a hand-back's sender. */
 function noticeAgents(text: string): string[] {
@@ -206,7 +250,7 @@ function startKernel($: EngineInterface, key: string): string {
   const at = `/tmp/code-mode-${session.id.slice(0, 8)}-${Math.random().toString(36).slice(2, 8)}.sock`;
   // The marker outlives a mod reload, so a kernel that replaces an earlier one can say variables are gone.
   const marker = `/tmp/code-mode-${session.id}-${key}.ran`;
-  void supervise($, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, "20000", marker], session.cwd, at);
+  void supervise($, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, String(KERNEL_WAIT_MS), marker], session.cwd, at);
   return at;
 }
 
@@ -246,7 +290,7 @@ async function ready($: EngineInterface, at = sock): Promise<boolean> {
 /** Stop the kernel at `at` for good: supervise doesn't restart it, and the kernel unlinks its socket. Waits for a running script first. */
 async function stopKernel($: EngineInterface, at: string): Promise<void> {
   if (!at) return;
-  if (running.get(at)) {
+  if (running.get(at)?.size) {
     stopWhenIdle.add(at);
     return;
   }
@@ -296,10 +340,10 @@ async function hostCall($: EngineInterface, kind: string, p: any): Promise<unkno
   }
   if (kind === "judge") {
     // Optional: decision-model adds $.decision when it is loaded; code-mode works without it.
-    type Ask = { decision: { ask: (r: object) => Promise<{ answers: Record<string, unknown> }> } };
+    type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string, unknown> }> } };
     let r: { answers: Record<string, unknown> };
     try {
-      r = await ($ as unknown as Ask).decision.ask({ purpose: "repl", state: p.state, questions: { q: p.question } });
+      r = await ($ as unknown as Ask).decision.decide({ purpose: "repl", state: p.state, questions: { q: p.question } });
     } catch (err) {
       if (err instanceof TypeError && /decision/.test(err.message)) throw new Error("judge() needs the decision-model mod");
       throw err;
@@ -309,58 +353,83 @@ async function hostCall($: EngineInterface, kind: string, p: any): Promise<unkno
   throw new Error(`unknown host call ${kind}`);
 }
 
+/** One script's run. With a deadline it is timed for the background threshold: past it, onDetach runs
+ *  (the call returns its receipt) and the drive goes on with no signal, since its call has returned. */
+type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void> };
+
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
-async function runScript($: EngineInterface, code: string, maxCalls: number, signal?: AbortSignal, at = sock): Promise<Event> {
+async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
   if (session.bunMissing) return { status: "error", output: "", error: BUN_MISSING };
   if (!(await ready($, at))) return { status: "error", output: "", error: "the kernel is not running (is bun installed? see /repl)" };
   // An interrupt cancels this script alone: other scripts in the kernel, and its variables, stay.
-  const run = { cell: "" };
-  running.set(at, (running.get(at) ?? 0) + 1);
-  const interrupted = () => void (run.cell && post($, "/cancel", { cell: run.cell, why: "interrupted" }, at).catch(() => {}));
+  const token = {};
+  running.set(at, (running.get(at) ?? new Set()).add(token));
+  run.release = async () => {
+    const left = running.get(at);
+    if (!left?.delete(token) || left.size) return;
+    running.delete(at);
+    if (stopWhenIdle.has(at)) await stopKernel($, at);
+  };
+  const signal = run.signal;
+  // Once detached, the call has returned: an abort of its signal no longer reaches the script.
+  const interrupted = () => void (run.cell && !run.detached && post($, "/cancel", { cell: run.cell, why: "interrupted" }, at).catch(() => {}));
   signal?.addEventListener("abort", interrupted, { once: true });
   try {
-    return await drive($, code, maxCalls, run, at, signal);
+    return await drive($, code, maxCalls, run, at);
   } catch (err) {
-    if (signal?.aborted) return { status: "error", output: "", error: "interrupted" };
+    if (run.cancelled) return { status: "error", output: "", error: run.cancelled };
+    if (run.signal?.aborted) return { status: "error", output: "", error: "interrupted" };
     if (err instanceof KernelLost) return { status: "error", output: "", error: `the kernel lost track of the script (${err.message}); it most likely restarted, so earlier variables are gone` };
     throw err;
   } finally {
     signal?.removeEventListener("abort", interrupted);
-    const left = (running.get(at) ?? 1) - 1;
-    if (left > 0) running.set(at, left);
-    else {
-      running.delete(at);
-      if (stopWhenIdle.has(at)) await stopKernel($, at);
-    }
+    await run.release();
   }
 }
 
-async function drive($: EngineInterface, code: string, maxCalls: number, run: { cell: string }, at: string, signal?: AbortSignal): Promise<Event> {
+async function drive($: EngineInterface, code: string, maxCalls: number, run: Run, at: string): Promise<Event> {
   const interrupted: Event = { status: "error", output: "", error: "interrupted" };
+  // The threshold is timed inside requests to the kernel (/run and /next with a waitMs, /sleep), since
+  // the hook budget doesn't count a wait inside $.http.fetch and would cut an ordinary one.
+  const left = async () => (run.deadline === undefined || run.detached ? undefined : run.deadline - (await $.clock.now()));
+  const waitMs = async () => {
+    const l = await left();
+    return l === undefined ? undefined : Math.max(0, Math.min(KERNEL_WAIT_MS, l));
+  };
+  const due = async () => {
+    const l = await left();
+    if (l === undefined || l > 0) return;
+    // The call returns its receipt; from here on nothing interrupts the script but a cancel.
+    run.detached = true;
+    run.signal = undefined;
+    run.onDetach?.();
+  };
   // Checked after every await before /run: an interrupt before the cell exists has nothing to cancel,
   // so the script must not start.
   const cwd = await $.session.cwd();
-  if (signal?.aborted) return interrupted;
-  let ev: Event = await post($, "/run", { code, cwd }, at);
+  if (run.signal?.aborted) return interrupted;
+  let ev: Event = await post($, "/run", { code, cwd, waitMs: await waitMs() }, at);
   const cell = (run.cell = ev.cell ?? "");
   // Every reply to the cell goes through here. Once interrupted, none reaches it on any path: the abort
   // listener's /cancel is a separate request the kernel may take second, and a reply taken first
   // (a failed call's error, say) would let the script run on. The throw lands in runScript's catch,
-  // which reports the interrupt.
+  // which reports the interrupt. A cancelled background script is not answered either.
   const reply = (path: "/next" | "/resume", body: object) => {
-    if (signal?.aborted) throw new Error("interrupted");
+    if (run.signal?.aborted) throw new Error("interrupted");
+    if (run.cancelled) throw new Error(run.cancelled);
     return post($, path, { ...body, cell }, at);
   };
   let calls = 0;
   while (ev.status === "call" || ev.status === "wait") {
     // An interrupt that came before the cell id was known (during /run) had nothing to cancel then.
-    if (signal?.aborted) {
+    if (run.signal?.aborted) {
       await post($, "/cancel", { cell, why: "interrupted" }, at).catch(() => {});
       return interrupted;
     }
     if (ev.status === "wait") {
-      // The kernel answers "wait" every ~20 s so no request outlives the host's fetch limit.
-      ev = await reply("/next", {});
+      // The kernel answers "wait" every ~20 s (or at the threshold) so no request outlives the host's fetch limit.
+      await due();
+      ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
     if (++calls > maxCalls) {
@@ -378,24 +447,119 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: { 
         if (spawned.deny !== undefined || !spawned.agentId) throw new Error(spawned.deny ?? "no agent id");
         agentId = spawned.agentId;
       } catch (err) {
-        ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}` });
+        ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}`, waitMs: await waitMs() });
         continue;
       }
       agentCalls.set(agentId, { callId, schema: payload.schema, at });
       scriptAgents.add(agentId);
-      ev = await reply("/next", {});
+      ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
-    try {
-      ev = await reply("/resume", { callId, ok: true, value: await hostCall($, kind, payload) });
-    } catch (err) {
-      if (err instanceof KernelLost) throw err;
-      ev = await reply("/resume", { callId, ok: false, error: err instanceof Error ? err.message : String(err) });
+    const answer = hostCall($, kind, payload).then(
+      value => ({ ok: true, value }),
+      err => {
+        if (err instanceof KernelLost) throw err;
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      },
+    );
+    // One long host call (a Bash build, say) mustn't hold the receipt back: race it against the kernel's timer.
+    let settled = false;
+    answer.then(() => (settled = true), () => (settled = true));
+    for (let l = await left(); l !== undefined && l > 0 && !settled; l = await left()) {
+      await Promise.race([answer.catch(() => {}), post($, "/sleep", { ms: Math.min(KERNEL_WAIT_MS, l) }, at).catch(() => $.clock.sleep(Math.min(1000, l)))]);
     }
+    // Past the threshold, even when the answer landed in the same tick: the receipt doesn't wait for the next event.
+    await due();
+    ev = await reply("/resume", { callId, ...(await answer), waitMs: await waitMs() });
   }
   // A script that ended while the interrupt was on its way still reports the interrupt, not its value.
-  return signal?.aborted ? interrupted : ev;
+  return run.signal?.aborted ? interrupted : ev;
 }
+
+const word = (job: Job) => (job.cancelled ? "cancelled" : !job.final ? "running" : job.final.status === "error" ? "failed" : "finished");
+
+/** A background script's result: its number, then what the call would have returned. */
+const result = (job: Job) => `#${job.n} ${word(job)} (a repl script in the background):\n${render(job.final!)}`;
+
+/** Send a finished job's result as a message, unless a wait takes it or a main turn is running (its end sends it). */
+function deliver(job: Job) {
+  if (!job.final || job.delivered || job.waiting || busy) return;
+  job.delivered = true;
+  // Not awaited: a submit waits for the session to be idle. A refused one is tried again at the next turn's end.
+  void job.submit(result(job)).then(ok => void (ok || (job.delivered = false)));
+}
+
+/** Keep a script that went past the threshold as a job: its end (or its cancel) settles it once. */
+function addJob($: EngineInterface, at: string, run: Run, script: Promise<Event>): Job {
+  let settle!: () => void;
+  const job: Job = { n: ++jobSeq, at, run, cancelled: false, delivered: false, waiting: 0, ended: new Promise<void>(r => (settle = r)), end: () => {},
+    // Through the $ of the call that started the job: that call has returned, so its submit holds no
+    // turn. The engine refuses one from a hook that holds the turn (a later repl call, a command).
+    submit: text => $.prompt.submit({ text }).then(() => true, err => {
+      $.ui.log(`code-mode: #${job.n}'s result was not delivered yet: ${String(err)}`, { to: "debug" });
+      return false;
+    }) };
+  job.end = ev => {
+    if (job.final) return;
+    job.final = ev;
+    settle();
+    deliver(job);
+  };
+  jobs.set(job.n, job);
+  void script.then(job.end, err => job.end({ status: "error", output: "", error: `the kernel was lost (${String(err)})` }));
+  return job;
+}
+
+/** Stop a background script: the kernel ends its cell, which rejects its pending host calls, and its result says why.
+ *  The result is settled by the script's own drive as it unwinds, not here: the engine refuses a submit
+ *  from the hook that cancels (a repl call, a command), since that hook holds the turn. */
+async function cancelJob($: EngineInterface, job: Job, why: string): Promise<boolean> {
+  if (job.final || job.cancelled) return false;
+  job.cancelled = true;
+  job.run.cancelled = why;
+  await post($, "/cancel", { cell: job.run.cell, why }, job.at).catch(() => {});
+  // ponytail: a host call already running (a Bash command) runs to its end; its answer is dropped, and the
+  // result message follows once it ends. Upgrade path: a cancellable $.tool.call, which the mod API doesn't have.
+  await job.run.release?.();
+  return true;
+}
+
+/** Cancel every background script still running in the kernel at `at` (any kernel when undefined); their numbers. */
+async function cancelJobs($: EngineInterface, why: string, at?: string, quiet = false): Promise<number[]> {
+  const live = [...jobs.values()].filter(j => !j.final && !j.cancelled && (at === undefined || j.at === at));
+  for (const job of live) {
+    if (quiet) job.delivered = true;
+    await cancelJob($, job, why);
+  }
+  return live.map(j => j.n);
+}
+
+/** repl({ wait }): the job's result when it ends, or a still-running line after `seconds`; undefined when interrupted. */
+async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<string | undefined> {
+  // An interrupted call can't show the model anything, so it returns at once and takes no result.
+  let stop!: () => void;
+  const aborted = new Promise<void>(r => (stop = r));
+  signal?.addEventListener("abort", stop, { once: true });
+  job.waiting++;
+  try {
+    const end = (await $.clock.now()) + seconds * 1000;
+    // Each wait is a /sleep inside $.http.fetch, which the hook budget doesn't count.
+    for (let l = end - (await $.clock.now()); !job.final && l > 0 && !signal?.aborted; l = end - (await $.clock.now())) {
+      await Promise.race([job.ended, aborted, post($, "/sleep", { ms: Math.min(KERNEL_WAIT_MS, l) }, job.at).catch(() => $.clock.sleep(Math.min(1000, l)))]);
+    }
+  } finally {
+    job.waiting--;
+    signal?.removeEventListener("abort", stop);
+  }
+  // Not delivered: the turn's end sends the result as a message.
+  if (signal?.aborted) return undefined;
+  if (!job.final) return `#${job.n} is still running after ${seconds} s of waiting: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.`;
+  job.delivered = true;
+  return result(job);
+}
+
+const receipt = (n: number, after: number) =>
+  `#${n} is still running after ${after} s, so it moved to the background. Its result arrives as a message headed #${n} when it ends, at the end of your turn at the earliest. To wait for it, call repl({ wait: ${n} }); to stop it, repl({ cancel: ${n} }). Later scripts share its variables only as it sets them: don't read one it sets before it ends.`;
 
 function render(ev: Event): string {
   if (ev.status === "error") return [ev.output, `Error: ${ev.error}`].filter(Boolean).join("\n");
@@ -408,10 +572,14 @@ export const register: Register = (on, options) => {
   const maxCalls = Number(options.maxCalls ?? 200);
   const mode = String(options.mode || "auto");
   const subagents = options.subagents === "own" ? "own" : "shared";
+  const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
 
   on("session.start", async ($, e, next) => {
     const resolved = await resolveBun($, bun);
     session = { id: await $.session.id(), bun: resolved, cwd: e.cwd, bunMissing: resolved === "" };
+    jobs.clear();
+    jobSeq = 0;
+    busy = false;
     if (!session.bunMissing) sock = startKernel($, "main");
     await $.tool.register({
       name: TOOL,
@@ -419,16 +587,19 @@ export const register: Register = (on, options) => {
       isDeferred: false, // behind ToolSearch the model reaches for Bash before it finds repl
       // No free-text field beside code (a title, a description): Claude Code reads every string the model
       // sends in a call, so a multi-word label like "check build" blocks every later Bash call that contains it.
+      // One of code, wait and cancel per call.
       inputSchema: {
         type: "object",
         properties: {
           code: { type: "string", description: "JavaScript to run as one script" },
-          reset: { type: "boolean", description: "Restart the kernel with empty state before running" },
+          reset: { type: "boolean", description: "Restart the kernel with empty state before running; cancels background scripts" },
+          wait: { type: "number", description: "A background script's number: return its result when it ends, or after `seconds`" },
+          seconds: { type: "number", description: "How long `wait` waits, in seconds (default 300)" },
+          cancel: { type: "number", description: "A background script's number: stop it" },
         },
-        required: ["code"],
       },
     });
-    await $.command.register({ name: "repl", description: "code-mode REPL: `/repl vars`, `/repl reset`, or `/repl <code>` to run a script yourself", argumentHint: "vars | reset | <code>" });
+    await $.command.register({ name: "repl", description: "code-mode REPL: `/repl vars`, `/repl reset`, `/repl jobs`, `/repl stop N`, or `/repl <code>` to run a script yourself", argumentHint: "vars | reset | jobs | stop N | <code>" });
     return next(e);
   });
 
@@ -440,18 +611,53 @@ export const register: Register = (on, options) => {
     if ((await $.env.get("CODE_MODE_GUIDE")) === "system") return { ...r, description: `${DESCRIPTION} How to use it: the Code Mode section of your system prompt.` };
     const offered = new Set((await $.tool.list()).map(t => t.name));
     const exclusive = mode === "exclusive" || (mode === "auto" && EXCLUSIVE_WHEN_MISSING.every(t => !offered.has(t)));
-    return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents) };
+    return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents, backgroundAfter) };
   });
 
   on("tool.call", { tool: TOOL_ID }, async ($, e, next) => {
-    const input = e as unknown as { code?: unknown; reset?: unknown };
+    // A model filling the schema may send null for a field it doesn't mean, or reset: false, on every call: those count as absent.
+    const raw = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown };
+    const input = { code: raw.code ?? undefined, reset: raw.reset === true, wait: raw.wait ?? undefined, seconds: raw.seconds ?? undefined, cancel: raw.cancel ?? undefined };
+    if ([input.code, input.wait, input.cancel].filter(v => v !== undefined).length > 1) return { isError: true, result: "give one of code, wait or cancel per call" };
+    // A field the call's kind would ignore is refused, so the model doesn't take it as done.
+    if (input.reset && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
+    if (input.seconds !== undefined && input.wait === undefined) return { isError: true, result: "seconds goes with wait" };
+    if (input.wait !== undefined || input.cancel !== undefined) {
+      const n = Number(input.wait ?? input.cancel);
+      const job = jobs.get(n);
+      if (!job) return { isError: true, result: `no background script #${n}` };
+      if (input.wait !== undefined) {
+        const seconds = typeof input.seconds === "number" && input.seconds >= 0 ? input.seconds : 300;
+        const text = await waitJob($, job, seconds, next.signal);
+        return text === undefined ? { isError: true, result: "interrupted" } : { result: text };
+      }
+      if (!(await cancelJob($, job, "cancelled"))) return { isError: true, result: `#${n} already ${word(job)}` };
+      return { result: `#${n} cancelled; its result arrives as a message.` };
+    }
     const at = kernelFor($, e.agentId, subagents);
-    if (input.reset === true) {
+    let reset = "";
+    if (input.reset) {
+      // A reset restarts the kernel, so the scripts running in it go first, and say so.
+      const gone = await cancelJobs($, "cancelled: the kernel was reset", at);
+      reset = gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset";
       await post($, "/reset", {}, at).catch(() => {});
       await $.clock.sleep(200);
     }
-    if (typeof input.code !== "string" || !input.code.trim()) return input.reset === true ? { result: "kernel reset" } : { isError: true, result: "code is required" };
-    const ev = await runScript($, input.code, maxCalls, next.signal, at);
+    if (typeof input.code !== "string" || !input.code.trim()) return reset ? { result: reset } : { isError: true, result: "code, wait or cancel is required" };
+    const run: Run = { cell: "", signal: next.signal };
+    // A subagent's call never detaches: its turn can end before the script, and the result would reach the wrong session.
+    if (backgroundAfter > 0 && !e.agentId) run.deadline = (await $.clock.now()) + backgroundAfter * 1000;
+    // Counted from the call, not from its detach, since calls made side by side detach together. No await
+    // between the check and the count. A cancelled script whose host call still runs counts until it unwinds.
+    if (run.deadline !== undefined && unsettled >= MAX_JOBS) return { isError: true, result: `${MAX_JOBS} repl scripts are already running, the most at once: wait for one (repl({ wait: n })) or cancel one (repl({ cancel: n })) first` };
+    const detached = new Promise<undefined>(r => (run.onDetach = () => r(undefined)));
+    const script = runScript($, input.code, maxCalls, run, at);
+    if (run.deadline !== undefined) {
+      unsettled++;
+      void script.then(() => unsettled--, () => unsettled--);
+    }
+    const ev = run.deadline === undefined ? await script : await Promise.race([script, detached]);
+    if (!ev) return { result: receipt(addJob($, at, run, script).n, backgroundAfter) };
     return ev.status === "error" ? { isError: true, result: render(ev) } : { result: render(ev) };
   });
 
@@ -480,8 +686,18 @@ export const register: Register = (on, options) => {
     return next(e);
   });
 
+  on("turn.start", async ($, e, next) => {
+    if (!e.agentId) busy = true;
+    return next(e);
+  });
+
   // A subagent that ended without handing back: its final text (if any) answers the call.
   on("turn.complete", async ($, e, next) => {
+    // The main turn's end sends the background results that ended during it and no wait took.
+    if (!e.agentId) {
+      busy = false;
+      for (const job of jobs.values()) deliver(job);
+    }
     // With "own" subagents, the agent's kernel goes with its turn. The shared kernel has other users: it stops at session end.
     const own = subagents === "own" && e.agentId ? agentKernels.get(e.agentId) : undefined;
     if (e.agentId && own) {
@@ -499,6 +715,9 @@ export const register: Register = (on, options) => {
 
   // The last user of the session's kernel is the main session, so its end stops every kernel left.
   on("session.end", async ($, e, next) => {
+    // Background scripts go first, so none holds a kernel's stop open. Nothing is sent: the session is ending.
+    const gone = await cancelJobs($, "cancelled: the session ended", undefined, true);
+    if (gone.length) $.ui.log(`code-mode: the session ended, so background scripts ${gone.map(n => `#${n}`).join(", ")} were cancelled`, { to: "debug" });
     const left = [sock, ...agentKernels.values()];
     agentKernels.clear();
     for (const at of left) await stopKernel($, at);
@@ -507,6 +726,14 @@ export const register: Register = (on, options) => {
 
   on("command.run", { command: "repl" }, async ($, e, next) => {
     const arg = e.args.trim();
+    if (arg === "jobs") return { text: jobs.size ? [...jobs.values()].map(j => `#${j.n} ${word(j)}`).join("\n") : "no background scripts" };
+    const stop = /^stop\s+#?(\d+)$/.exec(arg);
+    if (stop) {
+      const job = jobs.get(Number(stop[1]));
+      if (!job) return { text: `no background script #${stop[1]}`, exitCode: 1 };
+      if (!(await cancelJob($, job, "cancelled by /repl stop"))) return { text: `#${job.n} already ${word(job)}`, exitCode: 1 };
+      return { text: `#${job.n} cancelled` };
+    }
     if (!(await ready($))) return { text: `kernel not running at ${sock} (runtime: ${bun})`, exitCode: 1 };
     if (arg === "" || arg === "vars") {
       const res = await $.http.fetch("http://localhost/vars", { socketPath: sock });
@@ -514,10 +741,11 @@ export const register: Register = (on, options) => {
       return { text: vars.length ? vars.join("\n") : "no variables yet" };
     }
     if (arg === "reset") {
+      const gone = await cancelJobs($, "cancelled: the kernel was reset", sock);
       await post($, "/reset").catch(() => {});
-      return { text: "kernel reset" };
+      return { text: gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset" };
     }
-    const ev = await runScript($, arg, maxCalls, next.signal);
+    const ev = await runScript($, arg, maxCalls, { cell: "", signal: next.signal });
     return { text: render(ev), exitCode: ev.status === "error" ? 1 : 0 };
   });
 };

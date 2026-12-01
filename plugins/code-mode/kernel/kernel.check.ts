@@ -153,6 +153,28 @@ try {
   const w = await run("await sleep(1000)\n'slept'");
   check("a long script sends wait events and still finishes", w.value === "slept" && w.waits >= 2, w);
 
+  // The mod times its background threshold inside requests to the kernel: /run and /next answer "wait"
+  // after the waitMs they are given (never later than WAIT_MS), and /sleep answers after its ms.
+  const timed = async (path: string, body: object) => {
+    const t0 = Date.now();
+    const r = await post(path, body);
+    return { r, ms: Date.now() - t0 };
+  };
+  const nw1 = await timed("/run", { code: "await sleep(5000)\n'late'", cwd: dir, waitMs: 50 });
+  const nw2 = await timed("/next", { cell: nw1.r.cell, waitMs: 80 });
+  const nw3 = await timed("/next", { cell: nw1.r.cell, waitMs: 60_000 });
+  const sl = await timed("/sleep", { ms: 120 });
+  await post("/cancel", { cell: nw1.r.cell });
+  // /resume too: a script that waits in the kernel after a host call answers "wait" at the waitMs.
+  const rw0 = await post("/run", { code: "await tools.Read({})\nawait sleep(5000)\n'late'", cwd: dir });
+  const rw = await timed("/resume", { callId: rw0.callId, ok: true, value: {}, cell: rw0.cell, waitMs: 50 });
+  await post("/cancel", { cell: rw0.cell });
+  check("next and resume wait waitMs; sleep waits ms",
+    nw1.r.status === "wait" && nw1.ms >= 45 && nw1.ms < WAIT_MS && nw2.r.status === "wait" && nw2.ms >= 75 && nw2.ms < WAIT_MS
+      && nw3.r.status === "wait" && nw3.ms < WAIT_MS * 2 && sl.r.ok === true && sl.ms >= 115 && sl.ms < WAIT_MS
+      && rw0.status === "call" && rw.r.status === "wait" && rw.ms >= 45 && rw.ms < WAIT_MS,
+    { nw1, nw2, nw3, sl, rw0, rw });
+
   const big = await run("'x'.repeat(30000) + 'END'");
   check("a long value keeps head and tail", big.value.length < 21000 && big.value.endsWith("END") && big.value.includes("cut from the middle"), big.value.length);
 
