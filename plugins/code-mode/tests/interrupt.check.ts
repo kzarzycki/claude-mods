@@ -15,6 +15,20 @@ register(((name: string, match: object | Function, handler?: Function) => {
   else if (typeof match === "function") hooks.set(name, match);
 }) as never, {} as never);
 
+// The session starts once, with a kernel that runs until the check ends, so each case's call finds it running.
+const spawn = ({ argv }: { argv: string[] }) => (async function* () {
+  if (argv[1]?.endsWith("find-bun.sh")) yield { text: "/usr/bin/bun\n" };
+  else await new Promise(() => {});
+})();
+await hooks.get("session.start")!({
+  session: { id: async () => "session-one" },
+  process: { spawn },
+  plugin: { root: "/plugin" },
+  clock: { now: async () => 0, sleep: async () => {} },
+  tool: { register: async () => ({}) },
+  command: { register: async () => ({}) },
+}, { cwd: "/repo" }, async (e: unknown) => e);
+
 type Reply = (path: string, abort: () => void) => object;
 type Hooks = { cwd?: (abort: () => void) => void; tool?: (abort: () => void) => void; spawn?: (abort: () => void) => object };
 const done = { status: "done", cell: "g.k1", output: "", value: "finished" };
@@ -246,6 +260,71 @@ for (const [how, ends, state, schema] of [
   const ok = (submits[0] ?? "").endsWith("Tool calls at the stop:\n- agent audit: still running");
   console.log(`${ok ? "ok  " : "FAIL"} a background script's call states stay as they were when it stopped`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ submits })));
+}
+// The time a subagent runs isn't its script's own (issue 54): the agent() call takes 10 s, then the
+// script waits on, and its 5 s timeout runs out 4 s after the hand-back, not before.
+{
+  let now = 0;
+  let answered!: () => void, waiting!: () => void;
+  const answer = new Promise<void>(r => (answered = r));
+  const second = new Promise<void>(r => (waiting = r));
+  const posts: { path: string; waitMs?: number }[] = [];
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-t" }) },
+    http: { fetch: async (url: string, init?: { body?: string }) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(init?.body ?? "{}");
+      posts.push({ path, waitMs: body.waitMs });
+      if (path === "/run") return (now = 1000), reply(agentCall);
+      // The kernel's first wait ends at 6 s with the subagent still running, past the limit had its
+      // time counted; the second lasts until the hand-back, whose /answer wakes it as the real kernel's
+      // does; each later one runs its full waitMs. Past the background threshold (no waitMs) the script
+      // ends, so a check that never cancels returns a receipt.
+      const nexts = posts.filter(p => p.path === "/next").length;
+      if (path === "/next" && nexts === 1) return (now = 6000), reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next" && nexts === 2) return waiting(), await answer, reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next" && body.waitMs !== undefined) return (now += body.waitMs), reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return reply({ status: "done", cell: "g.k1", output: "", value: "never cancelled" });
+      if (path === "/answer") answered();
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const running = hooks.get("repl")!(engine, { code: "await agent('p'); await new Promise(() => {})", timeout: 5 }, { signal: new AbortController().signal });
+  await Promise.race([second, new Promise(r => setTimeout(r, 2000))]);
+  now = 11_000;
+  await hooks.get("tool.call")!(engine, { tool: "SubagentHandback", agentId: "sub-t", message: "x" }, pass);
+  const result = await Promise.race([running, new Promise(r => setTimeout(() => r({ result: "timed out" }), 2000))]) as any;
+  const ok = result.result === "Error: the script ran longer than 5 s (time in tool calls not counted)\nTool calls at the stop:\n- agent p: finished" && now === 15_000 && posts.some(p => p.path === "/cancel");
+  console.log(`${ok ? "ok  " : "FAIL"} a subagent's running time doesn't count towards its script's timeout`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ result, now, posts })));
+}
+// A subagent that hands back after its timed script ended answers as before: the ended script's clock,
+// and the engine its call ran on, are not touched again.
+{
+  let ended = false;
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => { if (ended) throw new Error("the call's engine is gone"); return 0; }, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-late" }) },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/run") return reply(agentCall);
+      if (path === "/next") return reply({ status: "error", cell: "g.k1", output: "", error: "Error: boom" });
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const result = await hooks.get("repl")!(engine, { code: "agent('p'); throw new Error('boom')", timeout: 5 }, { signal: new AbortController().signal });
+  ended = true;
+  const late = await Promise.resolve(hooks.get("tool.call")!(engine, { tool: "SubagentHandback", agentId: "sub-late", message: "x" }, pass)).catch((err: unknown) => ({ result: String(err) }));
+  const ok = /Error: boom/.test(String(result.result)) && /Delivered to the repl script/.test(String(late.result));
+  console.log(`${ok ? "ok  " : "FAIL"} a subagent that hands back after its timed script ended is answered as before`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ result, late })));
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);
