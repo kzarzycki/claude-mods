@@ -611,10 +611,12 @@ export const register: Register = (on, options) => {
   });
 
   on("tool.call", { tool: TOOL_ID }, async ($, e, next) => {
-    const input = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown };
+    // A model filling the schema may send null for a field it doesn't mean, or reset: false, on every call: those count as absent.
+    const raw = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown };
+    const input = { code: raw.code ?? undefined, reset: raw.reset === true, wait: raw.wait ?? undefined, seconds: raw.seconds ?? undefined, cancel: raw.cancel ?? undefined };
     if ([input.code, input.wait, input.cancel].filter(v => v !== undefined).length > 1) return { isError: true, result: "give one of code, wait or cancel per call" };
     // A field the call's kind would ignore is refused, so the model doesn't take it as done.
-    if (input.reset !== undefined && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
+    if (input.reset && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
     if (input.seconds !== undefined && input.wait === undefined) return { isError: true, result: "seconds goes with wait" };
     if (input.wait !== undefined || input.cancel !== undefined) {
       const n = Number(input.wait ?? input.cancel);
@@ -630,7 +632,7 @@ export const register: Register = (on, options) => {
     }
     const at = kernelFor($, e.agentId, subagents);
     let reset = "";
-    if (input.reset === true) {
+    if (input.reset) {
       // A reset restarts the kernel, so the scripts running in it go first, and say so.
       const gone = await cancelJobs($, "cancelled: the kernel was reset", at);
       reset = gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset";

@@ -554,6 +554,22 @@ test("a call with more than one of code, wait and cancel, or a field its kind ig
   expect(k.paths()).not.toContain("/reset");
 });
 
+test("reset: false and null fields count as absent, since a model filling the schema may send them on every call", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000), quick: ends(0, "1") });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  const w = call($, { wait: 1, reset: false, seconds: 5, code: null, cancel: null });
+  await k.advance(5000);
+  expect(String((await w).result)).toContain("#1 is still running after 5 s of waiting");
+  expect(String((await call($, { cancel: 2, reset: false, wait: null, seconds: null })).result)).toContain("#2 cancelled");
+  const r = call($, { code: "quick", reset: false, wait: null, cancel: null, seconds: null });
+  await k.advance(1);
+  expect(String((await r).result)).toBe("=> 1");
+  expect(k.paths()).not.toContain("/reset");
+});
+
 test("cancel stops a background script", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(100_000), other: ends(100_000) });
   void call($, { code: "long" });
