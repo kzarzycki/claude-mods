@@ -358,6 +358,7 @@ async function supervise($: EngineInterface, argv: string[], cwd: string, at: st
       lastStop.set(at, `it failed to start: ${String(err)}`);
     }
     $.ui.log(`code-mode kernel: ${lastStop.get(at)}`, { to: "debug" });
+    if (stopped.has(at)) break;
     delay = (await $.clock.now()) - (await started) < QUICK_EXIT_MS ? Math.min(RESTART_MAX_MS, delay * 2 || 250) : 0;
     if (delay) await $.clock.sleep(delay);
   }
@@ -831,16 +832,17 @@ export const register: Register = (on, options) => {
       return { text: `#${job.n} cancelled` };
     }
     const at = await kernelFor($, undefined, subagents);
+    // A reset needs no answering kernel (a call's `reset: true` doesn't either): the supervisor starts the next one.
+    if (arg === "reset") {
+      const gone = await cancelJobs($, "cancelled: the kernel was reset", at);
+      await post($, "/reset", {}, at).catch(() => {});
+      return { text: gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset" };
+    }
     if (!(await ready($, at))) return { text: notAnswering(at), exitCode: 1 };
     if (arg === "" || arg === "vars") {
       const res = await $.http.fetch("http://localhost/vars", { socketPath: at });
       const vars = (JSON.parse(res.text).vars as { name: string; type: string }[]).map(v => `${v.name}: ${v.type}`);
       return { text: vars.length ? vars.join("\n") : "no variables yet" };
-    }
-    if (arg === "reset") {
-      const gone = await cancelJobs($, "cancelled: the kernel was reset", at);
-      await post($, "/reset", {}, at).catch(() => {});
-      return { text: gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset" };
     }
     const run: Run = { cell: "", signal: next.signal };
     const ev = await runScript($, arg, maxCalls, run, at);

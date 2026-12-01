@@ -375,17 +375,18 @@ const end = ($: any, agentId: string) => $.turn.complete({ agentId, reason: "ans
 
 // ---- a kernel that exits ----
 // Each start of the kernel is the nth: "up" runs until the test ends and answers every request, "slow" runs
-// and never answers, "fails" can't be spawned; any other exits at once with its code or signal and output,
+// and never answers, "fails" can't be spawned, "gated" runs until its test lets it exit (k.release) with code 0
+// after 2 s; any other exits at once with its code or signal and output,
 // after ranMs on the fake clock. A socket answers only while its kernel is up. A test whose kernel keeps
 // exiting ends the session, so its supervisor stops.
 
-type Kernel = "up" | "slow" | "fails" | { code: number | null; signal?: string; output?: string; ranMs?: number };
+type Kernel = "up" | "slow" | "fails" | "gated" | { code: number | null; signal?: string; output?: string | string[]; ranMs?: number };
 const tick = () => new Promise(r => setTimeout(r, 1));
 
 async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts: { start?: boolean; sleep?: (ms: number) => void } = {}) {
   let t = 0;
   const up = new Set<string>();
-  const k = { starts: [] as (readonly string[])[], sleeps: [] as number[] };
+  const k = { starts: [] as (readonly string[])[], sleeps: [] as number[], release: () => {} };
   on("session.id", () => ({ value: "session-one" }));
   on("tool.register", ($, e) => ({ value: { tool: `mcp__code-mode__${e.name}` } }));
   on("command.register", ($, e) => ({ value: { command: e.name } }));
@@ -404,7 +405,12 @@ async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts:
       await new Promise(() => {});
       return { value: { code: 0, signal: null } };
     }
-    if (how.output) yield { stream: "stderr", text: how.output } as never;
+    if (how === "gated") {
+      await new Promise<void>(r => (k.release = r));
+      t += 2_000;
+      return { value: { code: 0, signal: null } };
+    }
+    for (const text of [how.output ?? []].flat()) yield { stream: "stderr", text } as never;
     t += how.ranMs ?? 0;
     return { value: { code: how.code, signal: how.signal ?? null } };
   });
@@ -440,6 +446,13 @@ test("a kernel that exits at once fails the call with why", async ($, on) => {
   expect(text).not.toContain("is bun installed");
 });
 
+test("a kernel's output over several chunks is kept in order", async ($, on) => {
+  await startKernels($, on, () => ({ code: 1, output: ["error: out of ", "memory\n", "at start\n"] }));
+  const r = await $.tool.call(repl("1"));
+  await $.session.end({} as any);
+  expect(String(r.result)).toContain("error: out of memory\nat start");
+});
+
 test("a kernel killed by a signal fails the call naming the signal", async ($, on) => {
   await startKernels($, on, () => ({ code: null, signal: "SIGKILL" }));
   const r = await $.tool.call(repl("1"));
@@ -463,6 +476,40 @@ test("a kernel that runs but doesn't answer yet fails the call saying it may sti
   expect(String(r.result)).toContain("may still be starting");
   // 7 s of /health tries, 100 ms apart: a start on a loaded host, under the hook's ~10 s budget.
   expect(k.sleeps.filter(ms => ms === 100).length).toBe(70);
+});
+
+test("/repl with a kernel that exits at once says why and which bun", async ($, on) => {
+  await startKernels($, on, () => ({ code: 137, output: "error: out of memory\n" }));
+  const r = await $.command.run({ command: "repl", args: "1" } as any);
+  await $.session.end({} as any);
+  expect(r.exitCode).toBe(1);
+  expect(r.text).toContain("exited with code 137");
+  expect(r.text).toContain("error: out of memory");
+  expect(r.text).toContain("/usr/bin/bun");
+});
+
+test("/repl reset resets a kernel that doesn't answer, without waiting for it", async ($, on) => {
+  const k = await startKernels($, on, () => "slow");
+  const r = await $.command.run({ command: "repl", args: "reset" } as any);
+  expect(r.text).toBe("kernel reset");
+  expect(k.sleeps.filter(ms => ms === 100).length).toBe(0);
+});
+
+test("/repl reset with no kernel socket starts the one kernel", async ($, on) => {
+  const k = await startKernels($, on, () => "up", { start: false });
+  const r = await $.command.run({ command: "repl", args: "reset" } as any);
+  expect(r.text).toBe("kernel reset");
+  expect(k.starts.length).toBe(1);
+});
+
+test("a kernel stopped on purpose is not waited on before the supervisor ends", async ($, on) => {
+  const k = await startKernels($, on, () => "gated");
+  while (!k.starts.length) await tick();
+  await $.session.end({} as any);
+  k.release();
+  for (let i = 0; i < 20; i++) await tick();
+  // It ran 2 s, under the quick-exit threshold, so a kernel not stopped would wait 250 ms.
+  expect(k.sleeps.filter(ms => ms >= 250)).toEqual([]);
 });
 
 test("the configured bun runs the kernel", { options: { bun: "/opt/bun/bin/bun" } }, async ($, on) => {
