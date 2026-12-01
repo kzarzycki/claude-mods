@@ -1300,11 +1300,22 @@ test("/repl, typed by the person, says a picture its script read is not shown th
 
 test("a result with no picture carries no content blocks", async ($, on) => {
   // A whole Read record: the kit checks a hook's answer against Read's output schema, as core does.
-  on("tool.call", { tool: "Read" }, ($, e) => ({ result: { type: "text", file: { filePath: e.file_path, content: "hi", numLines: 1, startLine: 1, totalLines: 1 } } as never, text: "hi" }));
-  await start($, on, readsN(1, { status: "done", output: "", value: "1" }));
+  on("tool.call", { tool: "Read" }, ($, e) =>
+    String(e.file_path).endsWith(".png")
+      ? { result: { type: "image", file: { base64: `png:${e.file_path}`, type: "image/png", originalSize: 3 } } as never, text: "" }
+      : { result: { type: "text", file: { filePath: e.file_path, content: "hi", numLines: 1, startLine: 1, totalLines: 1 } } as never, text: "hi" });
+  let reads: string[] = ["/repo/1.txt"];
+  const read = (i: number) => ({ status: "call", callId: `c${i}`, kind: "tool", payload: { tool: "Read", args: { file_path: reads[i] } } });
+  let i = 0;
+  await start($, on, path => (path === "/run" || path === "/resume" ? (i < reads.length ? read(i++) : { status: "done", output: "", value: "1" }) : { ok: true }));
   const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.txt' }); 1" });
   expect(r.content).toBeUndefined();
   expect(String(r.result)).toBe("=> 1");
+  // Beside a picture, a text file's read adds no block: the picture alone follows the text.
+  reads = ["/repo/1.txt", "/repo/2.png"];
+  i = 0;
+  const mixed: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.txt' }); await tools.Read({ file_path: '/repo/2.png' }); 1" });
+  expect(mixed.content).toEqual([{ type: "text", text: "=> 1" }, picture("/repo/2.png")]);
 });
 
 test("a background script's pictures come with wait, and its message says they can't be shown there", SLOW, async ($, on) => {
