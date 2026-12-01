@@ -8,7 +8,7 @@
     {
       "name": "decision-model",
       "source": "./plugins/decision-model",
-      "description": "A decision model for other mods ($.decision.ask): typed questions about a state, answered by any System One endpoint (Jev by default) or a small Claude model."
+      "description": "A decision model for other mods ($.decision.decide): typed questions about a state, answered by any System One endpoint (Jev by default) or a small Claude model."
     },
     {
       "name": "auto-effort",

@@ -1,15 +1,18 @@
-// Interrupt cases for the repl hook, against a stub kernel: `bun plugins/code-mode/tests/interrupt.check.ts`.
+// Cases for the repl hook that need what the kit's `claude plugin test` doesn't give a hook (an abort
+// signal, a subagent's id), so this drives register() directly against a stub kernel:
+// `bun plugins/code-mode/tests/interrupt.check.ts`.
 // An abort at any point before the script's result is accepted must cancel the cell (once it has one)
-// and report "interrupted", never the script's value. The kit's `claude plugin test` hands a hook no
-// abort signal, so this drives register() directly.
+// and report "interrupted", never the script's value.
 import { register } from "../hooks/register";
 
 // Bun runs this; the mod's tsconfig carries only Claude Code's types, so name the two globals used here.
 declare const console: { log(...args: unknown[]): void }, process: { exit(code: number): never };
+declare function setTimeout(fn: (value?: unknown) => void, ms?: number): unknown;
 
 const hooks = new Map<string, Function>();
 register(((name: string, match: object | Function, handler?: Function) => {
   if (typeof match !== "function" && handler && name === "tool.call") hooks.set("repl", handler);
+  else if (typeof match === "function") hooks.set(name, match);
 }) as never, {} as never);
 
 type Reply = (path: string, abort: () => void) => object;
@@ -35,6 +38,7 @@ for (const [name, reply, sent, during = {}] of cases) {
   const controller = new AbortController();
   const requests: string[] = [];
   const engine = {
+    clock: { now: async () => 0, sleep: async () => {} },
     session: { cwd: async () => (await Promise.resolve(), during.cwd?.(() => controller.abort()), "/repo") },
     tool: { call: async () => (await Promise.resolve(), during.tool?.(() => controller.abort()), { result: "contents" }) },
     agent: { spawn: async () => (await Promise.resolve(), during.spawn?.(() => controller.abort()) ?? { agentId: "a0" }) },
@@ -48,6 +52,108 @@ for (const [name, reply, sent, during = {}] of cases) {
   const ok = result.isError === true && /interrupted/.test(String(result.result)) && sent(requests);
   console.log(`${ok ? "ok  " : "FAIL"} ${name}`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
+}
+// After the threshold the call has returned its receipt: an abort of its signal must not reach the
+// script, which runs on and is answered as before.
+{
+  const controller = new AbortController();
+  const requests: string[] = [];
+  let now = 0, nexts = 0;
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    prompt: { submit: async () => ({}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      if (path === "/run") now = 30_000; // the first wait ends at the threshold
+      const reply = path === "/run" ? { status: "wait", cell: "g.k1" } : path === "/next" && ++nexts > 1 ? done : path === "/next" ? { status: "wait", cell: "g.k1" } : { ok: true };
+      return { ok: true, text: JSON.stringify(reply) };
+    } },
+  };
+  const result = await hooks.get("repl")!(engine, { code: "'finished'" }, { signal: controller.signal });
+  controller.abort();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const ok = /still running after 30 s/.test(String(result.result)) && !requests.includes("/cancel") && nexts >= 2;
+  console.log(`${ok ? "ok  " : "FAIL"} abort after the call moved to the background: the script runs on, not cancelled`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
+}
+// An interrupted repl({ wait }) returns at once, and the result it was waiting for still arrives as a
+// message: the aborted call can't show it to the model.
+{
+  const controller = new AbortController();
+  const submits: string[] = [];
+  let now = 0;
+  let finish!: () => void;
+  const finished = new Promise<void>(r => (finish = r));
+  const answer = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    prompt: { submit: async (p: { text: string }) => (submits.push(p.text), {}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/run") return (now = 30_000), answer({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return await finished, answer(done);
+      if (path === "/sleep") return new Promise(() => {}); // a long wait that only the abort cuts
+      return answer({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const ticks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  await hooks.get("turn.start")!(engine, {}, pass);
+  const receipt = await hooks.get("repl")!(engine, { code: "'finished'" }, { signal: new AbortController().signal });
+  const n = Number(/^#(\d+)/.exec(String(receipt.result))?.[1]);
+  const waiting = hooks.get("repl")!(engine, { wait: n }, { signal: controller.signal });
+  await ticks();
+  controller.abort();
+  const result = await Promise.race([waiting, new Promise(r => setTimeout(() => r("still waiting"), 500))]) as any;
+  finish();
+  await ticks();
+  await hooks.get("turn.complete")!(engine, {}, pass);
+  await ticks();
+  const ok = result?.isError === true && /interrupted/.test(String(result.result)) && submits.length === 1 && new RegExp(`^#${n} finished[\\s\\S]*=> finished`).test(submits[0] ?? "");
+  console.log(`${ok ? "ok  " : "FAIL"} an interrupted wait returns at once and leaves the result to arrive as a message`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ n, result, submits })));
+}
+// A background script that calls agent() gets its subagent's answer: the hand-back answers the call
+// after the repl call has returned its receipt, and the result message carries it.
+{
+  const submits: string[] = [];
+  const posts: { path: string; body: any }[] = [];
+  let now = 0;
+  let answered!: (v: unknown) => void;
+  const answer = new Promise(r => (answered = r));
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-1" }) },
+    prompt: { submit: async (p: { text: string }) => (submits.push(p.text), {}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string, init: { body: string }) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(init.body ?? "{}");
+      posts.push({ path, body });
+      if (path === "/run") return reply(agentCall);
+      // The first wait for the subagent runs to the threshold; the next one waits for its hand-back.
+      if (path === "/next" && body.waitMs !== undefined) return (now = 30_000), reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return reply({ status: "done", cell: "g.k1", output: "", value: JSON.stringify(await answer) });
+      if (path === "/answer") answered(body.value);
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const receipt = await hooks.get("repl")!(engine, { code: "await agent('p')" }, { signal: new AbortController().signal });
+  const n = Number(/^#(\d+) is still running/.exec(String(receipt.result))?.[1]);
+  const handback = await hooks.get("tool.call")!(engine, { tool: "SubagentHandback", agentId: "sub-1", message: "AGENTOK" }, pass);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const ok = n > 0 && /Delivered to the repl script/.test(String(handback.result)) && posts.some(p => p.path === "/answer" && p.body.callId === "c1" && p.body.value === "AGENTOK")
+    && submits.length === 1 && new RegExp(`^#${n} finished[\\s\\S]*=> "AGENTOK"`).test(submits[0] ?? "");
+  console.log(`${ok ? "ok  " : "FAIL"} a background script's agent() gets its subagent's answer, and the result message carries it`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ receipt, handback, posts, submits })));
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);

@@ -20,12 +20,12 @@ const FINISHED_TASK = {
     "Classify whether this assistant message ends a self-contained task: the work it was doing is done or reported, and it does not announce further steps it is about to take or ask the user to decide something.",
 } as const;
 
-type Ask = { decision: { ask: (r: object) => Promise<{ answers: Record<string, { type: string; noul?: number }> }> } };
+type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string, { type: string; noul?: number }> }> } };
 
 /** Whether this turn looks like a finished task, by the decision model. */
 async function looksFinished($: EngineInterface, answer: string): Promise<boolean> {
   try {
-    const r = await ($ as unknown as Ask).decision.ask({ purpose: "self-compact", state: answer.slice(-2000), questions: { done: FINISHED_TASK } });
+    const r = await ($ as unknown as Ask).decision.decide({ purpose: "self-compact", state: answer.slice(-2000), questions: { done: FINISHED_TASK } });
     const a = r.answers.done;
     return a?.type === "noul" && (a.noul ?? 0) >= 0.5;
   } catch {
@@ -65,7 +65,7 @@ export const register: Register = (on, options) => {
   let generation = 0; // bumped by every prompt; an idle timer fires only if nothing came since
 
   on("session.start", async ($, e, next) => {
-    hasDecision = await ($ as unknown as Ask).decision.ask({ purpose: "self-compact", state: "", questions: {} }).then(() => true, () => false);
+    hasDecision = await ($ as unknown as Ask).decision.decide({ purpose: "self-compact", state: "", questions: {} }).then(() => true, () => false);
     await $.tool.register({
       name: TOOL,
       description: DESCRIPTION,

@@ -5,10 +5,11 @@
 // itself: it parks the call and hands it back to the mod as a `call` event; the mod runs it and
 // answers with /resume. Every host call therefore goes through Claude Code's permissions and hooks.
 //
-//   POST /run     { code, cwd? }                  -> Event & { cell }  (start a script; cell names it)
-//   POST /resume  { callId, ok, value?, error? }  -> Event   (answer a call, then that script's next event)
+//   POST /run     { code, cwd?, waitMs? }         -> Event & { cell }  (start a script; cell names it)
+//   POST /resume  { callId, ok, value?, error?, cell?, waitMs? } -> Event (answer a call, then that script's next event)
 //   POST /answer  { callId, ok, value?, error? }  -> { ok }  (answer a call without waiting)
-//   POST /next    { cell }                        -> Event   (that script's next event)
+//   POST /next    { cell, waitMs? }               -> Event   (that script's next event)
+//   POST /sleep   { ms }                          -> { ok }  (answers after ms: a timer the mod's hook budget doesn't count)
 //   POST /cancel  { cell }                        -> { ok }  (stop a script: its host calls reject from now on)
 //   POST /reset                                   -> exits; the mod starts a fresh kernel
 //   POST /stop                                    -> unlinks the socket and exits; the mod doesn't start another
@@ -23,7 +24,7 @@
 // hook does is inside $.http.fetch, which its hook budget doesn't count.
 //
 // Event = { status: "call", callId, kind, payload }
-//       | { status: "wait" }                     (nothing new for WAIT_MS: ask /next again)
+//       | { status: "wait" }                     (nothing new for waitMs, at most WAIT_MS: ask /next again)
 //       | { status: "done", output, value? }
 //       | { status: "error", output, error }
 //
@@ -581,8 +582,9 @@ function start(code: string, cwd: string): Cell {
   }
   ranHere = true;
   // ponytail: the process cwd is shared, so a script's own fs calls with relative paths follow the
-  // latest /run's cwd; the globals (file, $, edit, write) use the script's own. Upgrade path: none
-  // short of one kernel per cwd (the "own" subagents option).
+  // latest /run's cwd; the globals (file, $, edit, write) use the script's own. The guide tells the
+  // model to pass absolute paths to raw Bun/Node calls. Upgrade path: warn on overlap, or route
+  // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
   // Scripts are not modules, so require() is given them, resolving from the working directory.
   g.require = createRequire(join(cwd, "noop.js"));
@@ -608,8 +610,12 @@ function start(code: string, cwd: string): Cell {
 const json = (v: unknown, status = 200) => Response.json(v, { status });
 const missing = (what: string) => json({ status: "error", output: "", error: `no running script ${what}` }, 404);
 
-async function nextOf(c: Cell): Promise<Response> {
-  const ev = await c.next(WAIT_MS);
+/** How long a request waits for an event: the waitMs asked for (the mod's background threshold may be
+ *  nearer than WAIT_MS), never longer than WAIT_MS. */
+const waitFor = (ms: unknown) => (typeof ms === "number" && ms >= 0 ? Math.min(ms, WAIT_MS) : WAIT_MS);
+
+async function nextOf(c: Cell, waitMs?: unknown): Promise<Response> {
+  const ev = await c.next(waitFor(waitMs));
   if (ev.status === "done" || ev.status === "error") cells.delete(c.id);
   return json({ ...ev, cell: c.id });
 }
@@ -635,11 +641,11 @@ Bun.serve({
       return json({ ok: true });
     }
     if (req.method === "POST" && url.pathname === "/run") {
-      const { code, cwd } = (await req.json()) as { code: string; cwd?: string };
-      return nextOf(start(code, cwd ?? process.cwd()));
+      const { code, cwd, waitMs } = (await req.json()) as { code: string; cwd?: string; waitMs?: number };
+      return nextOf(start(code, cwd ?? process.cwd()), waitMs);
     }
     if (req.method === "POST" && (url.pathname === "/resume" || url.pathname === "/answer")) {
-      const { callId, ok, value, error, cell } = (await req.json()) as { callId: string; ok: boolean; value?: unknown; error?: string; cell?: string };
+      const { callId, ok, value, error, cell, waitMs } = (await req.json()) as { callId: string; ok: boolean; value?: unknown; error?: string; cell?: string; waitMs?: number };
       // An answer to a call of an earlier kernel: /answer drops it, /resume says its script is gone.
       if (!mine(String(callId))) {
         if (url.pathname === "/answer") return json({ ok: true, dropped: "from an earlier kernel" });
@@ -649,7 +655,7 @@ Bun.serve({
       if (!p && cancelled.delete(callId)) {
         if (url.pathname === "/answer") return json({ ok: true });
         const c = cells.get(cell ?? "");
-        return c ? nextOf(c) : missing(String(cell));
+        return c ? nextOf(c, waitMs) : missing(String(cell));
       }
       if (!p) return json({ status: "error", output: "", error: `no pending call ${callId}` }, 404);
       pending.delete(callId);
@@ -658,12 +664,17 @@ Bun.serve({
       // Let the script run on the answer until it blocks again (a rejection may end it), so a call it
       // queued before that is not handed out to run after the script is gone.
       await new Promise(r => setImmediate(r));
-      return nextOf(p.cell);
+      return nextOf(p.cell, waitMs);
     }
     if (req.method === "POST" && url.pathname === "/next") {
-      const { cell } = (await req.json().catch(() => ({}))) as { cell?: string };
+      const { cell, waitMs } = (await req.json().catch(() => ({}))) as { cell?: string; waitMs?: number };
       const c = cells.get(cell ?? "") ?? (cell === undefined && cells.size === 1 ? [...cells.values()][0] : undefined);
-      return c ? nextOf(c) : missing(String(cell));
+      return c ? nextOf(c, waitMs) : missing(String(cell));
+    }
+    if (req.method === "POST" && url.pathname === "/sleep") {
+      const { ms } = (await req.json().catch(() => ({}))) as { ms?: number };
+      await Bun.sleep(Math.max(0, Number(ms) || 0));
+      return json({ ok: true });
     }
     if (req.method === "POST" && url.pathname === "/cancel") {
       // ponytail: JavaScript can't be stopped from outside, so a cancelled script runs on until its

@@ -1,8 +1,12 @@
 import type { On } from "claude-code";
 import { expect, test } from "claude-code/testing";
+import { section, systemGuide } from "../hooks/register";
 
 // The kernel itself is checked by kernel/kernel.check.ts. Here a fake kernel answers http.fetch,
 // so this covers the mod's half: the call/resume loop and how each host call is run.
+
+// The kit runs tests with timers but the mod's types carry none.
+declare function setTimeout(fn: (value?: unknown) => void, ms?: number): unknown;
 
 type Ev = Record<string, unknown>;
 
@@ -18,6 +22,7 @@ async function start($: any, on: On, script: (path: string, body: any) => Ev, re
     return { value: { code: bunAt ? 0 : 1, signal: null } };
   });
   on("clock.sleep", () => ({ value: undefined }));
+  on("clock.now", () => ({ value: 0 }));
   on("session.cwd", () => ({ value: "/repo" }));
   on("http.fetch", ($, e) => {
     const path = new URL(e.url).pathname;
@@ -39,8 +44,8 @@ test("a script's tool call runs through $.tool.call and its result resumes the s
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/a.ts' })" });
   expect(r.isError).toBeUndefined();
   expect(String(r.result)).toContain("contents of /repo/a.ts");
-  expect(posts[0]).toEqual({ path: "/run", body: { code: "await tools.Read({ file_path: '/repo/a.ts' })", cwd: "/repo" } });
-  expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: true, value: { text: "contents of /repo/a.ts", isError: false } });
+  expect(posts[0]).toEqual({ path: "/run", body: { code: "await tools.Read({ file_path: '/repo/a.ts' })", cwd: "/repo", waitMs: 20_000 } });
+  expect(posts.find(p => p.path === "/resume")!.body).toMatchObject({ callId: "c1", ok: true, value: { text: "contents of /repo/a.ts", isError: false } });
 });
 
 test("a script may not call repl itself, and the refusal reaches the script as an error", async ($, on) => {
@@ -50,6 +55,35 @@ test("a script may not call repl itself, and the refusal reaches the script as a
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.mcp__code-mode__repl({ code: '1' })" });
   expect(r.isError).toBe(true);
   expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: false, error: "a script can't call repl itself" });
+});
+
+// A stand-in for decision-model. The kit runs a test plugin's register without its closure, so the
+// answer echoes the request, and `/decision-probe` checks this CLI's kit routes $.decision at all.
+const fakeDecision = {
+  name: "decision-model",
+  register: (on: any) => {
+    on("command.run", { command: "decision-probe" }, async ($: any) => {
+      try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+    });
+    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({
+      ...(await next(e)),
+      decision: { decide: async (r: any) => ({ backend: "claude", model: "fake", answers: { q: { type: "noul", noul: 0.9, asked: { purpose: r.purpose, state: r.state, question: r.questions.q } } } }) },
+    }));
+  },
+};
+
+test("judge() in a script asks $.decision.decide and resumes the script with the answer", { plugins: [fakeDecision] }, async ($, on) => {
+  const posts = await start($, on, (path, body) =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "judge", payload: { question: { type: "noul", instructions: "Is it risky?" }, state: "rm -rf /" } } : { status: "done", output: "", value: JSON.stringify(body.value) },
+  );
+  const probe = (await $.command.run({ command: "decision-probe", args: "", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any)).text ?? "";
+  if (probe !== "routed") {
+    // CLI 2.1.321 to 2.1.326: the kit can't route a call on a plugin's noun; e2e/repl.sh chain covers it.
+    if (!/no implementation for interface\.call/.test(probe)) throw new Error(`decision-probe: ${probe}`);
+    return;
+  }
+  await $.tool.call({ tool: "mcp__code-mode__repl", code: "await judge({ type: 'noul', instructions: 'Is it risky?' }, 'rm -rf /')" });
+  expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: true, value: { type: "noul", noul: 0.9, asked: { purpose: "repl", state: "rm -rf /", question: { type: "noul", instructions: "Is it risky?" } } } });
 });
 
 test("a wait event asks the kernel again until the script ends", async ($, on) => {
@@ -65,7 +99,8 @@ test("a wait event asks the kernel again until the script ends", async ($, on) =
 test("repl takes no free-text label: Claude Code would refuse later Bash calls that contain its words", async ($, on) => {
   const registered: any[] = [];
   await start($, on, () => ({ status: "done", output: "" }), registered);
-  expect(Object.keys(registered[0].inputSchema.properties).sort()).toEqual(["code", "reset"]);
+  const props = registered[0].inputSchema.properties;
+  expect(Object.keys(props).filter(k => props[k].type === "string")).toEqual(["code"]);
 });
 
 test("the Code Mode guide is the tool's description: preferred beside Bash, exclusive without it", async ($, on) => {
@@ -102,6 +137,17 @@ test("the guide says to keep going in the same script on the happy path and stop
   expect(d).toContain("stop and return on the first failure with what failed");
 });
 
+test("the guide says to use absolute paths with raw Bun and Node calls when scripts run side by side", async ($, on) => {
+  on("env.get", () => ({ value: undefined }));
+  on("tool.describe", () => ({ description: "short" }));
+  on("tool.list", () => ({ value: [] }));
+  await start($, on, () => ({ status: "done", output: "" }));
+  const d = (await $.tool.describe({ tool: "mcp__code-mode__repl", description: "short", provider: { plugin: "code-mode", tier: "user" } } as any)).description;
+  expect(d).toContain("a relative path in a raw Bun or Node call");
+  expect(d).toContain("pass absolute paths to those");
+  expect(d).toContain("`file`, `write`, `edit` and `$`, which resolve against your script's own folder");
+});
+
 test("with CODE_MODE_GUIDE=system the description points at the system prompt instead of repeating the guide", async ($, on) => {
   on("env.get", ($, e) => ({ value: e.name === "CODE_MODE_GUIDE" ? "system" : undefined }));
   on("tool.describe", () => ({ description: "short" }));
@@ -119,11 +165,13 @@ test("/next and /resume name the script's cell, so scripts running side by side 
     path === "/run" ? { status: "wait", cell: "k7" } : n++ === 0 ? { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: {} }, cell: "k7" } : { status: "done", output: "", value: "ok", cell: "k7" },
   );
   await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({})" });
-  expect(posts.map(p => [p.path, p.body.cell])).toEqual([["/run", undefined], ["/next", "k7"], ["/resume", "k7"]]);
+  // /sleep is the background threshold's timer beside the host call; it names no cell.
+  expect(posts.filter(p => p.path !== "/sleep").map(p => [p.path, p.body.cell])).toEqual([["/run", undefined], ["/next", "k7"], ["/resume", "k7"]]);
 });
 
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
-// agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one.
+// agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
+// tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
 
 test("with no bun found, repl fails with one line naming the install command, and no kernel starts", async ($, on) => {
   const posts = await start($, on, () => ({ status: "done", output: "", value: "1" }), [], "");
@@ -159,6 +207,7 @@ async function startWithSockets($: any, on: On, opts: { upAfter?: number } = {})
     return { value: { code: 0, signal: null } };
   });
   on("clock.sleep", () => ({ value: undefined }));
+  on("clock.now", () => ({ value: 0 }));
   on("session.cwd", () => ({ value: "/repo" }));
   on("http.fetch", async ($, e) => {
     const path = new URL(e.url).pathname;
@@ -246,4 +295,492 @@ test("a kernel that is still starting when its agent ends is stopped once it ans
   expect(k.spawns.length).toBe(2);
   await end($, "agent-a");
   expect(k.stops()).toEqual([k.spawns[1]!]);
+});
+
+// ---- background scripts ----
+// A fake kernel on a fake clock the test advances, so no test waits 30 s: /run, /next and /sleep answer
+// once the clock passes the wait they were given, or (/run, /next) when the script has an event first.
+
+type Script = { at: number; events: Ev[] };
+/** Each fake-clock test drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
+const SLOW = { timeoutMs: 30_000 };
+
+/** A script that ends `at` ms after it starts, with log `output` and `=> value`. */
+const ends = (at: number, value = String(at / 1000), output = "") => ({ at, events: [{ status: "done", output, value }] });
+
+async function startTimed($: any, on: On, scripts: Record<string, Script>) {
+  let t = 0;
+  const timers: { at: number; fire: () => void }[] = [];
+  const posts: { path: string; body: any }[] = [];
+  const submits: string[] = [];
+  /** down: every request to the kernel fails, as when it is gone; refuse: the next n submits are refused. */
+  const state = { down: false, refuse: 0 };
+  const cells = new Map<string, { events: Ev[]; rest: Ev[]; waiter?: (e: Ev) => void }>();
+  let seq = 0;
+  const after = (ms: number, fire: () => void) => {
+    const timer = { at: t + ms, fire };
+    timers.push(timer);
+    return timer;
+  };
+  const push = (id: string, ev: Ev) => {
+    const c = cells.get(id)!;
+    if (c.waiter) c.waiter(ev);
+    else c.events.push(ev);
+  };
+  const next = (id: string, waitMs = 20_000): Promise<Ev> => {
+    const c = cells.get(id);
+    if (!c) return Promise.resolve({ status: "error", output: "", error: `no running script ${id}`, cell: id });
+    const e = c.events.shift();
+    if (e) return Promise.resolve({ ...e, cell: id });
+    return new Promise(r => {
+      const timer = after(waitMs, () => ((c.waiter = undefined), r({ status: "wait", cell: id })));
+      c.waiter = ev => (timers.splice(timers.indexOf(timer), 1), (c.waiter = undefined), r({ ...ev, cell: id }));
+    });
+  };
+  on("session.id", () => ({ value: "session-one" }));
+  on("tool.register", ($, e) => ({ value: { tool: `mcp__code-mode__${e.name}` } }));
+  on("command.register", ($, e) => ({ value: { command: e.name } }));
+  on("process.spawn", async function* (_$, e) {
+    if (e.argv.some((a: string) => a.endsWith("find-bun.sh"))) yield { stream: "stdout", text: "/usr/bin/bun\n" } as never;
+    return { value: { code: 0, signal: null } };
+  });
+  on("clock.sleep", () => ({ value: undefined }));
+  on("clock.now", () => ({ value: t }));
+  on("session.cwd", () => ({ value: "/repo" }));
+  on("prompt.submit", ($, e) => {
+    if (state.refuse > 0 && state.refuse--) throw new Error("refused");
+    submits.push(e.text);
+    return { text: e.text };
+  });
+  on("ui.log", () => ({ value: undefined }) as never);
+  on("turn.start", ($, e) => ({ turnId: e.turnId }));
+  on("turn.complete", () => ({ text: "" }) as never);
+  on("session.end", () => ({ sessionId: "session-one" }) as never);
+  on("http.fetch", async ($, e) => {
+    const path = new URL(e.url).pathname;
+    const body = typeof e.init?.body === "string" ? JSON.parse(e.init.body) : {};
+    if (state.down) throw new Error("connect ECONNREFUSED");
+    if (path !== "/health") posts.push({ path, body });
+    let reply: unknown = { ok: true };
+    if (path === "/run") {
+      const id = `k${++seq}`;
+      const s = scripts[body.code] ?? ends(0);
+      cells.set(id, { events: [], rest: s.events.slice(1) });
+      after(s.at, () => cells.has(id) && push(id, s.events[0]!));
+      reply = await next(id, body.waitMs);
+    } else if (path === "/next") reply = await next(body.cell, body.waitMs);
+    else if (path === "/resume") {
+      const c = cells.get(body.cell);
+      if (c?.rest.length) push(body.cell, c.rest.shift()!);
+      reply = await next(body.cell, body.waitMs);
+    } else if (path === "/sleep") reply = await new Promise(r => after(body.ms, () => r({ ok: true })));
+    else if (path === "/cancel" && cells.has(body.cell)) {
+      push(body.cell, { status: "error", output: "", error: body.why });
+      cells.delete(body.cell);
+    }
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
+  });
+  on("session.start", ($, e) => ({ cwd: e.cwd }));
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  // Let every hook run on until it waits on the fake clock.
+  const settle = async () => {
+    for (let i = 0; i < 30; i++) await new Promise(r => setTimeout(r, 0));
+  };
+  /** Move the clock on by ms, firing each timer due on the way in order. */
+  const advance = async (ms: number) => {
+    const target = t + ms;
+    for (;;) {
+      await settle();
+      timers.sort((a, b) => a.at - b.at);
+      if (!timers.length || timers[0]!.at > target) break;
+      const due = timers.shift()!;
+      t = due.at;
+      due.fire();
+    }
+    t = target;
+    await settle();
+  };
+  return { posts, submits, advance, settle, state, after, paths: () => posts.map(p => p.path) };
+}
+
+const call = ($: any, input: object) => $.tool.call({ tool: "mcp__code-mode__repl", ...input });
+
+test("a script that ends before the threshold returns its output", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { quick: ends(1000, "1", "a line") });
+  const r = call($, { code: "quick" });
+  await k.advance(1000);
+  expect(String((await r).result)).toBe("a line\n=> 1");
+  // Timed for the threshold: the first wait is today's 20 s, nearer than 30 s.
+  expect(k.posts[0]).toMatchObject({ path: "/run", body: { waitMs: 20_000 } });
+  await k.advance(60_000);
+  expect(k.submits).toEqual([]);
+  expect(String((await call($, { wait: 1 })).result)).toContain("no background script #1");
+});
+
+test("a script past the threshold returns a receipt and keeps running", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(40_000) });
+  let returned = false;
+  const r = call($, { code: "long" }).then((x: any) => ((returned = true), x));
+  await k.advance(29_999);
+  expect(returned).toBe(false);
+  await k.advance(1);
+  const receipt = String((await r).result);
+  for (const t of ["#1", "still running", "repl({ wait: 1 })", "repl({ cancel: 1 })", "as a message"]) expect(receipt).toContain(t);
+  expect((await r).isError).toBeUndefined();
+  // /run waited 20 s, then /next only the 10 s left to the threshold; after it, the kernel's own wait.
+  expect(k.posts.slice(0, 2).map(p => [p.path, p.body.waitMs])).toEqual([["/run", 20_000], ["/next", 10_000]]);
+  expect(k.posts[2]).toMatchObject({ path: "/next", body: { cell: "k1" } });
+  expect(k.posts[2]!.body.waitMs).toBeUndefined();
+  expect(k.submits).toEqual([]);
+  // The number counts per session: a new session's first one is #1 again.
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  const fresh = call($, { code: "long" });
+  await k.advance(30_000);
+  expect(String((await fresh).result)).toMatch(/^#1 /);
+});
+
+test("a host call in flight at the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
+  let release!: () => void;
+  const gate = new Promise<void>(r => (release = r));
+  on("tool.call", { tool: "Bash" }, async () => (await gate, { result: { stdout: "built" } as never, text: "built" }));
+  const k = await startTimed($, on, {
+    build: { at: 1000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } }, { status: "done", output: "", value: "built" }] },
+  });
+  const r = call($, { code: "build" });
+  await k.advance(30_000);
+  expect(String((await r).result)).toContain("#1");
+  // Each /sleep stays under the host's fetch limit, as /next's waits do.
+  expect(k.posts.filter(p => p.path === "/sleep").map(p => p.body)).toEqual([{ ms: 20_000 }, { ms: 9000 }]);
+  expect(k.paths()).not.toContain("/resume");
+  release();
+  await k.advance(1);
+  expect(k.paths()).toContain("/resume");
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toContain("=> built");
+});
+
+test("a quick host call before the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  const read = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: {} } };
+  // The script reads at 25 s, then waits in the kernel (a raw fetch, say) and never ends.
+  const k = await startTimed($, on, { reads: { at: 25_000, events: [read] } });
+  let returned = false;
+  const r = call($, { code: "reads" }).then((x: any) => ((returned = true), x));
+  await k.advance(30_000);
+  expect(returned).toBe(true);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  // /resume waited only the 5 s left to the threshold.
+  expect(k.posts.find(p => p.path === "/resume")!.body.waitMs).toBe(5000);
+});
+
+test("a failed agent() spawn before the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
+  // The kit's agent.spawn gives no agent id, so the spawn fails and its error answers the call.
+  const spawn = { status: "call", callId: "c1", kind: "agent", payload: { prompt: "p" } };
+  const k = await startTimed($, on, { spawns: { at: 25_000, events: [spawn] } });
+  const r = call($, { code: "spawns" });
+  await k.advance(30_000);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  expect(k.posts.find(p => p.path === "/resume")!.body).toMatchObject({ callId: "c1", ok: false, waitMs: 5000 });
+});
+
+test("a host call whose answer lands in the same tick as the threshold: the call detaches before the answer goes in", SLOW, async ($, on) => {
+  let release!: () => void;
+  on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => (release = r)), { result: "y" as never, text: "y" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
+  const k = await startTimed($, on, { builds: { at: 1000, events: [bash] } });
+  k.after(30_000, () => release());
+  const r = call($, { code: "builds" });
+  await k.advance(30_000);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  expect(k.posts.find(p => p.path === "/resume")!.body.waitMs).toBeUndefined();
+});
+
+test("a finished background script's result is submitted once, in the foreground shape", SLOW, async ($, on) => {
+  const k = await startTimed($, on, {
+    long: ends(40_000, "40", "line one"),
+    boom: { at: 35_000, events: [{ status: "error", output: "line two", error: "boom" }] },
+    held: ends(45_000, "45"),
+  });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  await k.advance(10_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1\b/);
+  expect(k.submits[0]).toContain("line one\n=> 40");
+  void call($, { code: "boom" });
+  await k.advance(40_000);
+  expect(k.submits.length).toBe(2);
+  expect(k.submits[1]).toMatch(/^#2\b/);
+  expect(k.submits[1]).toContain("line two\nError: boom");
+  // One that ends during a turn is held for the turn's end, then sent once.
+  await $.turn.start({ turnId: "t1", text: "" } as any);
+  void call($, { code: "held" });
+  await k.advance(50_000);
+  expect(k.submits.length).toBe(2);
+  await $.turn.complete({ turnId: "t1", reason: "answer", answer: "" } as any);
+  await k.settle();
+  expect(k.submits.length).toBe(3);
+  expect(k.submits[2]).toMatch(/^#3\b[\s\S]*=> 45/);
+  await k.advance(60_000);
+  expect(k.submits.length).toBe(3);
+  // A submit the engine refuses is tried again at the next turn's end.
+  k.state.refuse = 1;
+  void call($, { code: "long" });
+  await k.advance(40_000);
+  expect(k.submits.length).toBe(3);
+  await $.turn.start({ turnId: "t2", text: "" } as any);
+  await $.turn.complete({ turnId: "t2", reason: "answer", answer: "" } as any);
+  await k.settle();
+  expect(k.submits.length).toBe(4);
+  expect(k.submits[3]).toMatch(/^#4\b[\s\S]*=> 40/);
+});
+
+test("wait returns the result and the message is not sent twice", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { a: ends(40_000, "a"), b: ends(35_000, "b"), c: ends(200_000, "c") });
+  void call($, { code: "a" });
+  await k.advance(30_000);
+  // A running job: the wait returns when it ends.
+  const w1 = call($, { wait: 1 });
+  await k.advance(10_000);
+  expect(String((await w1).result)).toMatch(/^#1\b[\s\S]*=> a/);
+  await k.advance(60_000);
+  expect(k.submits).toEqual([]);
+  // A job that finished during the turn: the wait returns at once, and the turn's end sends nothing.
+  await $.turn.start({ turnId: "t1", text: "" } as any);
+  void call($, { code: "b" });
+  await k.advance(40_000);
+  expect(String((await call($, { wait: 2 })).result)).toMatch(/^#2\b[\s\S]*=> b/);
+  await $.turn.complete({ turnId: "t1", reason: "answer", answer: "" } as any);
+  await k.settle();
+  expect(k.submits).toEqual([]);
+  // A wait that runs out says the job is still running.
+  void call($, { code: "c" });
+  await k.advance(30_000);
+  const w3 = call($, { wait: 3, seconds: 5 });
+  await k.advance(5000);
+  const still = await w3;
+  expect(String(still.result)).toContain("#3 is still running");
+  expect(still.isError).toBeUndefined();
+});
+
+test("a call with more than one of code, wait and cancel, or a field its kind ignores, is refused", SLOW, async ($, on) => {
+  const k = await startTimed($, on, {});
+  for (const input of [{ code: "1", wait: 1 }, { wait: 1, cancel: 1 }, { code: "1", cancel: 1 }]) {
+    const r = await call($, input);
+    expect(r.isError).toBe(true);
+    expect(String(r.result)).toContain("one of code, wait or cancel");
+  }
+  expect(String((await call($, {})).result)).toContain("code, wait or cancel is required");
+  // Fields that would be ignored are refused too, so the model doesn't think they took effect.
+  for (const [input, says] of [[{ reset: true, wait: 1 }, "reset goes with code or alone"], [{ reset: true, cancel: 1 }, "reset goes with code or alone"], [{ code: "1", seconds: 5 }, "seconds goes with wait"], [{ seconds: 5 }, "seconds goes with wait"]] as const) {
+    const r = await call($, input);
+    expect(r.isError).toBe(true);
+    expect(String(r.result)).toContain(says);
+  }
+  expect(k.paths()).not.toContain("/run");
+  expect(k.paths()).not.toContain("/reset");
+});
+
+test("reset: false and null fields count as absent, since a model filling the schema may send them on every call", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000), quick: ends(0, "1") });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  const w = call($, { wait: 1, reset: false, seconds: 5, code: null, cancel: null });
+  await k.advance(5000);
+  expect(String((await w).result)).toContain("#1 is still running after 5 s of waiting");
+  expect(String((await call($, { cancel: 2, reset: false, wait: null, seconds: null })).result)).toContain("#2 cancelled");
+  const r = call($, { code: "quick", reset: false, wait: null, cancel: null, seconds: null });
+  await k.advance(1);
+  expect(String((await r).result)).toBe("=> 1");
+  expect(k.paths()).not.toContain("/reset");
+});
+
+test("cancel stops a background script", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(100_000), other: ends(100_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  // The model cancels in its turn; the result message follows at the turn's end.
+  await $.turn.start({ turnId: "t1", text: "" } as any);
+  const r = await call($, { cancel: 1 });
+  expect(String(r.result)).toContain("#1 cancelled");
+  expect(k.posts.find(p => p.path === "/cancel")?.body).toMatchObject({ cell: "k1" });
+  await k.settle();
+  expect(k.submits).toEqual([]);
+  await $.turn.complete({ turnId: "t1", reason: "answer", answer: "" } as any);
+  await k.settle();
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1\b[\s\S]*Error: cancelled/);
+  expect((await call($, { cancel: 1 })).isError).toBe(true); // already ended
+  // The person stops one with /repl stop N; /repl jobs lists them.
+  void call($, { code: "other" });
+  await k.advance(30_000);
+  expect((await $.command.run({ command: "repl", args: "jobs" } as any)).text).toMatch(/#1 cancelled[\s\S]*#2 running/);
+  expect((await $.command.run({ command: "repl", args: "stop 2" } as any)).text).toContain("#2 cancelled");
+  await k.settle();
+  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2"]);
+  expect(k.submits.length).toBe(2);
+  expect(k.submits[1]).toMatch(/^#2\b[\s\S]*cancelled/);
+});
+
+test("cancel during a host call: the script isn't answered, its message says cancelled, and the kernel's stop doesn't wait", SLOW, async ($, on) => {
+  const gates: (() => void)[] = [];
+  on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => gates.push(r)), { result: { stdout: "late" } as never, text: "late" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
+  const k = await startTimed($, on, { build: { at: 1000, events: [bash, { status: "done", output: "", value: "built" }] } });
+  void call($, { code: "build" });
+  await k.advance(30_000);
+  expect(String((await call($, { cancel: 1 })).result)).toContain("#1 cancelled");
+  // Cancelled once: a second cancel, while its host call still runs, is refused.
+  expect((await call($, { cancel: 1 })).isError).toBe(true);
+  gates.shift()!();
+  await k.settle();
+  expect(k.paths().slice(k.paths().indexOf("/cancel"))).not.toContain("/resume");
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1 cancelled \(a repl script in the background\):\nError: cancelled$/);
+  // A cancelled script whose host call still runs doesn't hold the kernel's stop open.
+  void call($, { code: "build" });
+  await k.advance(30_000);
+  await call($, { cancel: 2 });
+  await $.session.end({} as any);
+  expect(k.paths()).toContain("/stop");
+  gates.shift()!();
+});
+
+test("a background script whose kernel is gone is delivered as an error that says the kernel was lost", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(100_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  k.state.down = true;
+  await k.advance(20_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1 failed[\s\S]*Error: the kernel was lost/);
+});
+
+test("a subagent's reset in its own kernel leaves the main session's background scripts running", { ...SLOW, options: { subagents: "own" } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  expect(String((await call($, { reset: true, agentId: "agent-a" })).result)).toBe("kernel reset");
+  expect(k.paths()).not.toContain("/cancel");
+  expect((await $.command.run({ command: "repl", args: "jobs" } as any)).text).toBe("#1 running");
+});
+
+// A 1 s threshold keeps the fake clock's timers few, so eight scripts fit in the test's time.
+test("at most 8 background scripts at once", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  for (let i = 0; i < 8; i++) {
+    void call($, { code: "long" });
+    await k.advance(1000);
+  }
+  const runs = k.paths().filter(p => p === "/run").length;
+  const r = await call($, { code: "long" });
+  expect(r.isError).toBe(true);
+  expect(String(r.result)).toMatch(/^8 repl scripts are already running, the most at once:/);
+  expect(k.paths().filter(p => p === "/run").length).toBe(runs);
+  // Once one is cancelled, a new script runs again.
+  await call($, { cancel: 3 });
+  void call($, { code: "long" });
+  await k.settle();
+  expect(k.paths().filter(p => p === "/run").length).toBe(runs + 1);
+});
+
+test("nine parallel calls: eight run and move to the background, the ninth is refused", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  // A subagent's call waits for its script, so it takes none of the eight.
+  void call($, { code: "long", agentId: "agent-a" });
+  await k.settle();
+  // One assistant message with nine repl tool uses: Claude Code runs them side by side.
+  const rs = Array.from({ length: 9 }, () => call($, { code: "long" }));
+  await k.advance(1000);
+  const results = (await Promise.all(rs)).map(r => String(r.result));
+  expect(results.filter(t => /still running after 1 s/.test(t)).length).toBe(8);
+  expect(results.filter(t => /^8 repl scripts are already running, the most at once:/.test(t)).length).toBe(1);
+  expect(k.paths().filter(p => p === "/run").length).toBe(9);
+});
+
+test("no detach with the option off or in a subagent: the option off", { ...SLOW, options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(40_000, "40") });
+  const r = call($, { code: "long" });
+  await k.advance(40_000);
+  expect(String((await r).result)).toBe("=> 40");
+  expect(k.posts.every(p => p.body.waitMs === undefined)).toBe(true);
+  expect(k.paths()).not.toContain("/sleep");
+});
+
+test("no detach with the option off or in a subagent: a subagent", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(40_000, "40") });
+  const r = call($, { code: "long", agentId: "agent-a" });
+  await k.advance(40_000);
+  expect(String((await r).result)).toBe("=> 40");
+  expect(k.posts.every(p => p.body.waitMs === undefined)).toBe(true);
+});
+
+test("a background script that makes more than maxCalls host calls is stopped as in the foreground", { ...SLOW, options: { maxCalls: 2 } }, async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  const read = (n: number) => ({ status: "call", callId: `c${n}`, kind: "tool", payload: { tool: "Read", args: {} } });
+  const k = await startTimed($, on, { calls: { at: 35_000, events: [read(1), read(2), read(3), { status: "done", output: "", value: "all" }] } });
+  void call($, { code: "calls" });
+  await k.advance(40_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1\b[\s\S]*Error: the script made more than 2 host calls and was stopped/);
+  expect(k.posts.find(p => p.path === "/cancel")?.body).toMatchObject({ cell: "k1" });
+});
+
+test("session end and reset cancel background scripts", SLOW, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  const r = await call($, { reset: true });
+  expect(String(r.result)).toContain("cancelled #1");
+  const cancelAt = k.paths().indexOf("/cancel");
+  expect(cancelAt).toBeGreaterThan(-1);
+  expect(k.paths().indexOf("/reset")).toBeGreaterThan(cancelAt);
+  expect(k.posts[cancelAt]!.body.cell).toBe("k1");
+  // The person's /repl reset does the same.
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  expect((await $.command.run({ command: "repl", args: "reset" } as any)).text).toBe("kernel reset; cancelled #2");
+  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2"]);
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  await $.session.end({} as any);
+  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2", "k3"]);
+  // The kernel stops at once: a cancelled job doesn't hold it open.
+  expect(k.paths().indexOf("/stop")).toBeGreaterThan(k.paths().lastIndexOf("/cancel"));
+  // The session is ending: its cancelled script sends no message.
+  await k.settle();
+  expect(k.submits.some(t => t.startsWith("#3"))).toBe(false);
+});
+
+const guide = async ($: any, on: On) => {
+  on("env.get", () => ({ value: undefined }));
+  on("tool.describe", () => ({ description: "short" }));
+  on("tool.list", () => ({ value: [] }));
+  await start($, on, () => ({ status: "done", output: "" }));
+  return (await $.tool.describe({ tool: "mcp__code-mode__repl", description: "short", provider: { plugin: "code-mode", tier: "user" } } as any)).description as string;
+};
+
+test("the guide says a long call moves to the background, how to wait for it, stop it and read its result once", async ($, on) => {
+  const d = await guide($, on);
+  for (const t of ["still running after 30 s moves to the background", "a receipt that names it", "repl({ wait: n })", "repl({ cancel: n })", "arrives as a message", "delivered once", "At most 8 scripts run at once, waited for or in the background; a call past that is refused.", "A subagent's calls always wait"]) expect(d).toContain(t);
+  expect(d).not.toContain("however long it runs");
+});
+
+test("with backgroundAfterSeconds 0 the guide says a call waits for its script", { options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
+  const d = await guide($, on);
+  expect(d).toContain("A call waits for its script to end, however long it runs.");
+  expect(d).not.toContain("repl({ wait");
+});
+
+test("guide.ts, for a launcher's system prompt, takes the backgroundAfterSeconds the mod is given", () => {
+  expect(systemGuide(["preferred"])).toBe(section("preferred", "shared", 30));
+  expect(systemGuide([])).toBe(section("exclusive", "shared", 30));
+  expect(systemGuide(["preferred", "90"])).toContain("still running after 90 s moves to the background");
+  const off = systemGuide(["exclusive", "0"]);
+  expect(off).toContain("A call waits for its script to end, however long it runs.");
+  expect(off).not.toContain("repl({ wait");
 });
