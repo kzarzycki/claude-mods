@@ -34,6 +34,8 @@ HOOK
   expect "\$ runs through the Bash tool" "$T/tool.jsonl" 'shell: via-bash'
   expect "grep's exit 1 is an answer" "$T/tool.jsonl" 'grep: answer'
   expect "a Read the hook blocks reaches the script as an error" "$T/tool.jsonl" 'blocked: refused'
+  # The script caught that refusal, so the result carries it (#57).
+  expect "a refusal the script caught still shows in the result" "$T/tool.jsonl" 'refused while this script ran:\\n- Read [^ ]*hk/blocked.txt: [^"]*blocked by the e2e hook'
   touch "$T/hook.log"
   expect "the hook sees the script's Read" "$T/hook.log" '"tool":"Read".*hk/a.txt'
   expect "the hook sees exists() as a Bash call" "$T/hook.log" '"tool":"Bash".*test -e.*hk/none.txt'
