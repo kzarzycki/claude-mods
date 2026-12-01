@@ -11,6 +11,7 @@ for name in \
   "wait returns the result and the message is not sent twice" \
   "cancel stops a background script" \
   "at most 8 background scripts at once" \
+  "nine parallel calls: eight run and move to the background, the ninth is refused" \
   "no detach with the option off or in a subagent: the option off" \
   "no detach with the option off or in a subagent: a subagent" \
   "session end and reset cancel background scripts"; do

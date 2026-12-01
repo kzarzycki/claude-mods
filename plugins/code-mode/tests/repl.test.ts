@@ -141,7 +141,8 @@ test("/next and /resume name the script's cell, so scripts running side by side 
 });
 
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
-// agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one.
+// agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
+// tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
 
 test("with no bun found, repl fails with one line naming the install command, and no kernel starts", async ($, on) => {
   const posts = await start($, on, () => ({ status: "done", output: "", value: "1" }), [], "");

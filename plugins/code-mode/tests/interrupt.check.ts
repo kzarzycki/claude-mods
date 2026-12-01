@@ -1,7 +1,8 @@
-// Interrupt cases for the repl hook, against a stub kernel: `bun plugins/code-mode/tests/interrupt.check.ts`.
+// Cases for the repl hook that need what the kit's `claude plugin test` doesn't give a hook (an abort
+// signal, a subagent's id), so this drives register() directly against a stub kernel:
+// `bun plugins/code-mode/tests/interrupt.check.ts`.
 // An abort at any point before the script's result is accepted must cancel the cell (once it has one)
-// and report "interrupted", never the script's value. The kit's `claude plugin test` hands a hook no
-// abort signal, so this drives register() directly.
+// and report "interrupted", never the script's value.
 import { register } from "../hooks/register";
 
 // Bun runs this; the mod's tsconfig carries only Claude Code's types, so name the two globals used here.
@@ -116,6 +117,43 @@ for (const [name, reply, sent, during = {}] of cases) {
   const ok = result?.isError === true && /interrupted/.test(String(result.result)) && submits.length === 1 && new RegExp(`^#${n} finished[\\s\\S]*=> finished`).test(submits[0] ?? "");
   console.log(`${ok ? "ok  " : "FAIL"} an interrupted wait returns at once and leaves the result to arrive as a message`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ n, result, submits })));
+}
+// A background script that calls agent() gets its subagent's answer: the hand-back answers the call
+// after the repl call has returned its receipt, and the result message carries it.
+{
+  const submits: string[] = [];
+  const posts: { path: string; body: any }[] = [];
+  let now = 0;
+  let answered!: (v: unknown) => void;
+  const answer = new Promise(r => (answered = r));
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-1" }) },
+    prompt: { submit: async (p: { text: string }) => (submits.push(p.text), {}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string, init: { body: string }) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(init.body ?? "{}");
+      posts.push({ path, body });
+      if (path === "/run") return reply(agentCall);
+      // The first wait for the subagent runs to the threshold; the next one waits for its hand-back.
+      if (path === "/next" && body.waitMs !== undefined) return (now = 30_000), reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return reply({ status: "done", cell: "g.k1", output: "", value: JSON.stringify(await answer) });
+      if (path === "/answer") answered(body.value);
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const receipt = await hooks.get("repl")!(engine, { code: "await agent('p')" }, { signal: new AbortController().signal });
+  const n = Number(/^#(\d+) is still running/.exec(String(receipt.result))?.[1]);
+  const handback = await hooks.get("tool.call")!(engine, { tool: "SubagentHandback", agentId: "sub-1", message: "AGENTOK" }, pass);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const ok = n > 0 && /Delivered to the repl script/.test(String(handback.result)) && posts.some(p => p.path === "/answer" && p.body.callId === "c1" && p.body.value === "AGENTOK")
+    && submits.length === 1 && new RegExp(`^#${n} finished[\\s\\S]*=> "AGENTOK"`).test(submits[0] ?? "");
+  console.log(`${ok ? "ok  " : "FAIL"} a background script's agent() gets its subagent's answer, and the result message carries it`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ receipt, handback, posts, submits })));
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);
