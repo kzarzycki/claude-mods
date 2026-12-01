@@ -125,7 +125,7 @@ declare function judge(question: object, state: unknown): Promise<unknown>;
 /** What the guide says about a long call, by the backgroundAfterSeconds option (0: off). */
 function longCalls(after: number): string {
   if (after <= 0) return "A call waits for its script to end, however long it runs.";
-  return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run in the background at once. A subagent's calls always wait for their script.`;
+  return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
 }
 
 /** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. ../guide.ts prints it for a launcher's system prompt. */
@@ -172,7 +172,7 @@ const agentCalls = new Map<string, { callId: string; schema?: unknown; at: strin
 // ponytail: grows for the session's life (a few ids per agent() call).
 const scriptAgents = new Set<string>();
 
-/** The most background scripts unsettled at once: Claude Code's own cap. */
+/** The most scripts unsettled at once, waited for or in the background: Claude Code's own cap. */
 const MAX_JOBS = 8;
 /** The kernel's longest wait per request, under the host's ~30 s fetch limit. */
 const KERNEL_WAIT_MS = 20_000;
@@ -198,6 +198,8 @@ type Job = {
 /** Background scripts by number; the number counts per session. */
 const jobs = new Map<number, Job>();
 let jobSeq = 0;
+/** Timed scripts (a call with a deadline) not yet settled: running in the foreground, or as a job. The cap counts these. */
+let unsettled = 0;
 /** A main-session turn is running: a result that ends now waits for its end, so a wait in the turn can still take it. */
 let busy = false;
 
@@ -629,14 +631,16 @@ export const register: Register = (on, options) => {
     if (typeof input.code !== "string" || !input.code.trim()) return reset ? { result: reset } : { isError: true, result: "code, wait or cancel is required" };
     const run: Run = { cell: "", signal: next.signal };
     // A subagent's call never detaches: its turn can end before the script, and the result would reach the wrong session.
-    if (backgroundAfter > 0 && !e.agentId) {
-      // Unsettled: a cancelled script whose host call still runs counts until it unwinds.
-      const live = [...jobs.values()].filter(j => !j.final).length;
-      if (live >= MAX_JOBS) return { isError: true, result: `${MAX_JOBS} background scripts are running, the most at once: wait for one (repl({ wait: n })) or cancel one (repl({ cancel: n })) first` };
-      run.deadline = (await $.clock.now()) + backgroundAfter * 1000;
-    }
+    if (backgroundAfter > 0 && !e.agentId) run.deadline = (await $.clock.now()) + backgroundAfter * 1000;
+    // Counted from the call, not from its detach, since calls made side by side detach together. No await
+    // between the check and the count. A cancelled script whose host call still runs counts until it unwinds.
+    if (run.deadline !== undefined && unsettled >= MAX_JOBS) return { isError: true, result: `${MAX_JOBS} repl scripts are already running, the most at once: wait for one (repl({ wait: n })) or cancel one (repl({ cancel: n })) first` };
     const detached = new Promise<undefined>(r => (run.onDetach = () => r(undefined)));
     const script = runScript($, input.code, maxCalls, run, at);
+    if (run.deadline !== undefined) {
+      unsettled++;
+      void script.then(() => unsettled--, () => unsettled--);
+    }
     const ev = run.deadline === undefined ? await script : await Promise.race([script, detached]);
     if (!ev) return { result: receipt(addJob($, at, run, script).n, backgroundAfter) };
     return ev.status === "error" ? { isError: true, result: render(ev) } : { result: render(ev) };

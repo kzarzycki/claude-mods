@@ -614,13 +614,24 @@ test("at most 8 background scripts at once", { ...SLOW, options: { backgroundAft
   const runs = k.paths().filter(p => p === "/run").length;
   const r = await call($, { code: "long" });
   expect(r.isError).toBe(true);
-  expect(String(r.result)).toContain("8");
+  expect(String(r.result)).toMatch(/^8 repl scripts are already running, the most at once:/);
   expect(k.paths().filter(p => p === "/run").length).toBe(runs);
   // Once one is cancelled, a new script runs again.
   await call($, { cancel: 3 });
   void call($, { code: "long" });
   await k.settle();
   expect(k.paths().filter(p => p === "/run").length).toBe(runs + 1);
+});
+
+test("nine parallel calls: eight run and move to the background, the ninth is refused", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  // One assistant message with nine repl tool uses: Claude Code runs them side by side.
+  const rs = Array.from({ length: 9 }, () => call($, { code: "long" }));
+  await k.advance(1000);
+  const results = (await Promise.all(rs)).map(r => String(r.result));
+  expect(results.filter(t => /still running after 1 s/.test(t)).length).toBe(8);
+  expect(results.filter(t => /^8 repl scripts are already running, the most at once:/.test(t)).length).toBe(1);
+  expect(k.paths().filter(p => p === "/run").length).toBe(8);
 });
 
 test("no detach with the option off or in a subagent: the option off", { ...SLOW, options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
