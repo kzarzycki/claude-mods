@@ -522,18 +522,25 @@ async function cancelJobs($: EngineInterface, why: string, at?: string, quiet = 
   return live.map(j => j.n);
 }
 
-/** repl({ wait }): the job's result when it ends, or a still-running line after `seconds`. */
-async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<string> {
+/** repl({ wait }): the job's result when it ends, or a still-running line after `seconds`; undefined when interrupted. */
+async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<string | undefined> {
+  // An interrupted call can't show the model anything, so it returns at once and takes no result.
+  let stop!: () => void;
+  const aborted = new Promise<void>(r => (stop = r));
+  signal?.addEventListener("abort", stop, { once: true });
   job.waiting++;
   try {
     const end = (await $.clock.now()) + seconds * 1000;
     // Each wait is a /sleep inside $.http.fetch, which the hook budget doesn't count.
     for (let l = end - (await $.clock.now()); !job.final && l > 0 && !signal?.aborted; l = end - (await $.clock.now())) {
-      await Promise.race([job.ended, post($, "/sleep", { ms: Math.min(KERNEL_WAIT_MS, l) }, job.at).catch(() => $.clock.sleep(Math.min(1000, l)))]);
+      await Promise.race([job.ended, aborted, post($, "/sleep", { ms: Math.min(KERNEL_WAIT_MS, l) }, job.at).catch(() => $.clock.sleep(Math.min(1000, l)))]);
     }
   } finally {
     job.waiting--;
+    signal?.removeEventListener("abort", stop);
   }
+  // Not delivered: the turn's end sends the result as a message.
+  if (signal?.aborted) return undefined;
   if (!job.final) return `#${job.n} is still running after ${seconds} s of waiting: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.`;
   job.delivered = true;
   return result(job);
@@ -604,7 +611,8 @@ export const register: Register = (on, options) => {
       if (!job) return { isError: true, result: `no background script #${n}` };
       if (input.wait !== undefined) {
         const seconds = typeof input.seconds === "number" && input.seconds >= 0 ? input.seconds : 300;
-        return { result: await waitJob($, job, seconds, next.signal) };
+        const text = await waitJob($, job, seconds, next.signal);
+        return text === undefined ? { isError: true, result: "interrupted" } : { result: text };
       }
       if (!(await cancelJob($, job, "cancelled"))) return { isError: true, result: `#${n} already ${word(job)}` };
       return { result: `#${n} cancelled; its result arrives as a message.` };

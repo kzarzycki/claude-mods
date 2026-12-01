@@ -6,10 +6,12 @@ import { register } from "../hooks/register";
 
 // Bun runs this; the mod's tsconfig carries only Claude Code's types, so name the two globals used here.
 declare const console: { log(...args: unknown[]): void }, process: { exit(code: number): never };
+declare function setTimeout(fn: (value?: unknown) => void, ms?: number): unknown;
 
 const hooks = new Map<string, Function>();
 register(((name: string, match: object | Function, handler?: Function) => {
   if (typeof match !== "function" && handler && name === "tool.call") hooks.set("repl", handler);
+  else if (typeof match === "function") hooks.set(name, match);
 }) as never, {} as never);
 
 type Reply = (path: string, abort: () => void) => object;
@@ -75,6 +77,45 @@ for (const [name, reply, sent, during = {}] of cases) {
   const ok = /still running after 30 s/.test(String(result.result)) && !requests.includes("/cancel") && nexts >= 2;
   console.log(`${ok ? "ok  " : "FAIL"} abort after the call moved to the background: the script runs on, not cancelled`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
+}
+// An interrupted repl({ wait }) returns at once, and the result it was waiting for still arrives as a
+// message: the aborted call can't show it to the model.
+{
+  const controller = new AbortController();
+  const submits: string[] = [];
+  let now = 0;
+  let finish!: () => void;
+  const finished = new Promise<void>(r => (finish = r));
+  const answer = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    prompt: { submit: async (p: { text: string }) => (submits.push(p.text), {}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/run") return (now = 30_000), answer({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return await finished, answer(done);
+      if (path === "/sleep") return new Promise(() => {}); // a long wait that only the abort cuts
+      return answer({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const ticks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  await hooks.get("turn.start")!(engine, {}, pass);
+  const receipt = await hooks.get("repl")!(engine, { code: "'finished'" }, { signal: new AbortController().signal });
+  const n = Number(/^#(\d+)/.exec(String(receipt.result))?.[1]);
+  const waiting = hooks.get("repl")!(engine, { wait: n }, { signal: controller.signal });
+  await ticks();
+  controller.abort();
+  const result = await Promise.race([waiting, new Promise(r => setTimeout(() => r("still waiting"), 500))]) as any;
+  finish();
+  await ticks();
+  await hooks.get("turn.complete")!(engine, {}, pass);
+  await ticks();
+  const ok = result?.isError === true && /interrupted/.test(String(result.result)) && submits.length === 1 && new RegExp(`^#${n} finished[\\s\\S]*=> finished`).test(submits[0] ?? "");
+  console.log(`${ok ? "ok  " : "FAIL"} an interrupted wait returns at once and leaves the result to arrive as a message`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ n, result, submits })));
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);
