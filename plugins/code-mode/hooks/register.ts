@@ -756,7 +756,7 @@ export const register: Register = (on, options) => {
     if (input.reset && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
     if (input.seconds !== undefined && input.wait === undefined) return { isError: true, result: "seconds goes with wait" };
     if (input.timeout !== undefined && input.code === undefined) return { isError: true, result: "timeout goes with code" };
-    if (input.timeout !== undefined && !(typeof input.timeout === "number" && Number.isFinite(input.timeout) && input.timeout >= 0)) return { isError: true, result: "timeout is a number of seconds, 0 for no limit" };
+    if (input.timeout !== undefined && !(typeof input.timeout === "number" && input.timeout >= 0)) return { isError: true, result: "timeout is a number of seconds, 0 for no limit" };
     if (input.wait !== undefined || input.cancel !== undefined) {
       const n = Number(input.wait ?? input.cancel);
       const job = jobs.get(n);

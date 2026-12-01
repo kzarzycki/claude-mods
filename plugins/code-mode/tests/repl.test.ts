@@ -1190,6 +1190,22 @@ test("scriptTimeoutSeconds sets the default timeout; a call's own timeout, 0 for
   const none = call($, { code: "quick", timeout: 0 });
   await k.advance(20_000);
   expect(String((await none).result)).toBe("=> 20");
+  // A script the person runs with /repl takes the default too.
+  const typed = $.command.run({ command: "repl", args: "forever" } as any);
+  await k.advance(5000);
+  expect((await typed).text).toBe(overTime(5));
+});
+
+test("a failed agent() spawn takes none of the script's time: its timeout still runs out", SLOW, async ($, on) => {
+  // The kit's agent.spawn gives no agent id, so the spawn fails at once and the script waits on.
+  const spawn = { status: "call", callId: "c1", kind: "agent", payload: { prompt: "p" } };
+  const k = await startTimed($, on, { spawns: { at: 1000, events: [spawn] } });
+  let returned = false;
+  const r = call($, { code: "spawns", timeout: 5 }).then((x: any) => ((returned = true), x));
+  await k.advance(4999);
+  expect(returned).toBe(false);
+  await k.advance(1);
+  expect(String((await r).result)).toMatch(new RegExp(`^${overTime(5).replace(/[()]/g, "\\$&")}\nTool calls at the stop:\n- agent p: failed`));
 });
 
 test("timeout is a number of seconds that goes with code; null counts as absent", SLOW, async ($, on) => {
