@@ -708,8 +708,8 @@ function callNote(ev: Event, calls: Call[] = []): string {
 const pictures = (n: number) => (n === 1 ? "1 picture read in this script is" : `${n} pictures read in this script are`);
 
 /** After a finished script's output, the pictures it read that its result doesn't show. A script that threw shows none, and says nothing of them. */
-function pictureNote(ev: Event, run: Run | undefined, carries: boolean): string {
-  if (ev.status !== "done" || !run) return "";
+function pictureNote(ev: Event, run: Run, carries: boolean): string {
+  if (ev.status !== "done") return "";
   const unshown = (run.unshown ?? 0) + (carries ? 0 : (run.pictures?.length ?? 0));
   if (!unshown) return "";
   return carries
@@ -718,11 +718,11 @@ function pictureNote(ev: Event, run: Run | undefined, carries: boolean): string 
 }
 
 /** A script's result as text. carries: the pictures go with it (a repl call's result), so the note counts only those past the cap. */
-function render(ev: Event, run?: Run, carries = true): string {
+function render(ev: Event, run: Run, carries = true): string {
   let out = "(script still running)";
   if (ev.status === "error") out = [ev.output, `Error: ${ev.error}`].filter(Boolean).join("\n");
   if (ev.status === "done") out = [ev.output, ev.value !== undefined ? `=> ${ev.value}` : ""].filter(Boolean).join("\n") || "(no output)";
-  return [out, callNote(ev, run?.calls), pictureNote(ev, run, carries)].filter(Boolean).join("\n");
+  return [out, callNote(ev, run.calls), pictureNote(ev, run, carries)].filter(Boolean).join("\n");
 }
 
 /** What a repl call answers: the text, and when the script finished and read pictures, the text then the pictures as content blocks. */

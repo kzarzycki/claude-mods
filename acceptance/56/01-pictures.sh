@@ -8,6 +8,7 @@ failed=$?
 for name in \
   "a picture read in a script is part of the result" \
   "a result with no picture carries no content blocks" \
+  "/repl, typed by the person, says a picture its script read is not shown there" \
   "a background script's pictures come with wait, and its message says they can't be shown there" \
   "repl runs without a permission prompt, as when it answered ahead of the check, and a deny still stands" \
   "the guide says how to look at a picture from a script, and the caps"; do
