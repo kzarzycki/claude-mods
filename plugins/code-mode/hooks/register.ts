@@ -154,7 +154,7 @@ Merge into one script: independent steps (fan them out with \`Promise.all\`); st
 Merging the tests into a script makes it cheap to pick a narrow test command once and never revisit it, so the proof runs the command the repo documents for its tests (its task runner or \`docs/agents/*\`), not a list of changed test files: narrow runs are for iterating, and the last run before you report is the repo's own. When a fake replaces something with structure (a tree, parent/child, cascades), it keeps that structure, so the test goes through it.
 A script's output is its last expression's value plus anything it \`self.log(...)\`s along the way. What it returns is added to your context and stays there; the value itself stays in the REPL whether you return it or not. So return what you want to read now, and keep the rest in variables to slice or search later. Each part of what a script returns (each key of a returned object, what it logged) is shown cut to about 20,000 characters, head and tail kept, with a marker where the middle went. Promise values inside a returned object are awaited for you (\`({status: $\`git status\`, branches: $\`git branch\`})\` needs no awaits); a promise used inline — concatenated, interpolated, passed to another call — needs \`await\`. \`console.*\` goes to a bounded in-memory ring rather than into your context; \`console.tail(n)\` reads it back.
 To keep a long output out of your context, return \`preview(out)\` or \`preview(out, 2000)\` instead of the output itself: it gives the first characters, and when \`out\` is an awaited \`$\` result (not its \`.text()\` string), it starts with the output's size.
-A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${longCalls(backgroundAfter)} ${timeouts(scriptTimeout)}
+A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). To look at a picture or a screenshot, read it in a script with \`await tools.Read({ file_path })\`: it is shown to you after the call's result (up to ${PICTURES} pictures a script, and none if the script throws; a result that arrives as a message shows none). ${longCalls(backgroundAfter)} ${timeouts(scriptTimeout)}
 ${EXAMPLE}
 ## Declarations
 ${DECLARATIONS}`;
@@ -435,7 +435,21 @@ async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): 
  *  (the call returns its receipt) and the drive goes on with no signal, since its call has returned. */
 // ponytail: every call is kept (maxCalls bounds them); the result lists the first LISTED.
 // timeout: the limit on the script's own running time, in seconds; 0 or unset for none.
-type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean; timeout?: number };
+// pictures: the first PICTURES images its calls returned; unshown counts the rest.
+type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean; timeout?: number; pictures?: Picture[]; unshown?: number };
+
+/** An image block of a tool result, as the model reads it. */
+type Picture = { type: "image"; source: { type: "base64"; media_type: string; data: string } };
+/** The most pictures one script's result shows: Claude Code's own cap. */
+const PICTURES = 8;
+
+/** Keep a picture a script's call returned (a Read of an image) for the script's result. */
+function keepPicture(run: Run, value: unknown) {
+  const r = (value as { result?: { type?: unknown; file?: { base64?: unknown; type?: unknown } } })?.result;
+  if (r?.type !== "image") return;
+  if ((run.pictures ??= []).length < PICTURES) run.pictures.push({ type: "image", source: { type: "base64", media_type: String(r.file?.type), data: String(r.file?.base64) } });
+  else run.unshown = (run.unshown ?? 0) + 1;
+}
 
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
 async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
@@ -565,7 +579,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     }
     const answer = hostCall($, kind, payload, call).then(
       async value => {
-        settle(run, call, call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
+        if (kind === "tool") keepPicture(run, value);
+        settle(run, call,call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
         await leave();
         return { ok: true, value };
       },
@@ -592,8 +607,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
 
 const word = (job: Job) => (job.cancelled ? "cancelled" : !job.final ? "running" : job.final.status === "error" ? "failed" : "finished");
 
-/** A background script's result: its number, then what the call would have returned. */
-const result = (job: Job) => `#${job.n} ${word(job)} (a repl script in the background):\n${render(job.final!, job.run.calls)}`;
+/** A background script's result: its number, then what the call would have returned; a message carries no picture. */
+const result = (job: Job, carries = false) => `#${job.n} ${word(job)} (a repl script in the background):\n${render(job.final!, job.run, carries)}`;
 
 /** Send a finished job's result as a message, unless a wait takes it or a main turn is running (its end sends it). */
 function deliver(job: Job) {
@@ -648,8 +663,8 @@ async function cancelJobs($: EngineInterface, why: string, at?: string, quiet = 
   return live.map(j => j.n);
 }
 
-/** repl({ wait }): the job's result when it ends, or a still-running line after `seconds`; undefined when interrupted. */
-async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<string | undefined> {
+/** repl({ wait }): the job's result when it ends, with its pictures, or a still-running line after `seconds`; undefined when interrupted. */
+async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<Answer | undefined> {
   // An interrupted call can't show the model anything, so it returns at once and takes no result.
   let stop!: () => void;
   const aborted = new Promise<void>(r => (stop = r));
@@ -667,9 +682,9 @@ async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: A
   }
   // Not delivered: the turn's end sends the result as a message.
   if (signal?.aborted) return undefined;
-  if (!job.final) return `#${job.n} is still running after ${seconds} s of waiting: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.`;
+  if (!job.final) return { result: `#${job.n} is still running after ${seconds} s of waiting: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.` };
   job.delivered = true;
-  return result(job);
+  return answer(job.final, job.run, result(job, true));
 }
 
 const receipt = (n: number, after: number) =>
@@ -690,11 +705,31 @@ function callNote(ev: Event, calls: Call[] = []): string {
   return [stopped ? "Tool calls at the stop:" : "Tool calls that were refused while this script ran:", ...shown.slice(0, LISTED).map(c => (stopped ? line(c) : `- ${c.about}: ${c.denied}`)), ...more].join("\n");
 }
 
-function render(ev: Event, calls?: Call[]): string {
+const pictures = (n: number) => (n === 1 ? "1 picture read in this script is" : `${n} pictures read in this script are`);
+
+/** After a finished script's output, the pictures it read that its result doesn't show. A script that threw shows none, and says nothing of them. */
+function pictureNote(ev: Event, run: Run, carries: boolean): string {
+  if (ev.status !== "done") return "";
+  const unshown = (run.unshown ?? 0) + (carries ? 0 : (run.pictures?.length ?? 0));
+  if (!unshown) return "";
+  return carries
+    ? `${unshown} more ${pictures(unshown).slice(2)} not shown: at most ${PICTURES} a script.`
+    : `${pictures(unshown)} not shown here: only a repl call's result carries pictures, so read it in a script again to see it.`;
+}
+
+/** A script's result as text. carries: the pictures go with it (a repl call's result), so the note counts only those past the cap. */
+function render(ev: Event, run: Run, carries = true): string {
   let out = "(script still running)";
   if (ev.status === "error") out = [ev.output, `Error: ${ev.error}`].filter(Boolean).join("\n");
   if (ev.status === "done") out = [ev.output, ev.value !== undefined ? `=> ${ev.value}` : ""].filter(Boolean).join("\n") || "(no output)";
-  return [out, callNote(ev, calls)].filter(Boolean).join("\n");
+  return [out, callNote(ev, run.calls), pictureNote(ev, run, carries)].filter(Boolean).join("\n");
+}
+
+/** What a repl call answers: the text, and when the script finished and read pictures, the text then the pictures as content blocks. */
+type Answer = { result: string; content?: ({ type: "text"; text: string } | Picture)[] };
+function answer(ev: Event, run: Run, text = render(ev, run)): Answer {
+  const shown = ev.status === "done" ? run.pictures ?? [] : [];
+  return shown.length ? { result: text, content: [{ type: "text", text }, ...shown] } : { result: text };
 }
 
 export const register: Register = (on, options) => {
@@ -747,7 +782,16 @@ export const register: Register = (on, options) => {
     return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout) };
   });
 
-  on("tool.call", { tool: TOOL_ID }, async ($, e, next) => {
+  // repl is answered at tool.run, once the call is allowed, since only an answer there carries pictures to
+  // the model (`content`); at tool.call the engine reads `result` alone. A tool.call answer skipped the
+  // permission check, so repl never asked: the mode's ask is answered with allow here to keep that, and a
+  // deny (a rule, a PreToolUse hook) still stands. The script's own tool calls are checked one by one.
+  on("tool.check", { tool: TOOL_ID }, async ($, e, next) => {
+    const verdict = await next(e);
+    return verdict.decision === "ask" ? { decision: "allow", reason: "code-mode: repl runs its tool calls through their own checks" } : verdict;
+  });
+
+  on("tool.run", { tool: TOOL_ID }, async ($, e, next) => {
     // A model filling the schema may send null for a field it doesn't mean, or reset: false, on every call: those count as absent.
     const raw = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown; timeout?: unknown };
     const input = { code: raw.code ?? undefined, reset: raw.reset === true, wait: raw.wait ?? undefined, seconds: raw.seconds ?? undefined, cancel: raw.cancel ?? undefined, timeout: raw.timeout ?? undefined };
@@ -763,8 +807,8 @@ export const register: Register = (on, options) => {
       if (!job) return { isError: true, result: `no background script #${n}` };
       if (input.wait !== undefined) {
         const seconds = typeof input.seconds === "number" && input.seconds >= 0 ? input.seconds : 300;
-        const text = await waitJob($, job, seconds, next.signal);
-        return text === undefined ? { isError: true, result: "interrupted" } : { result: text };
+        const waited = await waitJob($, job, seconds, next.signal);
+        return waited ?? { isError: true, result: "interrupted" };
       }
       if (!(await cancelJob($, job, "cancelled"))) return { isError: true, result: `#${n} already ${word(job)}` };
       return { result: `#${n} cancelled; its result arrives as a message.` };
@@ -793,7 +837,7 @@ export const register: Register = (on, options) => {
     }
     const ev = run.deadline === undefined ? await script : await Promise.race([script, detached]);
     if (!ev) return { result: receipt(addJob($, at, run, script).n, backgroundAfter) };
-    return ev.status === "error" ? { isError: true, result: render(ev, run.calls) } : { result: render(ev, run.calls) };
+    return ev.status === "error" ? { isError: true, result: render(ev, run) } : answer(ev, run);
   });
 
   // A subagent hands its report back with the SubagentHandback tool; that report answers the
@@ -886,6 +930,6 @@ export const register: Register = (on, options) => {
     }
     const run: Run = { cell: "", signal: next.signal, timeout: scriptTimeout };
     const ev = await runScript($, arg, maxCalls, run, at);
-    return { text: render(ev, run.calls), exitCode: ev.status === "error" ? 1 : 0 };
+    return { text: render(ev, run, false), exitCode: ev.status === "error" ? 1 : 0 };
   });
 };

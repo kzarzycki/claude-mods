@@ -165,6 +165,20 @@ Then reply with only the word DONE." "${E[@]}" --allowedTools "mcp__code-mode__r
   expect "a Bash call longer than the limit runs to its end" "$T/timeout.jsonl" 'not counted\)\\nTool calls at the stop:\\n- Bash sleep 8: finished'
 fi
 
+# Pictures (spec #56): a picture a script reads reaches the model with the call's result. The picture
+# (e2e/fixtures/picture.png) shows the words "OTTER 715" in purple on yellow; the prompt doesn't say so,
+# and exclusive mode leaves the model no Read of its own, so naming them means it saw the picture.
+if want picture && model "pictures"; then
+  mkdir -p "$T/pic"; cp "$ROOT/e2e/fixtures/picture.png" "$T/pic/picture.png"
+  claude_run "$T/pic.jsonl" "Make one repl call whose script is: await tools.Read({ file_path: '$T/pic/picture.png' }); 'read'
+Then reply in one line with the words and the number the picture shows, and its background colour." "${E[@]}" \
+    --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
+  blocks=$(jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | .content | if type == "array" then map(.type) else "text" end' "$T/pic.jsonl" 2>/dev/null | tr '\n' ' ')
+  if [[ "$blocks" == *'["text","image"]'* ]]; then pass "the repl result carries the picture after its text"; else fail "no image block in the repl result ($blocks) in $T/pic.jsonl"; fi
+  jq -r 'select(.type == "result") | .result' "$T/pic.jsonl" > "$T/pic.answer" 2>/dev/null
+  expect "the model reads the picture a script read" "$T/pic.answer" 'OTTER.{0,3}715'
+fi
+
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.
 if want long; then
   claude_run "$T/long.jsonl" "/repl await sleep(45000)
