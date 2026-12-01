@@ -486,8 +486,8 @@ test("a kernel that starts after many quick exits answers", SLOW, async ($, on) 
   expect(String(r.result)).toContain("=> 1");
 });
 
-test("a kernel that keeps exiting at start waits twice as long before each start, up to 5 s, and one that ran a while starts again at once", SLOW, async ($, on) => {
-  const k = await startKernels($, on, n => (n === 8 ? { code: 0, ranMs: 5_000 } : n >= 10 ? "up" : { code: 1 }));
+test("a kernel that keeps exiting at start waits twice as long before each start, up to 5 s, and one that ran 5 s starts again at once", SLOW, async ($, on) => {
+  const k = await startKernels($, on, n => (n === 8 ? { code: 0, ranMs: 5_000 } : n === 9 ? { code: 1, ranMs: 4_999 } : n >= 10 ? "up" : { code: 1 }));
   while (k.starts.length < 10) await tick();
   expect(k.sleeps).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000, 250]);
 });
