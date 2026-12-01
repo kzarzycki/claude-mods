@@ -61,7 +61,7 @@ export const register: Register = (on, options) => {
     if (asked.length === 0) return done;
     try {
       const ids = asked.map((r, i) => `r${i}`);
-      const r = await $.decision.ask({
+      const r = await $.decision.decide({
         purpose: "ttsr",
         state: { assistant_message: e.answer.slice(-4000) },
         questions: Object.fromEntries(asked.map((rule, i) => [ids[i]!, { type: "noul" as const, instructions: rule.question! }])),

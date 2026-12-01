@@ -336,10 +336,10 @@ async function hostCall($: EngineInterface, kind: string, p: any): Promise<unkno
   }
   if (kind === "judge") {
     // Optional: decision-model adds $.decision when it is loaded; code-mode works without it.
-    type Ask = { decision: { ask: (r: object) => Promise<{ answers: Record<string, unknown> }> } };
+    type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string, unknown> }> } };
     let r: { answers: Record<string, unknown> };
     try {
-      r = await ($ as unknown as Ask).decision.ask({ purpose: "repl", state: p.state, questions: { q: p.question } });
+      r = await ($ as unknown as Ask).decision.decide({ purpose: "repl", state: p.state, questions: { q: p.question } });
     } catch (err) {
       if (err instanceof TypeError && /decision/.test(err.message)) throw new Error("judge() needs the decision-model mod");
       throw err;
