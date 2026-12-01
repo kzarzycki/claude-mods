@@ -1,3 +1,5 @@
+# A subagent's time doesn't count either, and the script stops on time once it hands back (against the real kernel).
+bun plugins/code-mode/tests/timeout.check.ts || failed=$((failed + 1))
 #!/usr/bin/env bash
 # Spec #54, Before merge: a script past its timeout is cancelled, time in host calls doesn't count towards it,
 # and every existing repl.test.ts check stays green (no timeout and the setting at 0 change nothing).

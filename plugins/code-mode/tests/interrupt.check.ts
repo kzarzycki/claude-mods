@@ -280,8 +280,9 @@ for (const [how, ends, state, schema] of [
       posts.push({ path, waitMs: body.waitMs });
       if (path === "/run") return (now = 1000), reply(agentCall);
       // The kernel's first wait ends at 6 s with the subagent still running, past the limit had its
-      // time counted; the second lasts until the hand-back; each later one runs its full waitMs. Past the
-      // background threshold (no waitMs) the script ends, so a check that never cancels returns a receipt.
+      // time counted; the second lasts until the hand-back, whose /answer wakes it as the real kernel's
+      // does; each later one runs its full waitMs. Past the background threshold (no waitMs) the script
+      // ends, so a check that never cancels returns a receipt.
       const nexts = posts.filter(p => p.path === "/next").length;
       if (path === "/next" && nexts === 1) return (now = 6000), reply({ status: "wait", cell: "g.k1" });
       if (path === "/next" && nexts === 2) return waiting(), await answer, reply({ status: "wait", cell: "g.k1" });

@@ -301,7 +301,8 @@ test("a stopped script lists its completion and judge calls by their prompt and 
 
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
 // agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
-// tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
+// tests/interrupt.check.ts drives register() with a fake one (agent() from a background script), and
+// tests/timeout.check.ts with the real kernel (a timed script's subagents).
 
 test("with no bun found, repl fails with one line naming the install command, and no kernel starts", async ($, on) => {
   const posts = await start($, on, () => ({ status: "done", output: "", value: "1" }), [], "");
