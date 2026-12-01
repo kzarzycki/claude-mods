@@ -89,6 +89,13 @@ try {
   backs = [{ ms: 100 }];
   await check("a script that runs past its timeout after its subagent hands back stops, not returns", "await agent('a'); await sleep(1500); 'survived'", 0.4,
     (r, ms) => r.startsWith(overTime(0.4)) && ms < 1500);
+  // Overlapping host calls: the clock stays stopped until the last of them ends.
+  backs = [{ ms: 200 }, { ms: 900 }];
+  await check("two subagents side by side: the clock runs again only once both hand back", "const [x, y] = await Promise.all([agent('a'), agent('b')])\nx + y", 0.4,
+    r => r === "=> okok");
+  backs = [{ ms: 900 }], bashMs = 150;
+  await check("a subagent and a $ call side by side: the $ call's end doesn't start the clock", "const p = agent('a')\nawait $`true`\nawait p", 0.4,
+    r => r === "=> ok");
 } finally {
   await hooks.get("session.end")!(engine, {}, pass).catch(() => {});
 }
