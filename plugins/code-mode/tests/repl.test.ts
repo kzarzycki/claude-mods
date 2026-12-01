@@ -169,6 +169,7 @@ test("the guide says to pipe shell input through a heredoc", async ($, on) => {
   const d = (await $.tool.describe({ tool: "mcp__code-mode__repl", description: "short", provider: { plugin: "code-mode", tier: "user" } } as any)).description;
   expect(d).toContain("Don't write a temp file just to feed a shell command");
   expect(d).toContain("git commit -F - <<'EOF'");
+  expect(d).toContain("${{raw: msg}}");
   expect(d).toContain("generic temp paths get clobbered by parallel agents");
 });
 
