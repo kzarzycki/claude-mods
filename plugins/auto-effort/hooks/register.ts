@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from "claude-code";
 
-type Question = Parameters<EngineInterface["decision"]["ask"]>[0]["questions"][string];
+type Question = Parameters<EngineInterface["decision"]["decide"]>[0]["questions"][string];
 
 // auto-effort: asks the decision model how open-ended each prompt is and runs the turn it starts at
 // that effort. Levels and wording copied from oh-my-pi (auto-thinking/classifier.ts), measured there.

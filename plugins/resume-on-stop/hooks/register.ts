@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from "claude-code";
 
-type Question = Parameters<EngineInterface["decision"]["ask"]>[0]["questions"][string];
+type Question = Parameters<EngineInterface["decision"]["decide"]>[0]["questions"][string];
 
 // resume-on-stop: a main-thread turn whose last step was text only is asked about: did it say it would
 // act and then stop? A yes starts one turn telling it to carry on, at most once per prompt.
