@@ -279,6 +279,8 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
   const timers: { at: number; fire: () => void }[] = [];
   const posts: { path: string; body: any }[] = [];
   const submits: string[] = [];
+  /** down: every request to the kernel fails, as when it is gone; refuse: the next n submits are refused. */
+  const state = { down: false, refuse: 0 };
   const cells = new Map<string, { events: Ev[]; rest: Ev[]; waiter?: (e: Ev) => void }>();
   let seq = 0;
   const after = (ms: number, fire: () => void) => {
@@ -311,7 +313,11 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
   on("clock.sleep", () => ({ value: undefined }));
   on("clock.now", () => ({ value: t }));
   on("session.cwd", () => ({ value: "/repo" }));
-  on("prompt.submit", ($, e) => (submits.push(e.text), { text: e.text }));
+  on("prompt.submit", ($, e) => {
+    if (state.refuse > 0 && state.refuse--) throw new Error("refused");
+    submits.push(e.text);
+    return { text: e.text };
+  });
   on("ui.log", () => ({ value: undefined }) as never);
   on("turn.start", ($, e) => ({ turnId: e.turnId }));
   on("turn.complete", () => ({ text: "" }) as never);
@@ -319,6 +325,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
   on("http.fetch", async ($, e) => {
     const path = new URL(e.url).pathname;
     const body = typeof e.init?.body === "string" ? JSON.parse(e.init.body) : {};
+    if (state.down) throw new Error("connect ECONNREFUSED");
     if (path !== "/health") posts.push({ path, body });
     let reply: unknown = { ok: true };
     if (path === "/run") {
@@ -359,7 +366,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
     t = target;
     await settle();
   };
-  return { posts, submits, advance, settle, paths: () => posts.map(p => p.path) };
+  return { posts, submits, advance, settle, state, paths: () => posts.map(p => p.path) };
 }
 
 const call = ($: any, input: object) => $.tool.call({ tool: "mcp__code-mode__repl", ...input });
@@ -391,6 +398,13 @@ test("a script past the threshold returns a receipt and keeps running", async ($
   expect(k.posts[2]).toMatchObject({ path: "/next", body: { cell: "k1" } });
   expect(k.posts[2]!.body.waitMs).toBeUndefined();
   expect(k.submits).toEqual([]);
+  // The number counts per session: a new session's first one is #1 again.
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  const fresh = call($, { code: "long" });
+  await k.advance(30_000);
+  expect(String((await fresh).result)).toMatch(/^#1 /);
 });
 
 test("a host call in flight at the threshold doesn't hold the receipt back", async ($, on) => {
@@ -441,6 +455,16 @@ test("a finished background script's result is submitted once, in the foreground
   expect(k.submits[2]).toMatch(/^#3\b[\s\S]*=> 45/);
   await k.advance(60_000);
   expect(k.submits.length).toBe(3);
+  // A submit the engine refuses is tried again at the next turn's end.
+  k.state.refuse = 1;
+  void call($, { code: "long" });
+  await k.advance(40_000);
+  expect(k.submits.length).toBe(3);
+  await $.turn.start({ turnId: "t2", text: "" } as any);
+  await $.turn.complete({ turnId: "t2", reason: "answer", answer: "" } as any);
+  await k.settle();
+  expect(k.submits.length).toBe(4);
+  expect(k.submits[3]).toMatch(/^#4\b[\s\S]*=> 40/);
 });
 
 test("wait returns the result and the message is not sent twice", async ($, on) => {
@@ -509,6 +533,49 @@ test("cancel stops a background script", async ($, on) => {
 });
 
 // A 1 s threshold keeps the fake clock's timers few, so eight scripts fit in the test's time.
+test("cancel during a host call: the script isn't answered, its message says cancelled, and the kernel's stop doesn't wait", async ($, on) => {
+  const gates: (() => void)[] = [];
+  on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => gates.push(r)), { result: { stdout: "late" } as never, text: "late" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
+  const k = await startTimed($, on, { build: { at: 1000, events: [bash, { status: "done", output: "", value: "built" }] } });
+  void call($, { code: "build" });
+  await k.advance(30_000);
+  expect(String((await call($, { cancel: 1 })).result)).toContain("#1 cancelled");
+  // Cancelled once: a second cancel, while its host call still runs, is refused.
+  expect((await call($, { cancel: 1 })).isError).toBe(true);
+  gates.shift()!();
+  await k.settle();
+  expect(k.paths().slice(k.paths().indexOf("/cancel"))).not.toContain("/resume");
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1 cancelled \(a repl script in the background\):\nError: cancelled$/);
+  // A cancelled script whose host call still runs doesn't hold the kernel's stop open.
+  void call($, { code: "build" });
+  await k.advance(30_000);
+  await call($, { cancel: 2 });
+  await $.session.end({} as any);
+  expect(k.paths()).toContain("/stop");
+  gates.shift()!();
+});
+
+test("a background script whose kernel is gone is delivered as an error that says the kernel was lost", async ($, on) => {
+  const k = await startTimed($, on, { long: ends(100_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  k.state.down = true;
+  await k.advance(20_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1 failed[\s\S]*Error: the kernel was lost/);
+});
+
+test("a subagent's reset in its own kernel leaves the main session's background scripts running", { options: { subagents: "own" } }, async ($, on) => {
+  const k = await startTimed($, on, { long: ends(1_000_000) });
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  expect(String((await call($, { reset: true, agentId: "agent-a" })).result)).toBe("kernel reset");
+  expect(k.paths()).not.toContain("/cancel");
+  expect((await $.command.run({ command: "repl", args: "jobs" } as any)).text).toBe("#1 running");
+});
+
 test("at most 8 background scripts at once", { options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
   for (let i = 0; i < 8; i++) {
@@ -571,6 +638,9 @@ test("session end and reset cancel background scripts", async ($, on) => {
   expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2"]);
   // The kernel stops at once: a cancelled job doesn't hold it open.
   expect(k.paths().indexOf("/stop")).toBeGreaterThan(k.paths().lastIndexOf("/cancel"));
+  // The session is ending: its cancelled script sends no message.
+  await k.settle();
+  expect(k.submits.some(t => t.startsWith("#2"))).toBe(false);
 });
 
 const guide = async ($: any, on: On) => {

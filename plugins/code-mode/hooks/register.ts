@@ -621,7 +621,8 @@ export const register: Register = (on, options) => {
     const run: Run = { cell: "", signal: next.signal };
     // A subagent's call never detaches: its turn can end before the script, and the result would reach the wrong session.
     if (backgroundAfter > 0 && !e.agentId) {
-      const live = [...jobs.values()].filter(j => !j.final && !j.cancelled).length;
+      // Unsettled: a cancelled script whose host call still runs counts until it unwinds.
+      const live = [...jobs.values()].filter(j => !j.final).length;
       if (live >= MAX_JOBS) return { isError: true, result: `${MAX_JOBS} background scripts are running, the most at once: wait for one (repl({ wait: n })) or cancel one (repl({ cancel: n })) first` };
       run.deadline = (await $.clock.now()) + backgroundAfter * 1000;
     }

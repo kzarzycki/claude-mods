@@ -50,5 +50,31 @@ for (const [name, reply, sent, during = {}] of cases) {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
 }
+// After the threshold the call has returned its receipt: an abort of its signal must not reach the
+// script, which runs on and is answered as before.
+{
+  const controller = new AbortController();
+  const requests: string[] = [];
+  let now = 0, nexts = 0;
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    prompt: { submit: async () => ({}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      if (path === "/run") now = 30_000; // the first wait ends at the threshold
+      const reply = path === "/run" ? { status: "wait", cell: "g.k1" } : path === "/next" && ++nexts > 1 ? done : path === "/next" ? { status: "wait", cell: "g.k1" } : { ok: true };
+      return { ok: true, text: JSON.stringify(reply) };
+    } },
+  };
+  const result = await hooks.get("repl")!(engine, { code: "'finished'" }, { signal: controller.signal });
+  controller.abort();
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  const ok = /still running after 30 s/.test(String(result.result)) && !requests.includes("/cancel") && nexts >= 2;
+  console.log(`${ok ? "ok  " : "FAIL"} abort after the call moved to the background: the script runs on, not cancelled`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
+}
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);
