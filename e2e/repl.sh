@@ -153,6 +153,18 @@ Then reply with only the word WAITING. Each time a background result arrives lat
   expect "the model reads the late result" "$T/bg.jsonl" '"result":"[^"]*bg-done-42'
 fi
 
+# Script timeouts (spec #54): a script past its own running time is cancelled with an error that names
+# the limit, and the 8 s it spends inside a Bash call doesn't count, so a 5 s limit isn't cut by it.
+if want timeout && model "script timeout"; then
+  claude_run "$T/timeout.jsonl" "Use the repl tool, one call per step, and nothing else.
+Step 1: call repl with timeout 5 and the code: await new Promise(() => {})
+Step 2: call repl with timeout 5 and the code: await \$\`sleep 8\`; await new Promise(() => {})
+Then reply with only the word DONE." "${E[@]}" --allowedTools "mcp__code-mode__repl"
+  expect "the model passes timeout" "$T/timeout.jsonl" '"timeout":5[,}]'
+  expect "a script past its timeout ends with an error naming the limit" "$T/timeout.jsonl" 'Error: the script ran longer than 5 s \(time in tool calls not counted\)'
+  expect "a Bash call longer than the limit runs to its end" "$T/timeout.jsonl" 'not counted\)\\nTool calls at the stop:\\n- Bash sleep 8: finished'
+fi
+
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.
 if want long; then
   claude_run "$T/long.jsonl" "/repl await sleep(45000)

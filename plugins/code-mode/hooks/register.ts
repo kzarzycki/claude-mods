@@ -131,11 +131,19 @@ function longCalls(after: number): string {
   return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
 }
 
-/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds]. */
-export const systemGuide = ([mode, after]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after));
+/** A number of seconds from a setting or argument: 0 (none) for anything not a positive number. */
+const seconds = (v: unknown) => Math.max(0, Number(v ?? 0) || 0);
+
+/** What the guide says about a script's timeout, by the scriptTimeoutSeconds option (0: none). */
+function timeouts(limit: number): string {
+  return `A call's \`timeout\` (seconds) stops its script once the script has used that much of its own running time, and the call returns an error; time inside its tool calls (a long test run, a subagent) doesn't count. Give one to a script that waits on something that may never come: a promise nothing may settle, a poll of a service that may be down. It can't stop a loop that never awaits.${limit > 0 ? ` Without \`timeout\`, a script stops after ${limit} s; \`timeout: 0\` sets no limit.` : ""}`;
+}
+
+/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds]. */
+export const systemGuide = ([mode, after, limit]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after), seconds(limit));
 
 /** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. */
-export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30): string {
+export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0): string {
   return `# Code Mode
 ${OPENER[mode]}
 The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations at the start of a line persist; indented ones stay in their script. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. \`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below. The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
@@ -146,7 +154,7 @@ Merge into one script: independent steps (fan them out with \`Promise.all\`); st
 Merging the tests into a script makes it cheap to pick a narrow test command once and never revisit it, so the proof runs the command the repo documents for its tests (its task runner or \`docs/agents/*\`), not a list of changed test files: narrow runs are for iterating, and the last run before you report is the repo's own. When a fake replaces something with structure (a tree, parent/child, cascades), it keeps that structure, so the test goes through it.
 A script's output is its last expression's value plus anything it \`self.log(...)\`s along the way. What it returns is added to your context and stays there; the value itself stays in the REPL whether you return it or not. So return what you want to read now, and keep the rest in variables to slice or search later. Each part of what a script returns (each key of a returned object, what it logged) is shown cut to about 20,000 characters, head and tail kept, with a marker where the middle went. Promise values inside a returned object are awaited for you (\`({status: $\`git status\`, branches: $\`git branch\`})\` needs no awaits); a promise used inline — concatenated, interpolated, passed to another call — needs \`await\`. \`console.*\` goes to a bounded in-memory ring rather than into your context; \`console.tail(n)\` reads it back.
 To keep a long output out of your context, return \`preview(out)\` or \`preview(out, 2000)\` instead of the output itself: it gives the first characters, and when \`out\` is an awaited \`$\` result (not its \`.text()\` string), it starts with the output's size.
-A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${longCalls(backgroundAfter)}
+A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${longCalls(backgroundAfter)} ${timeouts(scriptTimeout)}
 ${EXAMPLE}
 ## Declarations
 ${DECLARATIONS}`;
@@ -179,7 +187,7 @@ const supervised = new Set<string>();
 /** Why each kernel last stopped, by socket: a call that finds no kernel answering says it. */
 const lastStop = new Map<string, string>();
 /** Subagents a running script waits on: agentId → the kernel's callId, the schema its answer must match and the kernel it waits in. */
-const agentCalls = new Map<string, { callId: string; schema?: unknown; at: string; settle: (ok: boolean) => void }>();
+const agentCalls = new Map<string, { callId: string; schema?: unknown; at: string; settle: (ok: boolean) => Promise<void> }>();
 
 /** Every subagent a script started; their completion notices belong to the script, not the parent. */
 // ponytail: grows for the session's life (a few ids per agent() call).
@@ -426,7 +434,8 @@ async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): 
 /** One script's run. With a deadline it is timed for the background threshold: past it, onDetach runs
  *  (the call returns its receipt) and the drive goes on with no signal, since its call has returned. */
 // ponytail: every call is kept (maxCalls bounds them); the result lists the first LISTED.
-type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean };
+// timeout: the limit on the script's own running time, in seconds; 0 or unset for none.
+type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean; timeout?: number };
 
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
 async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
@@ -464,9 +473,30 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
   // The threshold is timed inside requests to the kernel (/run and /next with a waitMs, /sleep), since
   // the hook budget doesn't count a wait inside $.http.fetch and would cut an ordinary one.
   const left = async () => (run.deadline === undefined || run.detached ? undefined : run.deadline - (await $.clock.now()));
+  // The script's own clock, for its timeout: time while a host call runs (any of several, an agent()'s
+  // too) is the host's, not the script's. Each change reads the clock first, then updates in one tick.
+  const own = run.timeout ? { limit: run.timeout * 1000, start: await $.clock.now(), host: 0, inFlight: 0, since: 0 } : undefined;
+  const enter = async () => {
+    if (!own) return;
+    const now = await $.clock.now();
+    if (!own.inFlight++) own.since = now;
+  };
+  // A subagent can hand back after its script ended: nothing to count then.
+  const leave = async () => {
+    if (!own || run.ended) return;
+    const now = await $.clock.now();
+    if (!--own.inFlight) own.host += now - own.since;
+  };
+  /** The script's own time left before its timeout; undefined with no timeout, or while a host call runs. */
+  const ownLeft = async () => (!own || own.inFlight ? undefined : own.limit - ((await $.clock.now()) - own.start - own.host));
   const waitMs = async () => {
-    const l = await left();
-    return l === undefined ? undefined : Math.max(0, Math.min(KERNEL_WAIT_MS, l));
+    const ls = [await left(), await ownLeft()].filter((l): l is number => l !== undefined);
+    return ls.length ? Math.max(0, Math.min(KERNEL_WAIT_MS, ...ls)) : undefined;
+  };
+  /** End the script: the kernel cancels its cell, and the call returns the error. */
+  const stop = async (error: string): Promise<Event> => {
+    await post($, "/cancel", { cell, why: error }, at).catch(() => {});
+    return { status: "error", output: "", error };
   };
   const due = async () => {
     const l = await left();
@@ -497,19 +527,19 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
       await post($, "/cancel", { cell, why: "interrupted" }, at).catch(() => {});
       return interrupted;
     }
+    // Checked each time the loop regains control; the kernel's waits end by the time the limit is due.
+    const ownTime = await ownLeft();
+    if (ownTime !== undefined && ownTime <= 0) return await stop(`the script ran longer than ${run.timeout} s (time in tool calls not counted)`);
     if (ev.status === "wait") {
       // The kernel answers "wait" every ~20 s (or at the threshold) so no request outlives the host's fetch limit.
       await due();
       ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
-    if ((run.calls?.length ?? 0) >= maxCalls) {
-      const error = `the script made more than ${maxCalls} host calls and was stopped`;
-      await post($, "/cancel", { cell, why: error }, at).catch(() => {});
-      return { status: "error", output: "", error };
-    }
+    if ((run.calls?.length ?? 0) >= maxCalls) return await stop(`the script made more than ${maxCalls} host calls and was stopped`);
     const { callId, kind, payload } = ev;
     const call = track(run, kind, payload);
+    await enter();
     if (kind === "agent") {
       // Answered later by the subagent's own hand-back (below); meanwhile take the next event. Only a
       // failed spawn answers the call here: once the agent runs, its answer may already be in.
@@ -521,21 +551,27 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
         agentId = spawned.agentId;
       } catch (err) {
         settle(run, call, call.denied !== undefined ? "denied" : "failed");
+        await leave();
         ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}`, waitMs: await waitMs() });
         continue;
       }
-      agentCalls.set(agentId, { callId, schema: payload.schema, at, settle: ok => settle(run, call, ok ? "finished" : "failed") });
+      agentCalls.set(agentId, { callId, schema: payload.schema, at, settle: async ok => {
+        settle(run, call, ok ? "finished" : "failed");
+        await leave();
+      } });
       scriptAgents.add(agentId);
       ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
     const answer = hostCall($, kind, payload, call).then(
-      value => {
+      async value => {
         settle(run, call, call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
+        await leave();
         return { ok: true, value };
       },
-      err => {
+      async err => {
         settle(run, call, "failed");
+        await leave();
         if (err instanceof KernelLost) throw err;
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       },
@@ -667,6 +703,7 @@ export const register: Register = (on, options) => {
   const mode = String(options.mode || "auto");
   const subagents = options.subagents === "own" ? "own" : "shared";
   const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
+  const scriptTimeout = seconds(options.scriptTimeoutSeconds);
 
   session.bun = bun;
 
@@ -691,6 +728,7 @@ export const register: Register = (on, options) => {
           wait: { type: "number", description: "A background script's number: return its result when it ends, or after `seconds`" },
           seconds: { type: "number", description: "How long `wait` waits, in seconds (default 300)" },
           cancel: { type: "number", description: "A background script's number: stop it" },
+          timeout: { type: "number", description: `Stop the script once it has run this many seconds of its own time (time inside its tool calls not counted); 0 for no limit. Default: ${scriptTimeout ? `${scriptTimeout}` : "no limit"}` },
         },
       },
     });
@@ -706,17 +744,19 @@ export const register: Register = (on, options) => {
     if ((await $.env.get("CODE_MODE_GUIDE")) === "system") return { ...r, description: `${DESCRIPTION} How to use it: the Code Mode section of your system prompt.` };
     const offered = new Set((await $.tool.list()).map(t => t.name));
     const exclusive = mode === "exclusive" || (mode === "auto" && EXCLUSIVE_WHEN_MISSING.every(t => !offered.has(t)));
-    return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents, backgroundAfter) };
+    return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout) };
   });
 
   on("tool.call", { tool: TOOL_ID }, async ($, e, next) => {
     // A model filling the schema may send null for a field it doesn't mean, or reset: false, on every call: those count as absent.
-    const raw = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown };
-    const input = { code: raw.code ?? undefined, reset: raw.reset === true, wait: raw.wait ?? undefined, seconds: raw.seconds ?? undefined, cancel: raw.cancel ?? undefined };
+    const raw = e as unknown as { code?: unknown; reset?: unknown; wait?: unknown; seconds?: unknown; cancel?: unknown; timeout?: unknown };
+    const input = { code: raw.code ?? undefined, reset: raw.reset === true, wait: raw.wait ?? undefined, seconds: raw.seconds ?? undefined, cancel: raw.cancel ?? undefined, timeout: raw.timeout ?? undefined };
     if ([input.code, input.wait, input.cancel].filter(v => v !== undefined).length > 1) return { isError: true, result: "give one of code, wait or cancel per call" };
     // A field the call's kind would ignore is refused, so the model doesn't take it as done.
     if (input.reset && (input.wait !== undefined || input.cancel !== undefined)) return { isError: true, result: "reset goes with code or alone, not with wait or cancel" };
     if (input.seconds !== undefined && input.wait === undefined) return { isError: true, result: "seconds goes with wait" };
+    if (input.timeout !== undefined && input.code === undefined) return { isError: true, result: "timeout goes with code" };
+    if (input.timeout !== undefined && !(typeof input.timeout === "number" && input.timeout >= 0)) return { isError: true, result: "timeout is a number of seconds, 0 for no limit" };
     if (input.wait !== undefined || input.cancel !== undefined) {
       const n = Number(input.wait ?? input.cancel);
       const job = jobs.get(n);
@@ -739,7 +779,7 @@ export const register: Register = (on, options) => {
       await $.clock.sleep(200);
     }
     if (typeof input.code !== "string" || !input.code.trim()) return reset ? { result: reset } : { isError: true, result: "code, wait or cancel is required" };
-    const run: Run = { cell: "", signal: next.signal };
+    const run: Run = { cell: "", signal: next.signal, timeout: (input.timeout as number | undefined) ?? scriptTimeout };
     // A subagent's call never detaches: its turn can end before the script, and the result would reach the wrong session.
     if (backgroundAfter > 0 && !e.agentId) run.deadline = (await $.clock.now()) + backgroundAfter * 1000;
     // Counted from the call, not from its detach, since calls made side by side detach together. No await
@@ -765,7 +805,7 @@ export const register: Register = (on, options) => {
       agentCalls.delete(e.agentId);
       const message = (e as unknown as { message?: unknown }).message;
       const answer = agentAnswer(typeof message === "string" ? message : JSON.stringify(message), call.schema);
-      call.settle(answer.ok);
+      await call.settle(answer.ok);
       await post($, "/answer", { callId: call.callId, ...answer }, call.at).catch(() => {});
       // The script is the recipient: answering the hand-back here keeps it out of the parent's
       // conversation, where each report would otherwise start a turn of its own.
@@ -804,7 +844,7 @@ export const register: Register = (on, options) => {
     if (e.agentId && call) {
       agentCalls.delete(e.agentId);
       const answer = e.reason === "answer" ? agentAnswer(e.answer, call.schema) : { ok: false, error: `subagent ended: ${e.reason}` };
-      call.settle(answer.ok);
+      await call.settle(answer.ok);
       await post($, "/answer", { callId: call.callId, ...answer }, call.at).catch(() => {});
     }
     return next(e);
@@ -844,7 +884,7 @@ export const register: Register = (on, options) => {
       const vars = (JSON.parse(res.text).vars as { name: string; type: string }[]).map(v => `${v.name}: ${v.type}`);
       return { text: vars.length ? vars.join("\n") : "no variables yet" };
     }
-    const run: Run = { cell: "", signal: next.signal };
+    const run: Run = { cell: "", signal: next.signal, timeout: scriptTimeout };
     const ev = await runScript($, arg, maxCalls, run, at);
     return { text: render(ev, run.calls), exitCode: ev.status === "error" ? 1 : 0 };
   });
