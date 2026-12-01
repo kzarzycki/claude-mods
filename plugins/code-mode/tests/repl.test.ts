@@ -457,15 +457,25 @@ test("a kernel that can't be spawned fails the call saying so", async ($, on) =>
 });
 
 test("a kernel that runs but doesn't answer yet fails the call saying it may still be starting", async ($, on) => {
-  await startKernels($, on, () => "slow");
+  const k = await startKernels($, on, () => "slow");
   const r = await $.tool.call(repl("1"));
+  expect(String(r.result)).toContain("did not answer within 7 s");
   expect(String(r.result)).toContain("may still be starting");
+  // 7 s of /health tries, 100 ms apart: a start on a loaded host, under the hook's ~10 s budget.
+  expect(k.sleeps.filter(ms => ms === 100).length).toBe(70);
 });
 
 test("the configured bun runs the kernel", { options: { bun: "/opt/bun/bin/bun" } }, async ($, on) => {
   const k = await startKernels($, on, () => "up");
   expect((await $.tool.call(repl("1"))).isError).toBeUndefined();
   expect(k.starts[0]![0]).toBe("/opt/bun/bin/bun");
+});
+
+test("/repl with no kernel socket starts one and runs the script", async ($, on) => {
+  const k = await startKernels($, on, () => "up", { start: false });
+  const r = await $.command.run({ command: "repl", args: "1" });
+  expect(r.text).toContain("=> 1");
+  expect(k.starts.length).toBe(1);
 });
 
 test("a kernel that starts after many quick exits answers", SLOW, async ($, on) => {
