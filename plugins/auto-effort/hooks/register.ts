@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from "claude-code";
 
-type Question = Parameters<EngineInterface["decision"]["ask"]>[0]["questions"][string];
+type Question = Parameters<EngineInterface["decision"]["decide"]>[0]["questions"][string];
 
 // auto-effort: asks the decision model how open-ended each prompt is and runs the turn it starts at
 // that effort. Levels and wording copied from oh-my-pi (auto-thinking/classifier.ts), measured there.
@@ -36,7 +36,7 @@ export const register: Register = (on, options) => {
     // A prompt a plugin queued (a resume, a continuation) keeps the effort already chosen.
     if (e.origin?.kind === "plugin" || !e.text.trim() || e.text.trimStart().startsWith("/")) return next(e);
     try {
-      const r = await $.decision.ask({ purpose: "effort", state: e.text.slice(0, 8000), questions: { effort: effortQuestion(ceiling) } });
+      const r = await $.decision.decide({ purpose: "effort", state: e.text.slice(0, 8000), questions: { effort: effortQuestion(ceiling) } });
       const a = r.answers.effort;
       if (a?.type === "choice") pending = a.choice as Effort;
     } catch {
@@ -61,7 +61,7 @@ export const register: Register = (on, options) => {
 
   on("command.run", { command: "effort-rate" }, async ($, e) => {
     if (!e.args.trim()) return { text: `usage: /effort-rate <prompt> (ceiling ${ceiling})` };
-    const r = await $.decision.ask({ purpose: "effort", state: e.args.trim(), questions: { effort: effortQuestion(ceiling) } });
+    const r = await $.decision.decide({ purpose: "effort", state: e.args.trim(), questions: { effort: effortQuestion(ceiling) } });
     return { text: `effort: ${JSON.stringify(r.answers.effort)} via ${r.backend}/${r.model}` };
   });
 };
