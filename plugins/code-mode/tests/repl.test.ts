@@ -473,7 +473,7 @@ test("the configured bun runs the kernel", { options: { bun: "/opt/bun/bin/bun" 
 
 test("/repl with no kernel socket starts one and runs the script", async ($, on) => {
   const k = await startKernels($, on, () => "up", { start: false });
-  const r = await $.command.run({ command: "repl", args: "1" });
+  const r = await $.command.run({ command: "repl", args: "1" } as any);
   expect(r.text).toContain("=> 1");
   expect(k.starts.length).toBe(1);
 });
