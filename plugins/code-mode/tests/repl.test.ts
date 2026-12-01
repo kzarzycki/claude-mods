@@ -1232,3 +1232,21 @@ test("the schema and the guide describe timeout", async ($, on) => {
   expect(section("preferred", "shared", 30, 120)).toContain("Without `timeout`, a script stops after 120 s");
   expect(systemGuide(["preferred", "30", "120"])).toBe(section("preferred", "shared", 30, 120));
 });
+
+test("a host call that fails takes none of the script's time either", SLOW, async ($, on) => {
+  let release!: () => void;
+  on("tool.call", { tool: "Bash" }, async () => { await new Promise<void>(r => (release = r)); throw new Error("the build broke"); });
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
+  const k = await startTimed($, on, { builds: { at: 1000, events: [bash] } });
+  k.after(11_000, () => release());
+  let returned = false;
+  const r = call($, { code: "builds", timeout: 5 }).then((x: any) => ((returned = true), x));
+  await k.advance(14_999);
+  expect(returned).toBe(false);
+  await k.advance(1);
+  expect(String((await r).result)).toBe(`${overTime(5)}\nTool calls at the stop:\n- Bash make: failed`);
+});
+
+test("with scriptTimeoutSeconds set, the tool's guide says when a script stops", { options: { scriptTimeoutSeconds: 120 } }, async ($, on) => {
+  expect(await guide($, on)).toContain("Without `timeout`, a script stops after 120 s; `timeout: 0` sets no limit.");
+});
