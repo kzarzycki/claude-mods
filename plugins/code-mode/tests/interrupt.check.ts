@@ -35,6 +35,7 @@ for (const [name, reply, sent, during = {}] of cases) {
   const controller = new AbortController();
   const requests: string[] = [];
   const engine = {
+    clock: { now: async () => 0, sleep: async () => {} },
     session: { cwd: async () => (await Promise.resolve(), during.cwd?.(() => controller.abort()), "/repo") },
     tool: { call: async () => (await Promise.resolve(), during.tool?.(() => controller.abort()), { result: "contents" }) },
     agent: { spawn: async () => (await Promise.resolve(), during.spawn?.(() => controller.abort()) ?? { agentId: "a0" }) },
