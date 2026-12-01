@@ -55,6 +55,15 @@ test("a script may not call repl itself, and the refusal reaches the script as a
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.mcp__code-mode__repl({ code: '1' })" });
   expect(r.isError).toBe(true);
   expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: false, error: "a script can't call repl itself" });
+  expect(String(r.result)).toMatch(/\n- mcp__code-mode__repl .*: failed$/);
+});
+
+test("a failed script lists a refused agent() spawn as denied", async ($, on) => {
+  on("agent.spawn", () => ({ deny: "no subagents here" }) as never);
+  await start($, on, path =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "agent", payload: { prompt: "p", description: "review" } } : path === "/resume" ? { status: "error", output: "", error: "Error: no review" } : { ok: true },
+  );
+  expect(String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "await agent('p')" })).result)).toBe("Error: Error: no review\nTool calls at the stop:\n- agent review: denied: no subagents here");
 });
 
 // A stand-in for decision-model. The kit runs a test plugin's register without its closure, so the

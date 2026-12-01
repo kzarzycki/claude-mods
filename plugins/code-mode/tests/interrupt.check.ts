@@ -176,5 +176,36 @@ for (const [name, reply, sent, during = {}] of cases) {
   console.log(`${ok ? "ok  " : "FAIL"} a background script's agent() gets its subagent's answer, and the result message carries it`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ receipt, handback, posts, submits })));
 }
+// A script that fails after its subagent ended lists the agent() call as finished when it handed back,
+// failed when its turn ended without an answer.
+for (const [how, ends, state] of [
+  ["hands back", ($: object, pass: (e: unknown) => unknown) => hooks.get("tool.call")!($, { tool: "SubagentHandback", agentId: "sub-2", message: "x" }, pass), "finished"],
+  ["ends without an answer", ($: object, pass: (e: unknown) => unknown) => hooks.get("turn.complete")!($, { agentId: "sub-2", reason: "error" }, pass), "failed"],
+] as const) {
+  let answered!: () => void, waiting!: () => void;
+  const answer = new Promise<void>(r => (answered = r));
+  const next = new Promise<void>(r => (waiting = r)); // the script waits for its subagent: the spawn is recorded
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => 0, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-2" }) },
+    http: { fetch: async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/run") return reply(agentCall);
+      if (path === "/next") return waiting(), await answer, reply({ status: "error", cell: "g.k1", output: "", error: "Error: later step failed" });
+      if (path === "/answer") answered();
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const running = hooks.get("repl")!(engine, { code: "await agent('p'); throw new Error('later step failed')" }, { signal: new AbortController().signal });
+  await Promise.race([next, new Promise(r => setTimeout(r, 2000))]);
+  await ends(engine, pass);
+  const result = await Promise.race([running, new Promise(r => setTimeout(() => r({ result: "timed out" }), 2000))]) as any;
+  const ok = result.result === `Error: Error: later step failed\nTool calls at the stop:\n- agent p: ${state}`;
+  console.log(`${ok ? "ok  " : "FAIL"} a failed script lists an agent() whose subagent ${how} as ${state}`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ result })));
+}
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);
