@@ -182,6 +182,7 @@ const handback = (message: string) => ($: object, pass: (e: unknown) => unknown)
 for (const [how, ends, state, schema] of [
   ["hands back", handback("x"), "finished", undefined],
   ["hands back no JSON for its schema", handback("not json"), "failed", { type: "object" }],
+  ["ends with its final answer", ($: object, pass: (e: unknown) => unknown) => hooks.get("turn.complete")!($, { agentId: "sub-2", reason: "answer", answer: "x" }, pass), "finished", undefined],
   ["ends without an answer", ($: object, pass: (e: unknown) => unknown) => hooks.get("turn.complete")!($, { agentId: "sub-2", reason: "error" }, pass), "failed", undefined],
 ] as const) {
   let answered!: () => void, waiting!: () => void;
@@ -208,6 +209,43 @@ for (const [how, ends, state, schema] of [
   const ok = result.result === `Error: Error: later step failed\nTool calls at the stop:\n- agent p: ${state}`;
   console.log(`${ok ? "ok  " : "FAIL"} a failed script lists an agent() whose subagent ${how} as ${state}`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ result })));
+}
+// A background script that failed keeps the call states it stopped with: its subagent handing back
+// afterwards, before the busy main turn ends and the result is sent, doesn't turn "still running" into "finished".
+{
+  const submits: string[] = [];
+  let now = 0;
+  let fail!: () => void;
+  const failed$ = new Promise<void>(r => (fail = r));
+  const reply = (v: object) => ({ ok: true, text: JSON.stringify(v) });
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    agent: { spawn: async () => ({ agentId: "sub-bg-1" }) },
+    prompt: { submit: async (p: { text: string }) => (submits.push(p.text), {}) },
+    ui: { log: () => {} },
+    http: { fetch: async (url: string, init?: { body?: string }) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(init?.body ?? "{}");
+      if (path === "/run") return reply({ ...agentCall, payload: { prompt: "audit code", description: "audit" } });
+      if (path === "/next" && body.waitMs !== undefined) return (now = 30_000), reply({ status: "wait", cell: "g.k1" });
+      if (path === "/next") return await failed$, reply({ status: "error", cell: "g.k1", output: "", error: "Error: boom" });
+      return reply({ ok: true });
+    } },
+  };
+  const pass = (e: unknown) => e;
+  const ticks = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  await hooks.get("turn.start")!(engine, {}, pass);
+  await hooks.get("repl")!(engine, { code: "agent('audit code'); throw new Error('boom')" }, { signal: new AbortController().signal });
+  fail();
+  await ticks();
+  await hooks.get("tool.call")!(engine, { tool: "SubagentHandback", agentId: "sub-bg-1", message: "late" }, pass);
+  await ticks();
+  await hooks.get("turn.complete")!(engine, {}, pass);
+  await ticks();
+  const ok = (submits[0] ?? "").endsWith("Tool calls at the stop:\n- agent audit: still running");
+  console.log(`${ok ? "ok  " : "FAIL"} a background script's call states stay as they were when it stopped`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ submits })));
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);

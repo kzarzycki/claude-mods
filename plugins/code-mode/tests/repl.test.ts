@@ -253,6 +253,37 @@ test("a stopped script lists its first 20 calls and counts the rest, refusals pa
   expect(out).toMatch(/and 5 more, 1 of them denied$/);
 });
 
+test("a `$` call is listed by its command, not by the (cd … && …) wrapper the kernel sends it in", async ($, on) => {
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "the person declined git push" }));
+  const wrapped = `(export FOO='1'; cd '/a/long/path/${"x".repeat(80)}' && git push\n)`;
+  await start($, on, (path, body) =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: wrapped, description: "git push" } } } : path === "/resume" ? { status: "done", output: "", value: "1" } : { ok: true },
+  );
+  expect(String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "try { await $`git push` } catch {}" })).result)).toContain("- Bash git push: the person declined git push");
+});
+
+test("a command that starts with a newline is listed by its first line", async ($, on) => {
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "no" }));
+  await start($, on, path => (path === "/run" ? { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "\n  git push" } } } : { status: "done", output: "", value: "1" }));
+  expect(String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result)).toContain("- Bash git push: no");
+});
+
+test("a stopped script with more than 20 calls and none refused past them counts the rest without a denied count", { options: { maxCalls: 25 } }, async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  let n = 0;
+  await start($, on, path => path === "/sleep" ? { ok: true } : (++n <= 26 ? { status: "call", callId: `c${n}`, kind: "tool", payload: { tool: "Read", args: { file_path: `/repo/${n}` } } } : { status: "done", output: "" }));
+  expect(String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result)).toMatch(/and 5 more$/);
+});
+
+test("a script that ran to its end lists at most 20 refused calls and counts the rest", async ($, on) => {
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "no" }));
+  let n = 0;
+  await start($, on, path => path === "/sleep" ? { ok: true } : (++n <= 22 ? { status: "call", callId: `c${n}`, kind: "tool", payload: { tool: "Bash", args: { command: `cmd ${n}` } } } : { status: "done", output: "", value: "1" }));
+  const out = String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result);
+  expect(out.match(/^- /gm)!.length).toBe(20);
+  expect(out).toMatch(/and 2 more$/);
+});
+
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
 // agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
 // tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
@@ -733,6 +764,16 @@ test("cancel during a host call: the script isn't answered, its message says can
   await $.session.end({} as any);
   expect(k.paths()).toContain("/stop");
   gates.shift()!();
+});
+
+test("a background script that ends normally after catching a refusal lists it in its result", SLOW, async ($, on) => {
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "no pushes" }));
+  const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "git push" } } };
+  const k = await startTimed($, on, { long: { at: 35_000, events: [bash, { status: "done", output: "", value: "caught" }] } });
+  void call($, { code: "long" });
+  await k.advance(40_000);
+  expect(k.submits.length).toBe(1);
+  expect(k.submits[0]).toMatch(/^#1 finished[\s\S]*=> caught\nTool calls that were refused while this script ran:\n- Bash git push: no pushes$/);
 });
 
 test("a background script whose kernel is gone is delivered as an error that says the kernel was lost", SLOW, async ($, on) => {

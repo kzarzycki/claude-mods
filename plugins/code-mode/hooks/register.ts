@@ -329,7 +329,8 @@ const LISTED = 20;
 /** The call's line in a result: the tool (or kind) and the first line of its command, path or prompt, cut to 80 characters. */
 function about(kind: string, p: any): string {
   const a = p?.args ?? {};
-  const what = kind === "tool" ? (a.command ?? a.file_path ?? a.path ?? a.pattern ?? a.url ?? a.query ?? JSON.stringify(a)) : kind === "agent" ? (p.description ?? p.prompt) : "";
+  // A `$` command arrives wrapped in `(cd … && …)` and `.env` exports; its description is the command alone.
+  const what = kind === "tool" ? (a.description || a.command || a.file_path || a.path || a.pattern || a.url || a.query || JSON.stringify(a)) : kind === "agent" ? (p.description ?? p.prompt) : kind === "complete" ? p.prompt : kind === "judge" ? p.question?.instructions : "";
   const line = String(what ?? "").trim().split("\n")[0]!;
   return [kind === "tool" ? String(p.tool) : kind, line.length > 80 ? `${line.slice(0, 79)}…` : line].filter(Boolean).join(" ");
 }
@@ -341,9 +342,9 @@ function track(run: Run, kind: string, p: any): Call {
   return call;
 }
 
-/** A call's outcome, unless the script was stopped first: the result says what each call did at the stop. */
+/** A call's outcome, unless the script was stopped or had ended first: the result says what each call did at the stop. */
 function settle(run: Run, call: Call, state: Call["state"]) {
-  if (!run.signal?.aborted && run.cancelled === undefined) call.state = state;
+  if (!run.signal?.aborted && run.cancelled === undefined && !run.ended) call.state = state;
 }
 
 /** Run one host call a script made. Throws to make the script's await reject. A refusal is answered as
@@ -382,7 +383,7 @@ async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): 
 /** One script's run. With a deadline it is timed for the background threshold: past it, onDetach runs
  *  (the call returns its receipt) and the drive goes on with no signal, since its call has returned. */
 // ponytail: every call is kept (maxCalls bounds them); the result lists the first LISTED.
-type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[] };
+type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean };
 
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
 async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
@@ -410,6 +411,7 @@ async function runScript($: EngineInterface, code: string, maxCalls: number, run
     throw err;
   } finally {
     signal?.removeEventListener("abort", interrupted);
+    run.ended = true;
     await run.release();
   }
 }
