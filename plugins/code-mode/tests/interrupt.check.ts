@@ -177,10 +177,12 @@ for (const [name, reply, sent, during = {}] of cases) {
   if (!ok) (failed++, console.log("     ", JSON.stringify({ receipt, handback, posts, submits })));
 }
 // A script that fails after its subagent ended lists the agent() call as finished when it handed back,
-// failed when its turn ended without an answer.
-for (const [how, ends, state] of [
-  ["hands back", ($: object, pass: (e: unknown) => unknown) => hooks.get("tool.call")!($, { tool: "SubagentHandback", agentId: "sub-2", message: "x" }, pass), "finished"],
-  ["ends without an answer", ($: object, pass: (e: unknown) => unknown) => hooks.get("turn.complete")!($, { agentId: "sub-2", reason: "error" }, pass), "failed"],
+// failed when its hand-back isn't the JSON its schema asks for or its turn ended without an answer.
+const handback = (message: string) => ($: object, pass: (e: unknown) => unknown) => hooks.get("tool.call")!($, { tool: "SubagentHandback", agentId: "sub-2", message }, pass);
+for (const [how, ends, state, schema] of [
+  ["hands back", handback("x"), "finished", undefined],
+  ["hands back no JSON for its schema", handback("not json"), "failed", { type: "object" }],
+  ["ends without an answer", ($: object, pass: (e: unknown) => unknown) => hooks.get("turn.complete")!($, { agentId: "sub-2", reason: "error" }, pass), "failed", undefined],
 ] as const) {
   let answered!: () => void, waiting!: () => void;
   const answer = new Promise<void>(r => (answered = r));
@@ -192,7 +194,7 @@ for (const [how, ends, state] of [
     agent: { spawn: async () => ({ agentId: "sub-2" }) },
     http: { fetch: async (url: string) => {
       const path = new URL(url).pathname;
-      if (path === "/run") return reply(agentCall);
+      if (path === "/run") return reply({ ...agentCall, payload: { prompt: "p", schema } });
       if (path === "/next") return waiting(), await answer, reply({ status: "error", cell: "g.k1", output: "", error: "Error: later step failed" });
       if (path === "/answer") answered();
       return reply({ ok: true });

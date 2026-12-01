@@ -210,7 +210,10 @@ test("a refusal the script caught still shows in the result", async ($, on) => {
   );
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "try { await $`git push` } catch {} 'caught'" });
   expect(r.isError).toBeUndefined();
-  expect(String(r.result)).toBe('=> "caught"\nTool calls that were refused while this script ran:\n- Bash git push: the person declined git push');
+  const shown = '=> "caught"\nTool calls that were refused while this script ran:\n- Bash git push: the person declined git push';
+  expect(String(r.result)).toBe(shown);
+  // The person's own /repl <code> shows it the same way.
+  expect((await $.command.run({ command: "repl", args: "try { await $`git push` } catch {} 'caught'" } as any)).text).toBe(shown);
 });
 
 test("a script whose calls all ran returns only its output", async ($, on) => {
@@ -227,14 +230,14 @@ test("a script that fails lists what its calls did: finished, failed and denied"
   on("tool.call", { tool: "Write" }, () => ({ deny: "no writes here" }));
   const events: Ev[] = [
     { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.ts" } } },
-    { status: "call", callId: "c2", kind: "tool", payload: { tool: "Bash", args: { command: "make\n  && make test" } } },
+    { status: "call", callId: "c2", kind: "tool", payload: { tool: "Bash", args: { command: `make ${"x".repeat(100)}\n  && make test` } } },
     { status: "call", callId: "c3", kind: "tool", payload: { tool: "Write", args: { file_path: "/repo/b.ts", content: "x" } } },
     { status: "error", output: "", error: "Error: boom" },
   ];
   await start($, on, path => (path === "/sleep" ? { ok: true } : events.shift()!));
   const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" });
   expect(r.isError).toBe(true);
-  expect(String(r.result)).toBe("Error: Error: boom\nTool calls at the stop:\n- Read /repo/a.ts: finished\n- Bash make: failed\n- Write /repo/b.ts: denied: no writes here");
+  expect(String(r.result)).toBe(`Error: Error: boom\nTool calls at the stop:\n- Read /repo/a.ts: finished\n- Bash make ${"x".repeat(74)}…: failed\n- Write /repo/b.ts: denied: no writes here`);
 });
 
 test("a stopped script lists its first 20 calls and counts the rest, refusals past them too", { options: { maxCalls: 25 } }, async ($, on) => {
