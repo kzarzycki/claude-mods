@@ -1,4 +1,4 @@
 {
   "extends": "./.claude-plugin/types/tsconfig.json",
-  "exclude": ["tests/find-bun.check.ts", "tests/session-start.check.ts"]
+  "exclude": ["tests/find-bun.check.ts", "tests/session-start.check.ts", "tests/timeout.check.ts"]
 }
