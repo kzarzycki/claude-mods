@@ -632,15 +632,20 @@ test("session end and reset cancel background scripts", async ($, on) => {
   expect(cancelAt).toBeGreaterThan(-1);
   expect(k.paths().indexOf("/reset")).toBeGreaterThan(cancelAt);
   expect(k.posts[cancelAt]!.body.cell).toBe("k1");
+  // The person's /repl reset does the same.
+  void call($, { code: "long" });
+  await k.advance(30_000);
+  expect((await $.command.run({ command: "repl", args: "reset" } as any)).text).toBe("kernel reset; cancelled #2");
+  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2"]);
   void call($, { code: "long" });
   await k.advance(30_000);
   await $.session.end({} as any);
-  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2"]);
+  expect(k.posts.filter(p => p.path === "/cancel").map(p => p.body.cell)).toEqual(["k1", "k2", "k3"]);
   // The kernel stops at once: a cancelled job doesn't hold it open.
   expect(k.paths().indexOf("/stop")).toBeGreaterThan(k.paths().lastIndexOf("/cancel"));
   // The session is ending: its cancelled script sends no message.
   await k.settle();
-  expect(k.submits.some(t => t.startsWith("#2"))).toBe(false);
+  expect(k.submits.some(t => t.startsWith("#3"))).toBe(false);
 });
 
 const guide = async ($: any, on: On) => {
