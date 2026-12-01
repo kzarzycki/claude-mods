@@ -1,6 +1,6 @@
 import type { On } from "claude-code";
 import { expect, test } from "claude-code/testing";
-import { systemGuide } from "../hooks/register";
+import { section, systemGuide } from "../hooks/register";
 
 // The kernel itself is checked by kernel/kernel.check.ts. Here a fake kernel answers http.fetch,
 // so this covers the mod's half: the call/resume loop and how each host call is run.
@@ -446,6 +446,16 @@ test("a quick host call before the threshold doesn't hold the receipt back", SLO
   expect(k.posts.find(p => p.path === "/resume")!.body.waitMs).toBe(5000);
 });
 
+test("a failed agent() spawn before the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
+  // The kit's agent.spawn gives no agent id, so the spawn fails and its error answers the call.
+  const spawn = { status: "call", callId: "c1", kind: "agent", payload: { prompt: "p" } };
+  const k = await startTimed($, on, { spawns: { at: 25_000, events: [spawn] } });
+  const r = call($, { code: "spawns" });
+  await k.advance(30_000);
+  expect(String((await r).result)).toMatch(/^#1 is still running after 30 s/);
+  expect(k.posts.find(p => p.path === "/resume")!.body).toMatchObject({ callId: "c1", ok: false, waitMs: 5000 });
+});
+
 test("a host call whose answer lands in the same tick as the threshold: the call detaches before the answer goes in", SLOW, async ($, on) => {
   let release!: () => void;
   on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => (release = r)), { result: "y" as never, text: "y" }));
@@ -635,13 +645,16 @@ test("at most 8 background scripts at once", { ...SLOW, options: { backgroundAft
 
 test("nine parallel calls: eight run and move to the background, the ninth is refused", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
+  // A subagent's call waits for its script, so it takes none of the eight.
+  void call($, { code: "long", agentId: "agent-a" });
+  await k.settle();
   // One assistant message with nine repl tool uses: Claude Code runs them side by side.
   const rs = Array.from({ length: 9 }, () => call($, { code: "long" }));
   await k.advance(1000);
   const results = (await Promise.all(rs)).map(r => String(r.result));
   expect(results.filter(t => /still running after 1 s/.test(t)).length).toBe(8);
   expect(results.filter(t => /^8 repl scripts are already running, the most at once:/.test(t)).length).toBe(1);
-  expect(k.paths().filter(p => p === "/run").length).toBe(8);
+  expect(k.paths().filter(p => p === "/run").length).toBe(9);
 });
 
 test("no detach with the option off or in a subagent: the option off", { ...SLOW, options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
@@ -719,7 +732,8 @@ test("with backgroundAfterSeconds 0 the guide says a call waits for its script",
 });
 
 test("guide.ts, for a launcher's system prompt, takes the backgroundAfterSeconds the mod is given", () => {
-  expect(systemGuide(["preferred"])).toContain("still running after 30 s moves to the background");
+  expect(systemGuide(["preferred"])).toBe(section("preferred", "shared", 30));
+  expect(systemGuide([])).toBe(section("exclusive", "shared", 30));
   expect(systemGuide(["preferred", "90"])).toContain("still running after 90 s moves to the background");
   const off = systemGuide(["exclusive", "0"]);
   expect(off).toContain("A call waits for its script to end, however long it runs.");
