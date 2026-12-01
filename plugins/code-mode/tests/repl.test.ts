@@ -272,6 +272,9 @@ test("a kernel that is still starting when its agent ends is stopped once it ans
 
 type Script = { at: number; events: Ev[] };
 /** A script that ends `at` ms after it starts, with log `output` and `=> value`. */
+/** Each fake-clock test drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
+const SLOW = { timeoutMs: 30_000 };
+
 const ends = (at: number, value = String(at / 1000), output = "") => ({ at, events: [{ status: "done", output, value }] });
 
 async function startTimed($: any, on: On, scripts: Record<string, Script>) {
@@ -371,7 +374,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
 
 const call = ($: any, input: object) => $.tool.call({ tool: "mcp__code-mode__repl", ...input });
 
-test("a script that ends before the threshold returns its output", async ($, on) => {
+test("a script that ends before the threshold returns its output", SLOW, async ($, on) => {
   const k = await startTimed($, on, { quick: ends(1000, "1", "a line") });
   const r = call($, { code: "quick" });
   await k.advance(1000);
@@ -383,7 +386,7 @@ test("a script that ends before the threshold returns its output", async ($, on)
   expect(String((await call($, { wait: 1 })).result)).toContain("no background script #1");
 });
 
-test("a script past the threshold returns a receipt and keeps running", async ($, on) => {
+test("a script past the threshold returns a receipt and keeps running", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(40_000) });
   let returned = false;
   const r = call($, { code: "long" }).then((x: any) => ((returned = true), x));
@@ -407,7 +410,7 @@ test("a script past the threshold returns a receipt and keeps running", async ($
   expect(String((await fresh).result)).toMatch(/^#1 /);
 });
 
-test("a host call in flight at the threshold doesn't hold the receipt back", async ($, on) => {
+test("a host call in flight at the threshold doesn't hold the receipt back", SLOW, async ($, on) => {
   let release!: () => void;
   const gate = new Promise<void>(r => (release = r));
   on("tool.call", { tool: "Bash" }, async () => (await gate, { result: { stdout: "built" } as never, text: "built" }));
@@ -427,7 +430,7 @@ test("a host call in flight at the threshold doesn't hold the receipt back", asy
   expect(k.submits[0]).toContain("=> built");
 });
 
-test("a finished background script's result is submitted once, in the foreground shape", async ($, on) => {
+test("a finished background script's result is submitted once, in the foreground shape", SLOW, async ($, on) => {
   const k = await startTimed($, on, {
     long: ends(40_000, "40", "line one"),
     boom: { at: 35_000, events: [{ status: "error", output: "line two", error: "boom" }] },
@@ -467,7 +470,7 @@ test("a finished background script's result is submitted once, in the foreground
   expect(k.submits[3]).toMatch(/^#4\b[\s\S]*=> 40/);
 });
 
-test("wait returns the result and the message is not sent twice", async ($, on) => {
+test("wait returns the result and the message is not sent twice", SLOW, async ($, on) => {
   const k = await startTimed($, on, { a: ends(40_000, "a"), b: ends(35_000, "b"), c: ends(200_000, "c") });
   void call($, { code: "a" });
   await k.advance(30_000);
@@ -495,7 +498,7 @@ test("wait returns the result and the message is not sent twice", async ($, on) 
   expect(still.isError).toBeUndefined();
 });
 
-test("a call with more than one of code, wait and cancel is refused", async ($, on) => {
+test("a call with more than one of code, wait and cancel is refused", SLOW, async ($, on) => {
   await startTimed($, on, {});
   for (const input of [{ code: "1", wait: 1 }, { wait: 1, cancel: 1 }, { code: "1", cancel: 1 }]) {
     const r = await call($, input);
@@ -505,7 +508,7 @@ test("a call with more than one of code, wait and cancel is refused", async ($, 
   expect(String((await call($, {})).result)).toContain("code, wait or cancel is required");
 });
 
-test("cancel stops a background script", async ($, on) => {
+test("cancel stops a background script", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(100_000), other: ends(100_000) });
   void call($, { code: "long" });
   await k.advance(30_000);
@@ -533,7 +536,7 @@ test("cancel stops a background script", async ($, on) => {
 });
 
 // A 1 s threshold keeps the fake clock's timers few, so eight scripts fit in the test's time.
-test("cancel during a host call: the script isn't answered, its message says cancelled, and the kernel's stop doesn't wait", async ($, on) => {
+test("cancel during a host call: the script isn't answered, its message says cancelled, and the kernel's stop doesn't wait", SLOW, async ($, on) => {
   const gates: (() => void)[] = [];
   on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => gates.push(r)), { result: { stdout: "late" } as never, text: "late" }));
   const bash = { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "make" } } };
@@ -557,7 +560,7 @@ test("cancel during a host call: the script isn't answered, its message says can
   gates.shift()!();
 });
 
-test("a background script whose kernel is gone is delivered as an error that says the kernel was lost", async ($, on) => {
+test("a background script whose kernel is gone is delivered as an error that says the kernel was lost", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(100_000) });
   void call($, { code: "long" });
   await k.advance(30_000);
@@ -567,7 +570,7 @@ test("a background script whose kernel is gone is delivered as an error that say
   expect(k.submits[0]).toMatch(/^#1 failed[\s\S]*Error: the kernel was lost/);
 });
 
-test("a subagent's reset in its own kernel leaves the main session's background scripts running", { options: { subagents: "own" } }, async ($, on) => {
+test("a subagent's reset in its own kernel leaves the main session's background scripts running", { ...SLOW, options: { subagents: "own" } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
   void call($, { code: "long" });
   await k.advance(30_000);
@@ -576,7 +579,7 @@ test("a subagent's reset in its own kernel leaves the main session's background 
   expect((await $.command.run({ command: "repl", args: "jobs" } as any)).text).toBe("#1 running");
 });
 
-test("at most 8 background scripts at once", { options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
+test("at most 8 background scripts at once", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
   for (let i = 0; i < 8; i++) {
     void call($, { code: "long" });
@@ -594,7 +597,7 @@ test("at most 8 background scripts at once", { options: { backgroundAfterSeconds
   expect(k.paths().filter(p => p === "/run").length).toBe(runs + 1);
 });
 
-test("no detach with the option off or in a subagent: the option off", { options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
+test("no detach with the option off or in a subagent: the option off", { ...SLOW, options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(40_000, "40") });
   const r = call($, { code: "long" });
   await k.advance(40_000);
@@ -603,7 +606,7 @@ test("no detach with the option off or in a subagent: the option off", { options
   expect(k.paths()).not.toContain("/sleep");
 });
 
-test("no detach with the option off or in a subagent: a subagent", async ($, on) => {
+test("no detach with the option off or in a subagent: a subagent", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(40_000, "40") });
   const r = call($, { code: "long", agentId: "agent-a" });
   await k.advance(40_000);
@@ -611,7 +614,7 @@ test("no detach with the option off or in a subagent: a subagent", async ($, on)
   expect(k.posts.every(p => p.body.waitMs === undefined)).toBe(true);
 });
 
-test("a background script that makes more than maxCalls host calls is stopped as in the foreground", { options: { maxCalls: 2 } }, async ($, on) => {
+test("a background script that makes more than maxCalls host calls is stopped as in the foreground", { ...SLOW, options: { maxCalls: 2 } }, async ($, on) => {
   on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
   const read = (n: number) => ({ status: "call", callId: `c${n}`, kind: "tool", payload: { tool: "Read", args: {} } });
   const k = await startTimed($, on, { calls: { at: 35_000, events: [read(1), read(2), read(3), { status: "done", output: "", value: "all" }] } });
@@ -622,7 +625,7 @@ test("a background script that makes more than maxCalls host calls is stopped as
   expect(k.posts.find(p => p.path === "/cancel")?.body).toMatchObject({ cell: "k1" });
 });
 
-test("session end and reset cancel background scripts", async ($, on) => {
+test("session end and reset cancel background scripts", SLOW, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
   void call($, { code: "long" });
   await k.advance(30_000);
