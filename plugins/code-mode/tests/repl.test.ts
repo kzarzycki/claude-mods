@@ -194,6 +194,52 @@ test("/next and /resume name the script's cell, so scripts running side by side 
   expect(posts.filter(p => p.path !== "/sleep").map(p => [p.path, p.body.cell])).toEqual([["/run", undefined], ["/next", "k7"], ["/resume", "k7"]]);
 });
 
+test("a refusal the script caught still shows in the result", async ($, on) => {
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "the person declined git push" }));
+  await start($, on, (path, body) =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "tool", payload: { tool: "Bash", args: { command: "git push" } } } : path === "/resume" ? { status: "done", output: "", value: JSON.stringify(body.value.isError ? "caught" : "pushed") } : { ok: true },
+  );
+  const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "try { await $`git push` } catch {} 'caught'" });
+  expect(r.isError).toBeUndefined();
+  expect(String(r.result)).toBe('=> "caught"\nTool calls that were refused while this script ran:\n- Bash git push: the person declined git push');
+});
+
+test("a script whose calls all ran returns only its output", async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  await start($, on, path =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.ts" } } } : { status: "done", output: "a line", value: "1" },
+  );
+  expect(String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "await file('a.ts').text(); log('a line'); 1" })).result)).toBe("a line\n=> 1");
+});
+
+test("a script that fails lists what its calls did: finished, failed and denied", async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  on("tool.call", { tool: "Bash" }, () => ({ result: { stdout: "" } as never, text: "exit 2", isError: true }));
+  on("tool.call", { tool: "Write" }, () => ({ deny: "no writes here" }));
+  const events: Ev[] = [
+    { status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.ts" } } },
+    { status: "call", callId: "c2", kind: "tool", payload: { tool: "Bash", args: { command: "make\n  && make test" } } },
+    { status: "call", callId: "c3", kind: "tool", payload: { tool: "Write", args: { file_path: "/repo/b.ts", content: "x" } } },
+    { status: "error", output: "", error: "Error: boom" },
+  ];
+  await start($, on, path => (path === "/sleep" ? { ok: true } : events.shift()!));
+  const r = await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" });
+  expect(r.isError).toBe(true);
+  expect(String(r.result)).toBe("Error: Error: boom\nTool calls at the stop:\n- Read /repo/a.ts: finished\n- Bash make: failed\n- Write /repo/b.ts: denied: no writes here");
+});
+
+test("a stopped script lists its first 20 calls and counts the rest, refusals past them too", { options: { maxCalls: 25 } }, async ($, on) => {
+  on("tool.call", { tool: "Read" }, () => ({ result: "x" as never, text: "x" }));
+  on("tool.call", { tool: "Bash" }, () => ({ deny: "no" }));
+  let n = 0;
+  await start($, on, path => path === "/sleep" ? { ok: true } : (++n <= 26 ? { status: "call", callId: `c${n}`, kind: "tool", payload: { tool: n === 22 ? "Bash" : "Read", args: { file_path: `/repo/${n}` } } } : { status: "done", output: "" }));
+  const out = String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result);
+  expect(out).toContain("the script made more than 25 host calls and was stopped");
+  expect(out.match(/^- /gm)!.length).toBe(20);
+  expect(out).toContain("- Read /repo/20: finished");
+  expect(out).toMatch(/and 5 more, 1 of them denied$/);
+});
+
 // agent() isn't covered here: the agent id comes only from core (a test hook answering
 // agent.spawn starts no subagent and gets none), so e2e/repl.sh covers it with a real one, and
 // tests/interrupt.check.ts drives register() with a fake one (agent() from a background script).
@@ -665,7 +711,8 @@ test("cancel during a host call: the script isn't answered, its message says can
   await k.settle();
   expect(k.paths().slice(k.paths().indexOf("/cancel"))).not.toContain("/resume");
   expect(k.submits.length).toBe(1);
-  expect(k.submits[0]).toMatch(/^#1 cancelled \(a repl script in the background\):\nError: cancelled$/);
+  // Its host call was still running when it was stopped, so it is listed that way.
+  expect(k.submits[0]).toMatch(/^#1 cancelled \(a repl script in the background\):\nError: cancelled\nTool calls at the stop:\n- Bash make: still running$/);
   // A cancelled script whose host call still runs doesn't hold the kernel's stop open.
   void call($, { code: "build" });
   await k.advance(30_000);

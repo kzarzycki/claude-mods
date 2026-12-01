@@ -53,6 +53,27 @@ for (const [name, reply, sent, during = {}] of cases) {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
 }
+// An interrupted script lists what its calls did: the Edit ran, the Bash was still running at the stop.
+{
+  const controller = new AbortController();
+  const edit = { status: "call", cell: "g.k1", callId: "c1", kind: "tool", payload: { tool: "Edit", args: { file_path: "/repo/a.ts" } } };
+  const push = { status: "call", cell: "g.k1", callId: "c2", kind: "tool", payload: { tool: "Bash", args: { command: "git push" } } };
+  const engine = {
+    clock: { now: async () => 0, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    tool: { call: async (p: { tool: string }) => (await Promise.resolve(), p.tool === "Bash" && controller.abort(), { result: "ok" }) },
+    http: { fetch: async (url: string, init: { body?: string }) => {
+      const path = new URL(url).pathname;
+      const callId = JSON.parse(init.body ?? "{}").callId;
+      const reply = path === "/run" ? edit : path === "/resume" && callId === "c1" ? push : path === "/resume" ? done : { ok: true };
+      return { ok: true, text: JSON.stringify(reply) };
+    } },
+  };
+  const result = await hooks.get("repl")!(engine, { code: "await edit('a.ts', 'a', 'b'); await $`git push`" }, { signal: controller.signal });
+  const ok = result.isError === true && result.result === "Error: interrupted\nTool calls at the stop:\n- Edit /repo/a.ts: finished\n- Bash git push: still running";
+  console.log(`${ok ? "ok  " : "FAIL"} an interrupted script lists what its calls did`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ result })));
+}
 // After the threshold the call has returned its receipt: an abort of its signal must not reach the
 // script, which runs on and is answered as before.
 {
