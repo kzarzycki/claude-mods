@@ -37,7 +37,7 @@ export const register: Register = (on, options) => {
     const step = last;
     if (e.agentId || e.reason !== "answer" || e.isAborted || !step || step.turnId !== e.turnId || !step.isTextOnly || !step.answer.trim() || resumes >= 1) return done;
     try {
-      const r = await $.decision.ask({ purpose: "stop", state: step.answer.slice(-2000), questions: { stop: UNEXPECTED_STOP } });
+      const r = await $.decision.decide({ purpose: "stop", state: step.answer.slice(-2000), questions: { stop: UNEXPECTED_STOP } });
       const a = r.answers.stop;
       if (a?.type === "noul" && a.noul >= threshold) {
         resumes++;

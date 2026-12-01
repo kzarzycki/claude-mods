@@ -7,9 +7,9 @@ const fakeDecision = {
   name: "decision-model",
   register: (on: any) => {
     on("command.run", { command: "decision-probe" }, async ($: any) => {
-      try { await $.decision.ask({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+      try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
     });
-    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({ ...(await next(e)), decision: { ask: async () => ({ backend: "claude", model: "fake", answers: { effort: { type: "choice", choice: "xhigh", probabilities: { xhigh: 1 }, confidence: 1 } } }) } }));
+    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({ ...(await next(e)), decision: { decide: async () => ({ backend: "claude", model: "fake", answers: { effort: { type: "choice", choice: "xhigh", probabilities: { xhigh: 1 }, confidence: 1 } } }) } }));
   },
 };
 

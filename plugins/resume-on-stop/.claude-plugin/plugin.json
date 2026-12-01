@@ -1,6 +1,6 @@
 {
   "name": "resume-on-stop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Unexpected stops: when a turn ends right after saying it will act, the decision model spots it and one turn resumes the work.",
   "dependencies": ["decision-model"],
   "userConfig": {
