@@ -4,11 +4,7 @@
 // back; the kernel's wait after a hand-back must end when the limit is due, not after its full 20 s.
 import { register } from "../hooks/register";
 
-// Bun runs this; the mod's tsconfig carries only Claude Code's types, so name the globals used here.
-declare const console: { log(...args: unknown[]): void }, process: { exit(code: number): never; cwd(): string; pid: number };
-declare function setTimeout(fn: (value?: unknown) => void, ms?: number): unknown;
-declare function fetch(url: string, init?: object): Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
-declare const Bun: any;
+// Bun-only (Bun.spawn, fetch over a Unix socket), so the mod's tsc leaves it out, as it does find-bun.check.ts.
 
 const hooks = new Map<string, Function>();
 register(((name: string, match: object | Function, handler?: Function) => {
