@@ -1299,7 +1299,8 @@ test("/repl, typed by the person, says a picture its script read is not shown th
 });
 
 test("a result with no picture carries no content blocks", async ($, on) => {
-  on("tool.call", { tool: "Read" }, () => ({ result: { type: "text", file: { content: "hi" } } as never, text: "hi" }));
+  // A whole Read record: the kit checks a hook's answer against Read's output schema, as core does.
+  on("tool.call", { tool: "Read" }, ($, e) => ({ result: { type: "text", file: { filePath: e.file_path, content: "hi", numLines: 1, startLine: 1, totalLines: 1 } } as never, text: "hi" }));
   await start($, on, readsN(1, { status: "done", output: "", value: "1" }));
   const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.txt' }); 1" });
   expect(r.content).toBeUndefined();
@@ -1311,6 +1312,7 @@ test("a background script's pictures come with wait, and its message says they c
   const k = await startTimed($, on, {
     a: { at: 40_000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/a.png" } } }, { status: "done", output: "", value: "a" }] },
     b: { at: 40_000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/b.png" } } }, { status: "done", output: "", value: "b" }] },
+    c: { at: 40_000, events: [{ status: "call", callId: "c1", kind: "tool", payload: { tool: "Read", args: { file_path: "/repo/c.png" } } }, { status: "error", output: "", error: "Error: boom" }] },
   });
   void call($, { code: "a" });
   await k.advance(30_000);
@@ -1323,6 +1325,22 @@ test("a background script's pictures come with wait, and its message says they c
   await k.advance(60_000);
   expect(k.submits.length).toBe(1);
   expect(k.submits[0]).toMatch(/^#2\b[\s\S]*=> b\n1 picture read in this script is not shown here: only a repl call's result carries pictures, so read it in a script again to see it\.$/);
+  // A background script that threw: its wait carries no picture either.
+  void call($, { code: "c" });
+  await k.advance(30_000);
+  const wc: any = call($, { wait: 3 });
+  await k.advance(10_000);
+  const failed = await wc;
+  expect(String(failed.result)).toMatch(/^#3 failed\b[\s\S]*Error: boom/);
+  expect(failed.content).toBeUndefined();
+});
+
+test("repl runs once the call is allowed: a call the permission check denies runs no script", async ($, on) => {
+  on("tool.check", () => ({ decision: "deny", reason: "a rule", rule: "mcp__code-mode__repl" }));
+  const posts = await start($, on, () => ({ status: "done", output: "", value: "ran" }));
+  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "'ran'" });
+  expect(r.deny ?? r.result).toContain("a rule");
+  expect(posts.map(p => p.path)).not.toContain("/run");
 });
 
 test("repl runs without a permission prompt, as when it answered ahead of the check, and a deny still stands", async ($, on) => {
