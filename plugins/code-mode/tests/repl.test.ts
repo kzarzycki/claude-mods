@@ -1228,7 +1228,8 @@ test("the schema and the guide describe timeout", async ($, on) => {
   expect(registered[0].inputSchema.properties.timeout).toMatchObject({ type: "number" });
   expect(registered[0].inputSchema.properties.timeout.description).toContain("seconds");
   const d = section("preferred");
-  for (const t of ["`timeout`", "own running time", "tool calls", "doesn't count"]) expect(d).toContain(t);
+  expect(registered[0].inputSchema.properties.timeout.description).toEndWith("Default: no limit");
+  for (const t of ["`timeout`", "own running time", "tool calls", "doesn't count", "It can't stop a loop that never awaits."]) expect(d).toContain(t);
   expect(d).not.toContain("Without `timeout`");
   expect(section("preferred", "shared", 30, 120)).toContain("Without `timeout`, a script stops after 120 s");
   expect(systemGuide(["preferred", "30", "120"])).toBe(section("preferred", "shared", 30, 120));
@@ -1250,4 +1251,10 @@ test("a host call that fails takes none of the script's time either", SLOW, asyn
 
 test("with scriptTimeoutSeconds set, the tool's guide says when a script stops", { options: { scriptTimeoutSeconds: 120 } }, async ($, on) => {
   expect(await guide($, on)).toContain("Without `timeout`, a script stops after 120 s; `timeout: 0` sets no limit.");
+});
+
+test("with scriptTimeoutSeconds set, the schema names it as timeout's default", { options: { scriptTimeoutSeconds: 120 } }, async ($, on) => {
+  const registered: any[] = [];
+  await start($, on, () => ({ status: "done", output: "" }), registered);
+  expect(registered[0].inputSchema.properties.timeout.description).toEndWith("Default: 120");
 });

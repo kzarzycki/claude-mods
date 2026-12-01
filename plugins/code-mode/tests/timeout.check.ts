@@ -89,6 +89,13 @@ try {
   backs = [{ ms: 100 }];
   await check("a script that runs past its timeout after its subagent hands back stops, not returns", "await agent('a'); await sleep(1500); 'survived'", 0.4,
     (r, ms) => r.startsWith(overTime(0.4)) && ms < 1500);
+  // The hand-back starts the script's clock before it answers the call, whatever the clock read takes.
+  backs = [{ ms: 100 }], lag = 100;
+  await check("a hand-back whose clock read is late still stops the script on time", "await agent('a'); await new Promise(() => {})", 0.4,
+    r => r.startsWith(overTime(0.4)));
+  backs = [{ ms: 100, by: "turn" }], lag = 100;
+  await check("so does a subagent's turn end whose clock read is late", "await agent('a'); await new Promise(() => {})", 0.4,
+    r => r.startsWith(overTime(0.4)));
   // Overlapping host calls: the clock stays stopped until the last of them ends.
   backs = [{ ms: 200 }, { ms: 900 }];
   await check("two subagents side by side: the clock runs again only once both hand back", "const [x, y] = await Promise.all([agent('a'), agent('b')])\nx + y", 0.4,
