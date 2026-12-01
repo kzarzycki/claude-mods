@@ -1274,20 +1274,28 @@ const picture = (path: string) => ({ type: "image", source: { type: "base64", me
 
 test("a picture read in a script is part of the result", async ($, on) => {
   readsPictures(on);
-  const script = readsN(9, { status: "done", output: "", value: "9" });
+  const script = readsN(10, { status: "done", output: "", value: "10" });
   await start($, on, script);
-  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "for (let i = 1; i <= 9; i++) await tools.Read({ file_path: `/repo/${i}.png` }); 9" });
+  const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "for (let i = 1; i <= 10; i++) await tools.Read({ file_path: `/repo/${i}.png` }); 10" });
   expect(r.isError).toBeUndefined();
-  // The text first, then the first eight pictures in the order the script read them; the ninth is a note.
+  // The text first, then the first eight pictures in the order the script read them; the ninth and tenth are a note.
   expect(r.content[0]).toEqual({ type: "text", text: String(r.result) });
   expect(r.content.slice(1)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map(i => picture(`/repo/${i}.png`)));
-  expect(String(r.result)).toBe("=> 9\n1 more picture read in this script is not shown: at most 8 a script.");
-  // A script that reads a picture and then throws returns no picture.
-  script.next(1, { status: "error", output: "", error: "Error: boom" });
-  const thrown: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "await tools.Read({ file_path: '/repo/1.png' }); throw new Error('boom')" });
+  expect(String(r.result)).toBe("=> 10\n2 more pictures read in this script are not shown: at most 8 a script.");
+  // A script that reads pictures, past the cap too, and then throws returns no picture and no note of them.
+  script.next(9, { status: "error", output: "", error: "Error: boom" });
+  const thrown: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "for (let i = 1; i <= 9; i++) await tools.Read({ file_path: `/repo/${i}.png` }); throw new Error('boom')" });
   expect(thrown.isError).toBe(true);
   expect(thrown.content).toBeUndefined();
-  expect(String(thrown.result)).toBe("Error: Error: boom\nTool calls at the stop:\n- Read /repo/1.png: finished");
+  expect(String(thrown.result)).toMatch(/^Error: Error: boom\nTool calls at the stop:\n- Read \/repo\/1.png: finished\n/);
+  expect(String(thrown.result)).not.toContain("picture");
+});
+
+test("/repl, typed by the person, says a picture its script read is not shown there", async ($, on) => {
+  readsPictures(on);
+  await start($, on, readsN(1, { status: "done", output: "", value: "1" }));
+  const r = await $.command.run({ command: "repl", args: "await tools.Read({ file_path: '/repo/1.png' }); 1", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any);
+  expect(r.text).toBe("=> 1\n1 picture read in this script is not shown here: only a repl call's result carries pictures, so read it in a script again to see it.");
 });
 
 test("a result with no picture carries no content blocks", async ($, on) => {
