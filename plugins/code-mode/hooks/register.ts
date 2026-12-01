@@ -173,7 +173,7 @@ const stopWhenIdle = new Set<string>();
 /** Session id and options, kept from session.start for kernels started later. */
 let session = { id: "", bun: "bun", cwd: "", bunMissing: false };
 /** Subagents a running script waits on: agentId → the kernel's callId, the schema its answer must match and the kernel it waits in. */
-const agentCalls = new Map<string, { callId: string; schema?: unknown; at: string }>();
+const agentCalls = new Map<string, { callId: string; schema?: unknown; at: string; settle: (ok: boolean) => void }>();
 
 /** Every subagent a script started; their completion notices belong to the script, not the parent. */
 // ponytail: grows for the session's life (a few ids per agent() call).
@@ -321,12 +321,42 @@ async function supervise($: EngineInterface, argv: string[], cwd: string, at: st
   }
 }
 
-/** Run one host call a script made. Throws to make the script's await reject. */
-async function hostCall($: EngineInterface, kind: string, p: any): Promise<unknown> {
+/** One host call a script made, as its result lists it: what it was and what it did. */
+type Call = { about: string; state: "running" | "finished" | "failed" | "denied"; denied?: string };
+/** A stopped script's result lists this many of its calls, then counts the rest. */
+const LISTED = 20;
+
+/** The call's line in a result: the tool (or kind) and the first line of its command, path or prompt, cut to 80 characters. */
+function about(kind: string, p: any): string {
+  const a = p?.args ?? {};
+  // A `$` command arrives wrapped in `(cd … && …)` and `.env` exports; its description is the command alone.
+  const what = kind === "tool" ? (a.description || a.command || a.file_path || a.path || a.pattern || a.url || a.query || JSON.stringify(a)) : kind === "agent" ? (p.description ?? p.prompt) : kind === "complete" ? p.prompt : kind === "judge" ? p.question?.instructions : "";
+  const line = String(what ?? "").trim().split("\n")[0]!;
+  return [kind === "tool" ? String(p.tool) : kind, line.length > 80 ? `${line.slice(0, 79)}…` : line].filter(Boolean).join(" ");
+}
+
+/** Record a call the script made, running; its state is then set by settle. */
+function track(run: Run, kind: string, p: any): Call {
+  const call: Call = { about: about(kind, p), state: "running" };
+  (run.calls ??= []).push(call);
+  return call;
+}
+
+/** A call's outcome, unless the script was stopped or had ended first: the result says what each call did at the stop. */
+function settle(run: Run, call: Call, state: Call["state"]) {
+  if (!run.signal?.aborted && run.cancelled === undefined && !run.ended) call.state = state;
+}
+
+/** Run one host call a script made. Throws to make the script's await reject. A refusal is answered as
+ *  an error the script may catch, and recorded on `call`, so the result shows it either way. */
+async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): Promise<unknown> {
   if (kind === "tool") {
     if (p.tool === TOOL_ID) throw new Error("a script can't call repl itself");
     const r = await $.tool.call({ tool: String(p.tool), ...(p.args ?? {}) });
-    if (r.deny !== undefined) return { isError: true, text: `denied: ${r.deny}` };
+    if (r.deny !== undefined) {
+      if (call) call.denied = r.deny;
+      return { isError: true, text: `denied: ${r.deny}` };
+    }
     return { text: r.text ?? (typeof r.result === "string" ? r.result : JSON.stringify(r.result)), result: r.result, isError: r.isError === true };
   }
   if (kind === "tools") return await $.tool.list();
@@ -352,7 +382,8 @@ async function hostCall($: EngineInterface, kind: string, p: any): Promise<unkno
 
 /** One script's run. With a deadline it is timed for the background threshold: past it, onDetach runs
  *  (the call returns its receipt) and the drive goes on with no signal, since its call has returned. */
-type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void> };
+// ponytail: every call is kept (maxCalls bounds them); the result lists the first LISTED.
+type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: () => void; detached?: boolean; cancelled?: string; release?: () => Promise<void>; calls?: Call[]; ended?: boolean };
 
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
 async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
@@ -380,6 +411,7 @@ async function runScript($: EngineInterface, code: string, maxCalls: number, run
     throw err;
   } finally {
     signal?.removeEventListener("abort", interrupted);
+    run.ended = true;
     await run.release();
   }
 }
@@ -416,7 +448,6 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     if (run.cancelled) throw new Error(run.cancelled);
     return post($, path, { ...body, cell }, at);
   };
-  let calls = 0;
   while (ev.status === "call" || ev.status === "wait") {
     // An interrupt that came before the cell id was known (during /run) had nothing to cancel then.
     if (run.signal?.aborted) {
@@ -429,32 +460,39 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
       ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
-    if (++calls > maxCalls) {
+    if ((run.calls?.length ?? 0) >= maxCalls) {
       const error = `the script made more than ${maxCalls} host calls and was stopped`;
       await post($, "/cancel", { cell, why: error }, at).catch(() => {});
       return { status: "error", output: "", error };
     }
     const { callId, kind, payload } = ev;
+    const call = track(run, kind, payload);
     if (kind === "agent") {
       // Answered later by the subagent's own hand-back (below); meanwhile take the next event. Only a
       // failed spawn answers the call here: once the agent runs, its answer may already be in.
       let agentId: string;
       try {
         const spawned = await $.agent.spawn({ prompt: agentPrompt(String(payload.prompt), payload.schema), description: String(payload.description ?? "repl script subagent"), subagentType: payload.subagentType, model: payload.model });
+        if (spawned.deny !== undefined) call.denied = spawned.deny;
         if (spawned.deny !== undefined || !spawned.agentId) throw new Error(spawned.deny ?? "no agent id");
         agentId = spawned.agentId;
       } catch (err) {
+        settle(run, call, call.denied !== undefined ? "denied" : "failed");
         ev = await reply("/resume", { callId, ok: false, error: `agent: ${String(err)}`, waitMs: await waitMs() });
         continue;
       }
-      agentCalls.set(agentId, { callId, schema: payload.schema, at });
+      agentCalls.set(agentId, { callId, schema: payload.schema, at, settle: ok => settle(run, call, ok ? "finished" : "failed") });
       scriptAgents.add(agentId);
       ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
-    const answer = hostCall($, kind, payload).then(
-      value => ({ ok: true, value }),
+    const answer = hostCall($, kind, payload, call).then(
+      value => {
+        settle(run, call, call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
+        return { ok: true, value };
+      },
       err => {
+        settle(run, call, "failed");
         if (err instanceof KernelLost) throw err;
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       },
@@ -476,7 +514,7 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
 const word = (job: Job) => (job.cancelled ? "cancelled" : !job.final ? "running" : job.final.status === "error" ? "failed" : "finished");
 
 /** A background script's result: its number, then what the call would have returned. */
-const result = (job: Job) => `#${job.n} ${word(job)} (a repl script in the background):\n${render(job.final!)}`;
+const result = (job: Job) => `#${job.n} ${word(job)} (a repl script in the background):\n${render(job.final!, job.run.calls)}`;
 
 /** Send a finished job's result as a message, unless a wait takes it or a main turn is running (its end sends it). */
 function deliver(job: Job) {
@@ -558,10 +596,26 @@ async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: A
 const receipt = (n: number, after: number) =>
   `#${n} is still running after ${after} s, so it moved to the background. Its result arrives as a message headed #${n} when it ends, at the end of your turn at the earliest. To wait for it, call repl({ wait: ${n} }); to stop it, repl({ cancel: ${n} }). Later scripts share its variables only as it sets them: don't read one it sets before it ends.`;
 
-function render(ev: Event): string {
-  if (ev.status === "error") return [ev.output, `Error: ${ev.error}`].filter(Boolean).join("\n");
-  if (ev.status === "done") return [ev.output, ev.value !== undefined ? `=> ${ev.value}` : ""].filter(Boolean).join("\n") || "(no output)";
-  return "(script still running)";
+/** A call's line in the list a stopped script's result carries. */
+const line = (c: Call) => `- ${c.about}: ${c.state === "running" ? "still running" : c.state === "denied" ? `denied: ${c.denied}` : c.state}`;
+
+/** After a stopped or failed script's output, what each of its calls did; after a normal one's, the calls
+ *  that were refused, since a script that caught a refusal would hide it. A normal result with none is unchanged. */
+function callNote(ev: Event, calls: Call[] = []): string {
+  const stopped = ev.status === "error";
+  const shown = stopped ? calls : calls.filter(c => c.state === "denied");
+  if (!shown.length) return "";
+  const rest = shown.slice(LISTED);
+  const denied = stopped ? rest.filter(c => c.state === "denied").length : 0;
+  const more = rest.length ? [`and ${rest.length} more${denied ? `, ${denied} of them denied` : ""}`] : [];
+  return [stopped ? "Tool calls at the stop:" : "Tool calls that were refused while this script ran:", ...shown.slice(0, LISTED).map(c => (stopped ? line(c) : `- ${c.about}: ${c.denied}`)), ...more].join("\n");
+}
+
+function render(ev: Event, calls?: Call[]): string {
+  let out = "(script still running)";
+  if (ev.status === "error") out = [ev.output, `Error: ${ev.error}`].filter(Boolean).join("\n");
+  if (ev.status === "done") out = [ev.output, ev.value !== undefined ? `=> ${ev.value}` : ""].filter(Boolean).join("\n") || "(no output)";
+  return [out, callNote(ev, calls)].filter(Boolean).join("\n");
 }
 
 export const register: Register = (on, options) => {
@@ -655,7 +709,7 @@ export const register: Register = (on, options) => {
     }
     const ev = run.deadline === undefined ? await script : await Promise.race([script, detached]);
     if (!ev) return { result: receipt(addJob($, at, run, script).n, backgroundAfter) };
-    return ev.status === "error" ? { isError: true, result: render(ev) } : { result: render(ev) };
+    return ev.status === "error" ? { isError: true, result: render(ev, run.calls) } : { result: render(ev, run.calls) };
   });
 
   // A subagent hands its report back with the SubagentHandback tool; that report answers the
@@ -667,6 +721,7 @@ export const register: Register = (on, options) => {
       agentCalls.delete(e.agentId);
       const message = (e as unknown as { message?: unknown }).message;
       const answer = agentAnswer(typeof message === "string" ? message : JSON.stringify(message), call.schema);
+      call.settle(answer.ok);
       await post($, "/answer", { callId: call.callId, ...answer }, call.at).catch(() => {});
       // The script is the recipient: answering the hand-back here keeps it out of the parent's
       // conversation, where each report would otherwise start a turn of its own.
@@ -705,6 +760,7 @@ export const register: Register = (on, options) => {
     if (e.agentId && call) {
       agentCalls.delete(e.agentId);
       const answer = e.reason === "answer" ? agentAnswer(e.answer, call.schema) : { ok: false, error: `subagent ended: ${e.reason}` };
+      call.settle(answer.ok);
       await post($, "/answer", { callId: call.callId, ...answer }, call.at).catch(() => {});
     }
     return next(e);
@@ -742,7 +798,8 @@ export const register: Register = (on, options) => {
       await post($, "/reset").catch(() => {});
       return { text: gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset" };
     }
-    const ev = await runScript($, arg, maxCalls, { cell: "", signal: next.signal });
-    return { text: render(ev), exitCode: ev.status === "error" ? 1 : 0 };
+    const run: Run = { cell: "", signal: next.signal };
+    const ev = await runScript($, arg, maxCalls, run);
+    return { text: render(ev, run.calls), exitCode: ev.status === "error" ? 1 : 0 };
   });
 };

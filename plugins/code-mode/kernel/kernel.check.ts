@@ -22,8 +22,10 @@ async function kernel(path: string, marker: string) {
 const get = (path: string) => fetch(`http://localhost${path}`, { unix: sock } as any).then(r => r.json() as Promise<any>);
 
 /** Claude Code's tools, as $.tool.call answers them (probed shapes). */
+const bashDescriptions: string[] = [];
 function fakeTool(tool: string, a: any): unknown {
   if (tool === "Bash") {
+    bashDescriptions.push(a.description);
     const r = Bun.spawnSync(["bash", "-c", `${a.command} 2>&1`]);
     const out = r.stdout.toString();
     return r.exitCode === 0
@@ -104,6 +106,11 @@ try {
   // $ through the Bash tool
   const s1 = await run("const name = \"it's here\"\nawait $`echo ${name} ${['a b', 'c']}`.text()");
   check("$ quotes each value as one argument, arrays one per item", s1.value === "it's here a b c\n" && s1.calls[0] === "tool:Bash", s1);
+
+  // The call's description is the command's first line, for the mod's call list; a leading newline must not empty it.
+  bashDescriptions.length = 0;
+  await run("await $`\n  echo first\n  echo second`.text()");
+  check("a $ call's description is its command's first line, trimmed", bashDescriptions[0] === "echo first", bashDescriptions);
 
   const s2 = await run("await $`exit 3`");
   check("a non-zero exit throws ShellError", s2.status === "error" && s2.error.includes("ShellError: exit 3"), s2);
