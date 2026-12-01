@@ -271,10 +271,10 @@ test("a kernel that is still starting when its agent ends is stopped once it ans
 // once the clock passes the wait they were given, or (/run, /next) when the script has an event first.
 
 type Script = { at: number; events: Ev[] };
-/** A script that ends `at` ms after it starts, with log `output` and `=> value`. */
 /** Each fake-clock test drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
 const SLOW = { timeoutMs: 30_000 };
 
+/** A script that ends `at` ms after it starts, with log `output` and `=> value`. */
 const ends = (at: number, value = String(at / 1000), output = "") => ({ at, events: [{ status: "done", output, value }] });
 
 async function startTimed($: any, on: On, scripts: Record<string, Script>) {
@@ -535,7 +535,6 @@ test("cancel stops a background script", SLOW, async ($, on) => {
   expect(k.submits[1]).toMatch(/^#2\b[\s\S]*cancelled/);
 });
 
-// A 1 s threshold keeps the fake clock's timers few, so eight scripts fit in the test's time.
 test("cancel during a host call: the script isn't answered, its message says cancelled, and the kernel's stop doesn't wait", SLOW, async ($, on) => {
   const gates: (() => void)[] = [];
   on("tool.call", { tool: "Bash" }, async () => (await new Promise<void>(r => gates.push(r)), { result: { stdout: "late" } as never, text: "late" }));
@@ -579,6 +578,7 @@ test("a subagent's reset in its own kernel leaves the main session's background 
   expect((await $.command.run({ command: "repl", args: "jobs" } as any)).text).toBe("#1 running");
 });
 
+// A 1 s threshold keeps the fake clock's timers few, so eight scripts fit in the test's time.
 test("at most 8 background scripts at once", { ...SLOW, options: { backgroundAfterSeconds: 1 } }, async ($, on) => {
   const k = await startTimed($, on, { long: ends(1_000_000) });
   for (let i = 0; i < 8; i++) {
