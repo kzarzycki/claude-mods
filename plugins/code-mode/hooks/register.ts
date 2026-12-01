@@ -170,8 +170,14 @@ const stopped = new Set<string>();
 const running = new Map<string, Set<object>>();
 /** Kernels whose stop waits for their last running script. */
 const stopWhenIdle = new Set<string>();
-/** Session id and options, kept from session.start for kernels started later. */
+/** Session id and options, kept from session.start for kernels started later; bun is the configured command until then. */
 let session = { id: "", bun: "bun", cwd: "", bunMissing: false };
+/** Each kernel's command line, by socket, so a supervisor that ended can start it again on the same socket. */
+const kernels = new Map<string, string[]>();
+/** Sockets a supervisor keeps a kernel running on. */
+const supervised = new Set<string>();
+/** Why each kernel last stopped, by socket: a call that finds no kernel answering says it. */
+const lastStop = new Map<string, string>();
 /** Subagents a running script waits on: agentId → the kernel's callId, the schema its answer must match and the kernel it waits in. */
 const agentCalls = new Map<string, { callId: string; schema?: unknown; at: string; settle: (ok: boolean) => void }>();
 
@@ -183,6 +189,11 @@ const scriptAgents = new Set<string>();
 const MAX_JOBS = 8;
 /** The kernel's longest wait per request, under the host's ~30 s fetch limit. */
 const KERNEL_WAIT_MS = 20_000;
+/** How long a call waits for a kernel to answer: a start on a loaded host, under the hook's ~10 s budget for $.clock.sleep. */
+const READY_MS = 7_000;
+/** A kernel that ran less than this before it exited waits before its next start, twice as long each time, up to RESTART_MAX_MS. */
+const QUICK_EXIT_MS = 5_000;
+const RESTART_MAX_MS = 5_000;
 
 /** One script that ran on past the threshold: its call has returned, its result is delivered once. */
 type Job = {
@@ -251,9 +262,22 @@ function startKernel($: EngineInterface, key: string): string {
   const at = `/tmp/code-mode-${session.id.slice(0, 8)}-${Math.random().toString(36).slice(2, 8)}.sock`;
   // The marker outlives a mod reload, so a kernel that replaces an earlier one can say variables are gone.
   const marker = `/tmp/code-mode-${session.id}-${key}.ran`;
-  void supervise($, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, String(KERNEL_WAIT_MS), marker], session.cwd, at);
+  kernels.set(at, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, String(KERNEL_WAIT_MS), marker]);
+  return keepRunning($, at);
+}
+
+/** Make sure a supervisor keeps the kernel at `at` running, unless it was stopped on purpose; returns `at`. */
+function keepRunning($: EngineInterface, at: string): string {
+  if (!at || supervised.has(at) || stopped.has(at)) return at;
+  supervised.add(at);
+  void supervise($, kernels.get(at)!, session.cwd, at)
+    .catch(err => void lastStop.set(at, `its supervisor ended: ${String(err)}`))
+    .finally(() => supervised.delete(at));
   return at;
 }
+
+/** Why the kernel at `at` doesn't answer: the bun in use and how the kernel last stopped. */
+const notAnswering = (at: string) => `the kernel did not answer within ${READY_MS / 1000} s (bun: ${session.bun}): ${lastStop.get(at) ?? "it hasn't exited, so it may still be starting; try again"}`;
 
 /** The one line a repl call fails with when no bun was found. */
 export const BUN_MISSING = "bun was not found (looked in $BUN_INSTALL/bin, PATH, ~/.bun/bin, /opt/homebrew/bin). Install it: curl -fsSL https://bun.sh/install | bash";
@@ -268,17 +292,24 @@ async function resolveBun($: EngineInterface, configured: string): Promise<strin
   return found.trim();
 }
 
-/** The kernel a repl call runs in: the session's, or with "own" subagents, the calling subagent's. */
-function kernelFor($: EngineInterface, agentId: string | undefined, subagents: string): string {
-  if (subagents !== "own" || !agentId) return sock;
-  let at = agentKernels.get(agentId);
-  if (!at) agentKernels.set(agentId, (at = startKernel($, agentId)));
-  return at;
+/** Read the session's id and bun, as session.start does. */
+async function loadSession($: EngineInterface, cwd: string): Promise<void> {
+  const resolved = await resolveBun($, session.bun);
+  session = { id: await $.session.id(), bun: resolved, cwd, bunMissing: resolved === "" };
 }
 
-/** Wait (up to ~5 s) for the kernel to answer /health. */
+/** The kernel a repl call runs in, kept running: the session's, or with "own" subagents, the calling subagent's.
+ *  Module state that lost the session (a reload after session.start) starts a kernel, and one whose supervisor ended starts again. */
+async function kernelFor($: EngineInterface, agentId: string | undefined, subagents: string): Promise<string> {
+  if (!session.id) await loadSession($, await $.session.cwd());
+  if (subagents !== "own" || !agentId) return keepRunning($, (sock ||= startKernel($, "main")));
+  if (!agentKernels.has(agentId)) agentKernels.set(agentId, startKernel($, agentId));
+  return keepRunning($, agentKernels.get(agentId)!);
+}
+
+/** Wait (up to READY_MS) for the kernel to answer /health. */
 async function ready($: EngineInterface, at = sock): Promise<boolean> {
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < READY_MS / 100; i++) {
     try {
       const res = await $.http.fetch("http://localhost/health", { socketPath: at });
       if (res.ok) return true;
@@ -308,16 +339,27 @@ async function stopKernel($: EngineInterface, at: string): Promise<void> {
   }
 }
 
-/** Keep one kernel alive until it is stopped on purpose: a child that exits (reset, crash) is started again. */
+/** Keep one kernel alive until it is stopped on purpose: a child that exits (reset, crash) is started again, after a
+ *  wait that doubles while it keeps exiting quickly, and lastStop says why it last stopped. */
 async function supervise($: EngineInterface, argv: string[], cwd: string, at: string) {
-  // ponytail: fixed restart cap, no backoff. Upgrade path: back off on quick consecutive exits.
-  for (let starts = 0; starts < 50 && !stopped.has(at); starts++) {
+  for (let delay = 0; !stopped.has(at); ) {
+    // Not awaited before the spawn, so a kernel starts in the tick its supervisor does.
+    const started = $.clock.now();
+    let out = "";
     try {
-      for await (const chunk of $.process.spawn({ argv, cwd })) $.ui.log(`code-mode kernel: ${chunk.text.trimEnd()}`, { to: "debug" });
+      const kernel = $.process.spawn({ argv, cwd });
+      for await (const chunk of kernel) {
+        out = (out + chunk.text).slice(-500);
+        $.ui.log(`code-mode kernel: ${chunk.text.trimEnd()}`, { to: "debug" });
+      }
+      const { code, signal } = await kernel.result;
+      lastStop.set(at, `it ${signal ? `was killed by ${signal}` : `exited with code ${code}`}${out.trim() ? `, its last output: ${out.trim()}` : ""}`);
     } catch (err) {
-      $.ui.log(`code-mode kernel failed to start: ${String(err)}`, { to: "debug" });
-      await $.clock.sleep(1000);
+      lastStop.set(at, `it failed to start: ${String(err)}`);
     }
+    $.ui.log(`code-mode kernel: ${lastStop.get(at)}`, { to: "debug" });
+    delay = (await $.clock.now()) - (await started) < QUICK_EXIT_MS ? Math.min(RESTART_MAX_MS, delay * 2 || 250) : 0;
+    if (delay) await $.clock.sleep(delay);
   }
 }
 
@@ -388,7 +430,7 @@ type Run = { cell: string; signal?: AbortSignal; deadline?: number; onDetach?: (
 /** Run a script to its end in the kernel at `at`, answering its host calls. */
 async function runScript($: EngineInterface, code: string, maxCalls: number, run: Run, at = sock): Promise<Event> {
   if (session.bunMissing) return { status: "error", output: "", error: BUN_MISSING };
-  if (!(await ready($, at))) return { status: "error", output: "", error: "the kernel is not running (is bun installed? see /repl)" };
+  if (!(await ready($, at))) return { status: "error", output: "", error: notAnswering(at) };
   // An interrupt cancels this script alone: other scripts in the kernel, and its variables, stay.
   const token = {};
   running.set(at, (running.get(at) ?? new Set()).add(token));
@@ -625,9 +667,10 @@ export const register: Register = (on, options) => {
   const subagents = options.subagents === "own" ? "own" : "shared";
   const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
 
+  session.bun = bun;
+
   on("session.start", async ($, e, next) => {
-    const resolved = await resolveBun($, bun);
-    session = { id: await $.session.id(), bun: resolved, cwd: e.cwd, bunMissing: resolved === "" };
+    await loadSession($, e.cwd);
     jobs.clear();
     jobSeq = 0;
     busy = false;
@@ -685,7 +728,7 @@ export const register: Register = (on, options) => {
       if (!(await cancelJob($, job, "cancelled"))) return { isError: true, result: `#${n} already ${word(job)}` };
       return { result: `#${n} cancelled; its result arrives as a message.` };
     }
-    const at = kernelFor($, e.agentId, subagents);
+    const at = await kernelFor($, e.agentId, subagents);
     let reset = "";
     if (input.reset) {
       // A reset restarts the kernel, so the scripts running in it go first, and say so.
@@ -787,19 +830,20 @@ export const register: Register = (on, options) => {
       if (!(await cancelJob($, job, "cancelled by /repl stop"))) return { text: `#${job.n} already ${word(job)}`, exitCode: 1 };
       return { text: `#${job.n} cancelled` };
     }
-    if (!(await ready($))) return { text: `kernel not running at ${sock} (runtime: ${bun})`, exitCode: 1 };
+    const at = await kernelFor($, undefined, subagents);
+    if (!(await ready($, at))) return { text: notAnswering(at), exitCode: 1 };
     if (arg === "" || arg === "vars") {
-      const res = await $.http.fetch("http://localhost/vars", { socketPath: sock });
+      const res = await $.http.fetch("http://localhost/vars", { socketPath: at });
       const vars = (JSON.parse(res.text).vars as { name: string; type: string }[]).map(v => `${v.name}: ${v.type}`);
       return { text: vars.length ? vars.join("\n") : "no variables yet" };
     }
     if (arg === "reset") {
-      const gone = await cancelJobs($, "cancelled: the kernel was reset", sock);
-      await post($, "/reset").catch(() => {});
+      const gone = await cancelJobs($, "cancelled: the kernel was reset", at);
+      await post($, "/reset", {}, at).catch(() => {});
       return { text: gone.length ? `kernel reset; cancelled ${gone.map(n => `#${n}`).join(", ")}` : "kernel reset" };
     }
     const run: Run = { cell: "", signal: next.signal };
-    const ev = await runScript($, arg, maxCalls, run);
+    const ev = await runScript($, arg, maxCalls, run, at);
     return { text: render(ev, run.calls), exitCode: ev.status === "error" ? 1 : 0 };
   });
 };

@@ -15,6 +15,20 @@ register(((name: string, match: object | Function, handler?: Function) => {
   else if (typeof match === "function") hooks.set(name, match);
 }) as never, {} as never);
 
+// The session starts once, with a kernel that runs until the check ends, so each case's call finds it running.
+const spawn = ({ argv }: { argv: string[] }) => (async function* () {
+  if (argv[1]?.endsWith("find-bun.sh")) yield { text: "/usr/bin/bun\n" };
+  else await new Promise(() => {});
+})();
+await hooks.get("session.start")!({
+  session: { id: async () => "session-one" },
+  process: { spawn },
+  plugin: { root: "/plugin" },
+  clock: { now: async () => 0, sleep: async () => {} },
+  tool: { register: async () => ({}) },
+  command: { register: async () => ({}) },
+}, { cwd: "/repo" }, async (e: unknown) => e);
+
 type Reply = (path: string, abort: () => void) => object;
 type Hooks = { cwd?: (abort: () => void) => void; tool?: (abort: () => void) => void; spawn?: (abort: () => void) => object };
 const done = { status: "done", cell: "g.k1", output: "", value: "finished" };

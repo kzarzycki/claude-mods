@@ -10,15 +10,19 @@ declare function setTimeout(fn: (value?: unknown) => void, ms?: number): unknown
 
 type Ev = Record<string, unknown>;
 
+/** A test that drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
+const SLOW = { timeoutMs: 30_000 };
+
 /** Start the session against a fake kernel whose /run and /resume replies come from `script`. */
 async function start($: any, on: On, script: (path: string, body: any) => Ev, registered: any[] = [], bunAt = "/usr/bin/bun") {
   const posts: { path: string; body: any }[] = [];
   on("session.id", () => ({ value: "session-one" }));
   on("tool.register", ($, e) => (registered.push(e), { value: { tool: `mcp__code-mode__${e.name}` } }));
   on("command.register", ($, e) => ({ value: { command: e.name } }));
-  // hooks/find-bun.sh answers with bunAt ("" for none); any other spawn is the kernel, which ends at once.
+  // hooks/find-bun.sh answers with bunAt ("" for none); any other spawn is the kernel, which runs until the test ends.
   on("process.spawn", async function* (_$, e) {
-    if (e.argv.some((a: string) => a.endsWith("find-bun.sh")) && bunAt) yield { stream: "stdout", text: `${bunAt}\n` } as never;
+    if (!e.argv.some((a: string) => a.endsWith("find-bun.sh"))) await new Promise(() => {});
+    if (bunAt) yield { stream: "stdout", text: `${bunAt}\n` } as never;
     return { value: { code: bunAt ? 0 : 1, signal: null } };
   });
   on("clock.sleep", () => ({ value: undefined }));
@@ -369,6 +373,116 @@ async function startWithSockets($: any, on: On, opts: { upAfter?: number } = {})
 const repl = (code: string, agentId?: string) => ({ tool: "mcp__code-mode__repl", code, ...(agentId ? { agentId } : {}) }) as any;
 const end = ($: any, agentId: string) => $.turn.complete({ agentId, reason: "answer", answer: "done" } as any);
 
+// ---- a kernel that exits ----
+// Each start of the kernel is the nth: "up" runs until the test ends and answers every request; any other
+// exits at once with its code or signal and output, after ranMs on the fake clock. Nothing answers until a
+// kernel is up. A test whose kernel keeps exiting ends the session, so its supervisor stops.
+
+type Kernel = "up" | { code: number | null; signal?: string; output?: string; ranMs?: number };
+const tick = () => new Promise(r => setTimeout(r, 1));
+
+async function startKernels($: any, on: On, kernel: (n: number) => Kernel, opts: { start?: boolean; sleep?: (ms: number) => void } = {}) {
+  let t = 0, up = false;
+  const k = { starts: [] as (readonly string[])[], sleeps: [] as number[] };
+  on("session.id", () => ({ value: "session-one" }));
+  on("tool.register", ($, e) => ({ value: { tool: `mcp__code-mode__${e.name}` } }));
+  on("command.register", ($, e) => ({ value: { command: e.name } }));
+  on("session.end", () => ({ sessionId: "session-one" }) as never);
+  on("ui.log", () => ({ value: undefined }) as never);
+  on("process.spawn", async function* (_$, e) {
+    if (e.argv.some((a: string) => a.endsWith("find-bun.sh"))) {
+      yield { stream: "stdout", text: "/usr/bin/bun\n" } as never;
+      return { value: { code: 0, signal: null } };
+    }
+    k.starts.push(e.argv);
+    const how = kernel(k.starts.length);
+    if (how === "up") {
+      up = true;
+      await new Promise(() => {});
+      return { value: { code: 0, signal: null } };
+    }
+    if (how.output) yield { stream: "stderr", text: how.output } as never;
+    t += how.ranMs ?? 0;
+    return { value: { code: how.code, signal: how.signal ?? null } };
+  });
+  on("clock.sleep", ($, e) => {
+    k.sleeps.push(e.ms);
+    opts.sleep?.(e.ms);
+    return { value: undefined };
+  });
+  on("clock.now", () => ({ value: t }));
+  on("session.cwd", () => ({ value: "/repo" }));
+  on("http.fetch", ($, e) => {
+    if (!up) throw new Error("connect ECONNREFUSED");
+    const path = new URL(e.url).pathname;
+    const reply = path === "/run" ? { status: "done", output: "", value: "1" } : { ok: true };
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
+  });
+  on("session.start", ($, e) => ({ cwd: e.cwd }));
+  if (opts.start !== false) await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  return k;
+}
+
+test("a kernel that exits at once fails the call with why", async ($, on) => {
+  await startKernels($, on, () => ({ code: 137, output: "error: out of memory\n" }));
+  const r = await $.tool.call(repl("1"));
+  await $.session.end({} as any);
+  expect(r.isError).toBe(true);
+  const text = String(r.result);
+  expect(text).toContain("exited with code 137");
+  expect(text).toContain("error: out of memory");
+  expect(text).toContain("/usr/bin/bun");
+  expect(text).not.toContain("is bun installed");
+});
+
+test("a kernel killed by a signal fails the call naming the signal", async ($, on) => {
+  await startKernels($, on, () => ({ code: null, signal: "SIGKILL" }));
+  const r = await $.tool.call(repl("1"));
+  await $.session.end({} as any);
+  expect(String(r.result)).toContain("killed by SIGKILL");
+  expect(String(r.result)).not.toContain("output");
+});
+
+test("a kernel that starts after many quick exits answers", SLOW, async ($, on) => {
+  const k = await startKernels($, on, n => (n <= 60 ? { code: 1 } : "up"));
+  while (k.starts.length <= 60) await tick();
+  const r = await $.tool.call(repl("1"));
+  expect(r.isError).toBeUndefined();
+  expect(String(r.result)).toContain("=> 1");
+});
+
+test("a kernel that keeps exiting at start waits twice as long before each start, up to 5 s, and one that ran a while starts again at once", SLOW, async ($, on) => {
+  const k = await startKernels($, on, n => (n === 8 ? { code: 0, ranMs: 60_000 } : n >= 10 ? "up" : { code: 1 }));
+  while (k.starts.length < 10) await tick();
+  expect(k.sleeps).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000, 250]);
+});
+
+test("a call with no kernel socket starts one", async ($, on) => {
+  // No session.start: module state after a reload, with no socket and no session.
+  const k = await startKernels($, on, () => "up", { start: false });
+  const [a, b] = await Promise.all([$.tool.call(repl("1")), $.tool.call(repl("2"))]);
+  expect(a.isError).toBeUndefined();
+  expect(b.isError).toBeUndefined();
+  expect(k.starts.length).toBe(1);
+  expect(k.starts[0]![0]).toBe("/usr/bin/bun");
+});
+
+test("reset restarts a supervisor that gave up", SLOW, async ($, on) => {
+  // The first kernel exits; the supervisor's wait before the next start fails, which ends it.
+  let fail = true;
+  const k = await startKernels($, on, n => (n === 1 ? { code: 1 } : "up"), { sleep: ms => { if (fail && ms >= 250) throw new Error("the timer is gone"); } });
+  while (!k.sleeps.length) await tick();
+  for (let i = 0; i < 20; i++) await tick();
+  fail = false;
+  expect(k.starts.length).toBe(1);
+  const r = await $.tool.call({ tool: "mcp__code-mode__repl", reset: true });
+  expect(String(r.result)).toBe("kernel reset");
+  for (let i = 0; i < 100 && k.starts.length < 2; i++) await tick();
+  expect(k.starts.length).toBe(2);
+  const again = await $.tool.call(repl("1"));
+  expect(again.isError).toBeUndefined();
+});
+
 test("with own subagents, a subagent's kernel stops when its agent ends, the main one keeps serving, and a resumed agent gets a fresh one", { options: { subagents: "own" } }, async ($, on) => {
   const k = await startWithSockets($, on);
   const main = await k.ranIn($.tool.call(repl("1")));
@@ -428,8 +542,6 @@ test("a kernel that is still starting when its agent ends is stopped once it ans
 // once the clock passes the wait they were given, or (/run, /next) when the script has an event first.
 
 type Script = { at: number; events: Ev[] };
-/** Each fake-clock test drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
-const SLOW = { timeoutMs: 30_000 };
 
 /** A script that ends `at` ms after it starts, with log `output` and `=> value`. */
 const ends = (at: number, value = String(at / 1000), output = "") => ({ at, events: [{ status: "done", output, value }] });
@@ -466,8 +578,10 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
   on("session.id", () => ({ value: "session-one" }));
   on("tool.register", ($, e) => ({ value: { tool: `mcp__code-mode__${e.name}` } }));
   on("command.register", ($, e) => ({ value: { command: e.name } }));
+  // The kernel runs until the test ends.
   on("process.spawn", async function* (_$, e) {
     if (e.argv.some((a: string) => a.endsWith("find-bun.sh"))) yield { stream: "stdout", text: "/usr/bin/bun\n" } as never;
+    else await new Promise(() => {});
     return { value: { code: 0, signal: null } };
   });
   on("clock.sleep", () => ({ value: undefined }));
