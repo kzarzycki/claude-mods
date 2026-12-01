@@ -42,3 +42,10 @@ test("the decided level is the effort of every main-thread step of that turn", {
   for await (const _ of $.turn.step({ turnId: "t2", index: 0, model: "opus", messageCount: 1 })) {}
   expect(efforts).toEqual(["xhigh", "xhigh", undefined]);
 });
+
+test("/effort-rate rates a prompt through $.decision without running it", { plugins: [fakeDecision] }, async ($, on) => {
+  on("command.register", ($, e) => ({ value: { command: e.name } }));
+  if (!(await routesNouns($))) return;
+  const out = await $.command.run({ command: "effort-rate", args: "why does the cache go stale under load?", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } });
+  expect(out.text).toBe('effort: {"type":"choice","choice":"xhigh","probabilities":{"xhigh":1},"confidence":1} via claude/fake');
+});

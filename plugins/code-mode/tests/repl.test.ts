@@ -52,6 +52,35 @@ test("a script may not call repl itself, and the refusal reaches the script as a
   expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: false, error: "a script can't call repl itself" });
 });
 
+// A stand-in for decision-model. The kit runs a test plugin's register without its closure, so the
+// answer echoes the request, and `/decision-probe` checks this CLI's kit routes $.decision at all.
+const fakeDecision = {
+  name: "decision-model",
+  register: (on: any) => {
+    on("command.run", { command: "decision-probe" }, async ($: any) => {
+      try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+    });
+    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({
+      ...(await next(e)),
+      decision: { decide: async (r: any) => ({ backend: "claude", model: "fake", answers: { q: { type: "noul", noul: 0.9, asked: { purpose: r.purpose, state: r.state, question: r.questions.q } } } }) },
+    }));
+  },
+};
+
+test("judge() in a script asks $.decision.decide and resumes the script with the answer", { plugins: [fakeDecision] }, async ($, on) => {
+  const posts = await start($, on, (path, body) =>
+    path === "/run" ? { status: "call", callId: "c1", kind: "judge", payload: { question: { type: "noul", instructions: "Is it risky?" }, state: "rm -rf /" } } : { status: "done", output: "", value: JSON.stringify(body.value) },
+  );
+  const probe = (await $.command.run({ command: "decision-probe", args: "", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any)).text ?? "";
+  if (probe !== "routed") {
+    // CLI 2.1.321 to 2.1.326: the kit can't route a call on a plugin's noun; e2e/repl.sh chain covers it.
+    if (!/no implementation for interface\.call/.test(probe)) throw new Error(`decision-probe: ${probe}`);
+    return;
+  }
+  await $.tool.call({ tool: "mcp__code-mode__repl", code: "await judge({ type: 'noul', instructions: 'Is it risky?' }, 'rm -rf /')" });
+  expect(posts[1]!.body).toMatchObject({ callId: "c1", ok: true, value: { type: "noul", noul: 0.9, asked: { purpose: "repl", state: "rm -rf /", question: { type: "noul", instructions: "Is it risky?" } } } });
+});
+
 test("a wait event asks the kernel again until the script ends", async ($, on) => {
   let waits = 0;
   const posts = await start($, on, path =>
