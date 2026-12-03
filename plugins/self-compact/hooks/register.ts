@@ -25,6 +25,7 @@ type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string
 /** Whether this turn looks like a finished task, by the decision model. */
 async function looksFinished($: EngineInterface, answer: string): Promise<boolean> {
   try {
+    // Without decision-model `$.decision` is undefined and this throws a TypeError, caught below.
     const r = await ($ as unknown as Ask).decision.decide({ purpose: "self-compact", state: answer.slice(-2000), questions: { done: FINISHED_TASK } });
     const a = r.answers.done;
     return a?.type === "noul" && (a.noul ?? 0) >= 0.5;
@@ -60,17 +61,29 @@ export const register: Register = (on, options) => {
   let requested: string | undefined; // the model's focus, once it called the tool this turn
   let nudgePending = false; // the next main turn answers our nudge
   let hasDecision = false; // whether decision-model is loaded, checked at session start
+  let toolRegistered = false; // whether compact_after_turn exists, so a prompt may name it
   let turns = 0;
   let compactedAt = -2; // the turn the last compaction was queued at
   let generation = 0; // bumped by every prompt; an idle timer fires only if nothing came since
 
   on("session.start", async ($, e, next) => {
-    hasDecision = await ($ as unknown as Ask).decision.decide({ purpose: "self-compact", state: "", questions: {} }).then(() => true, () => false);
-    await $.tool.register({
-      name: TOOL,
-      description: DESCRIPTION,
-      inputSchema: { type: "object", properties: { focus: { type: "string", description: "What the summary must keep for the next task" } } },
-    });
+    // Probe decision-model without letting its absence (an undefined `$.decision`) skip the registration below.
+    try {
+      await ($ as unknown as Ask).decision.decide({ purpose: "self-compact", state: "", questions: {} });
+      hasDecision = true;
+    } catch {
+      hasDecision = false;
+    }
+    try {
+      await $.tool.register({
+        name: TOOL,
+        description: DESCRIPTION,
+        inputSchema: { type: "object", properties: { focus: { type: "string", description: "What the summary must keep for the next task" } } },
+      });
+      toolRegistered = true;
+    } catch {
+      toolRegistered = false; // no tool to call, so no prompt may tell the model to call it
+    }
     return next(e);
   });
 
@@ -87,7 +100,7 @@ export const register: Register = (on, options) => {
   // system prompt, which would break the prompt cache each time the figure changed.
   on("prompt.submit", async ($, e, next) => {
     generation++;
-    if (!nudge || hasDecision || e.origin.kind === "plugin") return next(e);
+    if (!nudge || !toolRegistered || hasDecision || e.origin.kind === "plugin") return next(e);
     const percent = await fill($);
     if (percent < threshold) return next(e);
     const line = `Context is ${Math.round(percent)}% full. When you finish the task this prompt starts, if the next task won't need its details, call the ${TOOL} tool with a focus saying what to keep.`;
@@ -125,7 +138,7 @@ export const register: Register = (on, options) => {
       })().catch(() => {});
     }
 
-    if (answered || !nudge || !hasDecision) return done; // one nudge per finished task
+    if (answered || !nudge || !toolRegistered || !hasDecision) return done; // one nudge per finished task
     if (!(await looksFinished($, e.answer))) return done;
     nudgePending = true;
     $.ui.toast("self-compact: asking the model whether to compact");
