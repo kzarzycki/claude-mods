@@ -112,6 +112,15 @@ test("when the tool fails to register, prompts carry no hint naming it", async (
   expect(s.contexts.at(-1)).toBeUndefined();
 });
 
+test("when the tool fails to register, a finished task gets no nudge turn", { plugins: [finishedTasks], options: { idleSeconds: 0 } }, async ($, on) => {
+  const s = session(on, 80, undefined, true);
+  if (!(await routesNouns($))) return;
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await complete($, "All tests pass; the fix is merged.");
+  await settle();
+  expect(s.prompts).toEqual([]);
+});
+
 test("with a decision model the prompt carries no hint", { plugins: [finishedTasks] }, async ($, on) => {
   const s = session(on, 70);
   if (!(await routesNouns($))) return;
