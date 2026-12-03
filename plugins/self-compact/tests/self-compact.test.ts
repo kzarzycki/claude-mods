@@ -29,11 +29,15 @@ const routesNouns = async ($: any) => {
 declare const setTimeout: (f: () => void, ms: number) => unknown;
 const settle = () => new Promise<void>(r => setTimeout(r, 20));
 
-function session(on: any, percent: number) {
+function session(on: any, percent: number, registered?: string[], refuse = false) {
   const compacts: unknown[] = [];
   const prompts: string[] = [];
   const contexts: unknown[] = [];
-  on("tool.register", ($: unknown, e: any) => ({ value: { tool: `mcp__self-compact__${e.name}` } }));
+  on("tool.register", ($: unknown, e: any) => {
+    if (refuse) throw new Error("refused");
+    registered?.push(e.name);
+    return { value: { tool: `mcp__self-compact__${e.name}` } };
+  });
   on("session.start", ($: unknown, e: any) => ({ cwd: e.cwd }));
   on("session.usage", () => ({ value: { startedAt: 0, context: { percent }, rateLimits: {}, cost: {} } }));
   on("ui.toast", () => ({ value: undefined }));
@@ -85,6 +89,27 @@ test("without a decision model there is no nudge turn; prompts above the thresho
   expect(s.prompts).toEqual([]);
   await $.prompt.submit({ text: "next task", wait: false, origin: { kind: "composer" } } as never);
   expect(String(s.contexts.at(-1))).toContain("70% full");
+});
+
+test("without decision-model ($.decision undefined) the tool is still registered, hinted and compacts", async ($, on) => {
+  const registered: string[] = [];
+  const s = session(on, 70, registered);
+  expect((($ as any).decision)).toBeUndefined();
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  expect(registered).toEqual(["compact_after_turn"]);
+  await $.prompt.submit({ text: "next task", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toContain("compact_after_turn");
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", focus: "keep X" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["keep X"]);
+});
+
+test("when the tool fails to register, prompts carry no hint naming it", async ($, on) => {
+  const s = session(on, 70, undefined, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next task", wait: false, origin: { kind: "composer" } } as never);
+  expect(s.contexts.at(-1)).toBeUndefined();
 });
 
 test("with a decision model the prompt carries no hint", { plugins: [finishedTasks] }, async ($, on) => {
