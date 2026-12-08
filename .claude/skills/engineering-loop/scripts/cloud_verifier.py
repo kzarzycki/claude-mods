@@ -115,8 +115,13 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-# importing folding.py would cache its bytecode in the installed skill folder, an untracked change there
+# importing the gatekeeper skill's folding.py would cache its bytecode in the installed skill folder, an untracked change there
 sys.dont_write_bytecode = True
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _installed import installed
+
+sys.path.insert(0, str(installed("gatekeeper")))
 from folding import fold
 
 VAR = "CODEX_AUTH_JSON"
@@ -290,16 +295,11 @@ def refreshed(
 
 
 def environments_client():
-    """orchestrating-agents' claude.ai environment client (`claude_environments.py`), the one client of that API,
+    """the omnigent-agents skill's claude.ai environment client (`claude_environments.py`), the one client of that API,
     loaded by path from the skill beside this one, which the loop's package installs with it."""
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "orchestrating-agents"
-        / "scripts"
-        / "claude_environments.py"
-    )
+    path = installed("omnigent-agents") / "claude_environments.py"
     if not path.is_file():
-        raise Refused(f"{path} is missing: install the orchestrating-agents skill beside this one")
+        raise Refused(f"{path} is missing: install the omnigent-agents skill beside this one")
     spec = importlib.util.spec_from_file_location(f"{__name__}_claude_environments", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -733,7 +733,7 @@ def _load_events():
     event reports the pass and is never part of it."""
     try:
         spec = importlib.util.spec_from_file_location(
-            "loop_events", Path(__file__).with_name("events.py")
+            "loop_events", installed("gatekeeper") / "events.py"
         )
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
@@ -747,7 +747,7 @@ EVENTS = _load_events()
 
 
 class PassEvent:
-    """The `verifier` event (events.md) of one pass, on the branch of the PR it reviews: `waiting` from the head's
+    """The `verifier` event (gatekeeper's events.md) of one pass, on the branch of the PR it reviews: `waiting` from the head's
     fetch, beaten every `beat` seconds while the review runs, then the end the pass set (`ok` for `SATISFIED: yes`,
     `failed` for anything else, `needs-owner` for a question). A write that fails never changes the pass."""
 
