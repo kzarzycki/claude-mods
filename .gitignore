@@ -5,12 +5,14 @@
 
 # Coding-agent generated/cache state
 apm_modules/
+# agent:intake's patches: the maintainer ports or drops each one.
+.agent-intake/
 fnox.local.toml
 
 # Agents' worktrees
 .worktrees/
 
-# The engineering loop's briefs, verifier reports and repros
+# Agents' briefs, reports and repros
 tmp/
 
 # OS / editor
