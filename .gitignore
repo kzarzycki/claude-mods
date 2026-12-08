@@ -9,6 +9,9 @@ apm_modules/
 .agent-intake/
 fnox.local.toml
 
+# Python bytecode the pack's scripts leave when run (#69)
+__pycache__/
+
 # Agents' worktrees
 .worktrees/
 
