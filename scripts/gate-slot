@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run a heavy gate part (a test suite) holding one of this host's gate slots, which every worktree
 # and project on the host shares, so agents working in parallel queue their gates instead of
-# overloading the host together. `check:unit` calls it.
+# overloading the host together. The template's `check:unit` task runs its tests through it.
 #
 #   gate-slot COMMAND [ARG...]
 #
