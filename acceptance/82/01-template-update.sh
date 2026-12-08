@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Spec #82, Before merge: the repo is on project-templates v0.19.0 with the pack it needs, and the loop's CI can run on it.
 set -u
+# Only this checkout's mise config: a worktree nested in another checkout would also see that one's tasks.
+export MISE_CEILING_PATHS="$(dirname "$(git rev-parse --show-toplevel)")"
 fail=0
 check() { if "$@"; then echo "ok   $desc"; else echo "FAIL $desc"; fail=1; fi; }
 

@@ -467,6 +467,12 @@ depends = ["check:lint", "check:unit"]
 description = "Runs every check: part: the list CI runs."
 depends = ["check:*"]
 
+[tasks."check:agents"]
+description = "Runs agent:sync --frozen: the committed agent config matches apm.yml."
+# The repo's own: template v0.19.0 dropped it with the compiled layout, but the committed .agents/ and .claude/
+# can still drift from the pin (project-templates#236 asks whether the drop was meant). A check: task, so CI runs it as a part.
+run = 'mise run --skip-tools agent:sync -- --frozen'
+
 [tasks."check:lint"]
 alias = ["lint", "fmt"]
 description = "Runs every lint: task on the whole repo; no pre-commit."
