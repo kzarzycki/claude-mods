@@ -24,12 +24,18 @@ const get = (path: string) => fetch(`http://localhost${path}`, { unix: sock } as
 /** Claude Code's tools, as $.tool.call answers them (probed shapes). */
 const bashDescriptions: string[] = [];
 function fakeTool(tool: string, a: any): unknown {
-  if (tool === "Bash" && /bg-(error|only-path|only-task|empty-path)/.test(a.command)) {
+  if (tool === "Bash" && /bg-(error|only-path|only-task|empty-path|number-task|object-path)/.test(a.command)) {
     // Partial or failed answers that carry background fields: none of them is a moved command.
     const kind = /bg-(\S+)/.exec(a.command)![1];
     const path = join(dir, "tasks", "bk2.output");
     if (kind === "error") return { text: "Exit code 143\nCommand timed out after 3s", result: { stdout: "", stderr: "", backgroundTaskId: "bk2", backgroundOutputPath: path }, isError: true };
-    const bg = kind === "only-path" ? { backgroundOutputPath: path } : kind === "only-task" ? { backgroundTaskId: "bk2" } : { backgroundTaskId: "bk2", backgroundOutputPath: "" };
+    const bg = {
+      "only-path": { backgroundOutputPath: path },
+      "only-task": { backgroundTaskId: "bk2" },
+      "empty-path": { backgroundTaskId: "bk2", backgroundOutputPath: "" },
+      "number-task": { backgroundTaskId: 7, backgroundOutputPath: path },
+      "object-path": { backgroundTaskId: "bk2", backgroundOutputPath: { path } },
+    }[kind];
     return { text: "hi", result: { stdout: "hi", stderr: "", ...bg }, isError: false };
   }
   if (tool === "Bash") {
@@ -152,7 +158,7 @@ try {
   const s11 = await run("const er = await $`bg-error`.timeout(3000).nothrow()\nJSON.stringify({ exitCode: er.exitCode, running: er.running ?? null })");
   check("a Bash error that carries background fields throws ShellError, and nothrow() gives its exit code and no running", s10.status === "error" && s10.error.includes("ShellError: exit 143") && s11.value === '{"exitCode":143,"running":null}', { s10, s11 });
 
-  for (const kind of ["only-path", "only-task", "empty-path"]) {
+  for (const kind of ["only-path", "only-task", "empty-path", "number-task", "object-path"]) {
     const p = await run(`const pa = await $\`bg-${kind}\`.timeout(3000)\nJSON.stringify({ exitCode: pa.exitCode, running: pa.running ?? null, output: pa.output })`);
     check(`an answer with ${kind.replace("-", " ")} reads as a command that ended`, p.value === '{"exitCode":0,"running":null,"output":"hi"}', p);
   }
