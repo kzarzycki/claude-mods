@@ -8,7 +8,7 @@ import { register } from "../hooks/register";
 
 const hooks = new Map<string, Function>();
 register(((name: string, match: object | Function, handler?: Function) => {
-  if (typeof match !== "function" && handler && name === "tool.run") hooks.set("repl", handler);
+  if (typeof match !== "function" && handler && name === "tool.call") hooks.set("repl", handler);
   else if (typeof match === "function") hooks.set(name, match);
 }) as never, { backgroundAfterSeconds: 0 } as never);
 
