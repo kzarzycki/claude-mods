@@ -260,11 +260,11 @@ async function runShell(cmd: string, o: { throws: boolean; timeout?: number; cwd
   const command = `(${env}${dir}${cmd}\n)`;
   const r = await host("tool", { tool: "Bash", args: { command, description: cmd.trim().split("\n")[0]!.slice(0, 80), ...(o.timeout ? { timeout: o.timeout } : {}) } });
   let out: ShellOutput;
-  const task = r?.result?.backgroundTaskId, path = r?.result?.backgroundOutputPath;
-  if (!r?.isError && typeof task === "string" && typeof path === "string") {
+  const moved = r?.result?.backgroundOutputPath;
+  if (!r?.isError && typeof moved === "string") {
     // At its timeout Claude Code moved the command to a background task, which runs on: no exit code yet.
     out = new ShellOutput(String(r.result.stdout ?? ""), null);
-    out.running = { taskId: task, outputPath: path };
+    out.running = { taskId: String(r.result.backgroundTaskId), outputPath: moved };
     return out;
   }
   if (!r?.isError) out = new ShellOutput(String(r?.result?.stdout ?? r?.text ?? ""), 0);
