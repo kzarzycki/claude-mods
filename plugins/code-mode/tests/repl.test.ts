@@ -1119,7 +1119,7 @@ test("the guide says a long call moves to the background, how to wait for it, st
 
 test("the guide says how to keep a server running", async ($, on) => {
   const d = await guide($, on);
-  for (const t of ["moves to a Claude Code background task and keeps running", "`exitCode` null", "`running` names the task (`taskId`) and the file its output streams to (`outputPath`)", "To start a server or a watcher, await it with a short `.timeout(3000)`", "running.outputPath", "Don't use `nohup`, `setsid` or `&`", "Claude Code can't show or stop what they start", "When background tasks are disabled", "running?: { taskId: string; outputPath: string }"]) expect(d).toContain(t);
+  for (const t of ["moves to a Claude Code background task and keeps running", "`exitCode` null", "`running` names the task (`taskId`) and the file its output streams to (`outputPath`)", "To start a server or a watcher, await it with a short `.timeout(3000)`", "running.outputPath", "Don't use `nohup`, `setsid` or `&`", "Claude Code can't show or stop what they start", "When background tasks are disabled", "a command that starts with `sleep` too, since `$` sends each command wrapped in `(cd … && …)`", "running?: { taskId: string; outputPath: string }"]) expect(d).toContain(t);
 });
 
 test("with backgroundAfterSeconds 0 the guide says a call waits for its script", { options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
