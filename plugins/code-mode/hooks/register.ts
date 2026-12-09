@@ -581,7 +581,7 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     }
     const answer = hostCall($, kind, payload, call).then(
       async value => {
-        if (kind === "tool") keepPicture(run, payload.tool, value);
+        keepPicture(run, payload.tool, value);
         settle(run, call, call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
         await leave();
         return { ok: true, value };

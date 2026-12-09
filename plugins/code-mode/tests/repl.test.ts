@@ -1323,11 +1323,12 @@ test("only a Read's whole image record is shown: another tool's image, a failed 
     "/repo/failed.png": { isError: true, result: { type: "image", file: { base64: "AAA", type: "image/png" } } },
     "/repo/partial.png": { result: { type: "image", file: { type: "image/png" } } },
     "/repo/untyped.png": { result: { type: "image", file: { base64: "AAA" } } },
+    "/repo/doc.pdf": { result: { type: "pdf", file: { filePath: "/repo/doc.pdf", base64: "AAA", type: "application/pdf", originalSize: 3 } } },
   };
   on("tool.call", { tool: "Read" }, ($, e) => ({ ...(odd[String(e.file_path)] ?? { result: { type: "image", file: { base64: `png:${e.file_path}`, type: "image/png", originalSize: 3 } } }), text: "" }) as never);
   on("tool.call", { tool: "mcp__shots__take" }, () => ({ result: { type: "image", url: "https://example.test/a.png" } as never, text: "" }));
   on("tool.call", { tool: "mcp__shots__file" }, () => ({ result: { type: "image", file: { base64: "AAA", type: "image/png" } } as never, text: "" }));
-  const list = [read(1, "/a", "mcp__shots__take"), read(2, "/b", "mcp__shots__file"), read(3, "/repo/failed.png"), read(4, "/repo/partial.png"), read(5, "/repo/untyped.png"), read(6)];
+  const list = [read(1, "/a", "mcp__shots__take"), read(2, "/b", "mcp__shots__file"), read(3, "/repo/failed.png"), read(4, "/repo/partial.png"), read(5, "/repo/untyped.png"), read(7, "/repo/doc.pdf"), read(6)];
   await start($, on, calls(list, { status: "done", output: "", value: "1" }));
   const r: any = await runIt($);
   expect(r.content).toEqual([{ type: "text", text: String(r.result) }, picture("/repo/6.png")]);
@@ -1455,6 +1456,9 @@ test("only the mode's own ask on repl is allowed: a rule's, a hook's, a plugin's
   expect((await hook({}, { tool: "mcp__code-mode__repl", input: {} }, async () => ({ decision: "ask", reason: "default mode" }))).decision).toBe("allow");
   verdict = { decision: "deny", reason: "a rule", rule: "mcp__code-mode__repl" };
   expect(await check()).toMatchObject({ decision: "deny", rule: "mcp__code-mode__repl" });
+  // The mode's own deny (dontAsk mode's, say) stands too.
+  verdict = { decision: "deny", reason: "don't ask mode" };
+  expect((await check()).decision).toBe("deny");
 });
 
 test("the guide says how to look at a picture from a script, and the caps", PICTURES, async ($, on) => {
@@ -1480,9 +1484,12 @@ test("with showPictures off, as by default, repl is as before pictures: answered
   expect(systemGuide(["exclusive", "30", "0", "true"])).toContain("To look at a picture or a screenshot");
 });
 
-test("with showPictures off, a script's pictures are neither shown nor noted", async ($, on) => {
+test("with showPictures off, a script's pictures are neither shown nor noted, at repl or /repl", async ($, on) => {
   readsPictures(on);
-  await start($, on, readsN(10, { status: "done", output: "", value: "10" }));
+  const script = readsN(10, { status: "done", output: "", value: "10" });
+  await start($, on, script);
   const r: any = await runIt($);
   expect(r).toEqual({ result: "=> 10" });
+  script.next(1, { status: "done", output: "", value: "1" });
+  expect((await $.command.run({ command: "repl", args: "the script", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any)).text).toBe("=> 1");
 });

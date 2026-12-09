@@ -19,7 +19,7 @@ for name in \
   "only the mode's own ask on repl is allowed: a rule's, a hook's, a plugin's, a setting's or the organization's ask stands, as does a deny and any other tool's ask" \
   "the guide says how to look at a picture from a script, and the caps" \
   "with showPictures off, as by default, repl is as before pictures: answered at tool.call, nothing at tool.run or tool.check, no picture or note, and the guide says nothing of pictures" \
-  "with showPictures off, a script's pictures are neither shown nor noted"; do
+  "with showPictures off, a script's pictures are neither shown nor noted, at repl or /repl"; do
   if grep -qF "(pass) $name [" "$log"; then echo "ok   $name"; else echo "FAIL $name"; failed=$((failed + 1)); fi
 done
 [ "$failed" = 0 ] || tail -40 "$log"
