@@ -260,11 +260,12 @@ async function runShell(cmd: string, o: { throws: boolean; timeout?: number; cwd
   const command = `(${env}${dir}${cmd}\n)`;
   const r = await host("tool", { tool: "Bash", args: { command, description: cmd.trim().split("\n")[0]!.slice(0, 80), ...(o.timeout ? { timeout: o.timeout } : {}) } });
   let out: ShellOutput;
-  const moved = r?.result?.backgroundOutputPath;
-  if (!r?.isError && typeof moved === "string") {
+  const taskId = r?.result?.backgroundTaskId, outputPath = r?.result?.backgroundOutputPath;
+  if (!r?.isError && typeof taskId === "string" && taskId && typeof outputPath === "string" && outputPath) {
     // At its timeout Claude Code moved the command to a background task, which runs on: no exit code yet.
+    // An answer without both a task id and a path reads as before, so a partial one never claims a task.
     out = new ShellOutput(String(r.result.stdout ?? ""), null);
-    out.running = { taskId: String(r.result.backgroundTaskId), outputPath: moved };
+    out.running = { taskId, outputPath };
     return out;
   }
   if (!r?.isError) out = new ShellOutput(String(r?.result?.stdout ?? r?.text ?? ""), 0);
