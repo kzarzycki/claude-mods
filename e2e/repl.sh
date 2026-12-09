@@ -153,6 +153,35 @@ Then reply with only the word WAITING. Each time a background result arrives lat
   expect "the model reads the late result" "$T/bg.jsonl" '"result":"[^"]*bg-done-42'
 fi
 
+# Script timeouts (spec #54): a script past its own running time is cancelled with an error that names
+# the limit, and the 8 s it spends inside a Bash call doesn't count, so a 5 s limit isn't cut by it.
+if want timeout && model "script timeout"; then
+  claude_run "$T/timeout.jsonl" "Use the repl tool, one call per step, and nothing else.
+Step 1: call repl with timeout 5 and the code: await new Promise(() => {})
+Step 2: call repl with timeout 5 and the code: await \$\`sleep 8\`; await new Promise(() => {})
+Then reply with only the word DONE." "${E[@]}" --allowedTools "mcp__code-mode__repl"
+  expect "the model passes timeout" "$T/timeout.jsonl" '"timeout":5[,}]'
+  expect "a script past its timeout ends with an error naming the limit" "$T/timeout.jsonl" 'Error: the script ran longer than 5 s \(time in tool calls not counted\)'
+  expect "a Bash call longer than the limit runs to its end" "$T/timeout.jsonl" 'not counted\)\\nTool calls at the stop:\\n- Bash sleep 8: finished'
+fi
+
+# Pictures (spec #56): with showPictures on, a picture a script reads reaches the model with the call's
+# result. The picture (e2e/fixtures/picture.png) shows the words "OTTER 715" in purple on yellow; the prompt
+# doesn't say so, and exclusive mode leaves the model no Read of its own, so naming them means it saw the
+# picture. repl then goes through the permission check, so it needs its allow rule; the other cases run
+# with the setting off, as by default.
+if want picture && model "pictures"; then
+  mkdir -p "$T/pic"; cp "$ROOT/e2e/fixtures/picture.png" "$T/pic/picture.png"
+  claude_run "$T/pic.jsonl" "Make one repl call whose script is: await tools.Read({ file_path: '$T/pic/picture.png' }); 'read'
+Then reply in one line with the words and the number the picture shows, and its background colour." \
+    --plugin-dir "$PLUGINS/code-mode" --settings "{$OFF,\"pluginConfigs\":{\"code-mode@inline\":{\"options\":{\"showPictures\":true}}}}" \
+    --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
+  blocks=$(jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | .content | if type == "array" then map(.type) else "text" end' "$T/pic.jsonl" 2>/dev/null | tr '\n' ' ')
+  if [[ "$blocks" == *'["text","image"]'* ]]; then pass "the repl result carries the picture after its text"; else fail "no image block in the repl result ($blocks) in $T/pic.jsonl"; fi
+  jq -r 'select(.type == "result") | .result' "$T/pic.jsonl" > "$T/pic.answer" 2>/dev/null
+  expect "the model reads the picture a script read" "$T/pic.answer" 'OTTER.{0,3}715'
+fi
+
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.
 if want long; then
   claude_run "$T/long.jsonl" "/repl await sleep(45000)

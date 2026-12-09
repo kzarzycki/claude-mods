@@ -1,6 +1,8 @@
 // Prints the Code Mode guide for a launcher's --append-system-prompt:
-//   bun guide.ts [exclusive|preferred] [backgroundAfterSeconds]
-// Pass the backgroundAfterSeconds the mod is given (30 by default, 0 off), so the guide says what a long call does.
+//   bun guide.ts [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds] [showPictures]
+// Pass the backgroundAfterSeconds (30 by default, 0 off), scriptTimeoutSeconds (0, none, by default) and
+// showPictures (`true` for on) the mod is given, so the guide says what a long call does, when a script stops
+// and how to look at a picture.
 // The launcher also sets CODE_MODE_GUIDE=system, so repl's description points here instead of repeating it.
 import { systemGuide } from "./hooks/register.ts";
 

@@ -21,10 +21,10 @@
 //
 // /answer + /next let a call be answered out of band: the mod answers a subagent's call from the
 // subagent's own turn.complete hook while the repl hook waits on /next, so every wait the repl
-// hook does is inside $.http.fetch, which its hook budget doesn't count.
+// hook does is inside $.http.fetch, which its hook budget doesn't count. An /answer wakes that /next with "wait".
 //
 // Event = { status: "call", callId, kind, payload }
-//       | { status: "wait" }                     (nothing new for waitMs, at most WAIT_MS: ask /next again)
+//       | { status: "wait" }                     (nothing new for waitMs, at most WAIT_MS, or an /answer came in: ask /next again)
 //       | { status: "done", output, value? }
 //       | { status: "error", output, error }
 //
@@ -644,7 +644,9 @@ Bun.serve({
       if (!p) return json({ status: "error", output: "", error: `no pending call ${callId}` }, 404);
       pending.delete(callId);
       ok ? p.resolve(value) : p.reject(new Error(error ?? "host call failed"));
-      if (url.pathname === "/answer") return json({ ok: true });
+      // The mod's /next for this script was sized while the call ran (a timed script's clock stops
+      // then), so it is woken to be asked again with a wait sized now; queued if none is waiting yet.
+      if (url.pathname === "/answer") return p.cell.push({ status: "wait" }), json({ ok: true });
       // Let the script run on the answer until it blocks again (a rejection may end it), so a call it
       // queued before that is not handed out to run after the script is gone.
       await new Promise(r => setImmediate(r));

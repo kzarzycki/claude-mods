@@ -218,6 +218,20 @@ try {
   for (let n = 0; ev.status === "wait" && n < 3; n++) ev = await post("/next", {});
   check("an event after a wait reaches the next /next", parked.status === "wait" && ev.value === "got it", { parked, ev });
 
+  // An out-of-band answer wakes its script's waiting /next with "wait", so the mod sets the next wait
+  // afresh (a timed script's own clock runs again once its subagent hands back); with no /next
+  // waiting, the wake stays queued for the next one. Both scripts then wait forever, so only the wake ends the /next.
+  const woken = await post("/run", { code: "await agent('y'); await new Promise(() => {})", cwd: dir });
+  const wokenAt = Date.now(), asleep = post("/next", { cell: woken.cell, waitMs: 60_000 });
+  await Bun.sleep(20);
+  await post("/answer", { callId: woken.callId, ok: true, value: "y" });
+  const wake = await asleep, wakeMs = Date.now() - wokenAt;
+  const unwatched = await post("/run", { code: "await agent('z'); await new Promise(() => {})", cwd: dir });
+  await post("/answer", { callId: unwatched.callId, ok: true, value: "z" });
+  const askedAt = Date.now(), queued = await post("/next", { cell: unwatched.cell, waitMs: 60_000 }), queuedMs = Date.now() - askedAt;
+  for (const c of [woken, unwatched]) await post("/cancel", { cell: c.cell });
+  check("an answer wakes its script's waiting /next, or leaves the wake for the next one", woken.kind === "agent" && wake.status === "wait" && wakeMs < WAIT_MS / 2 && queued.status === "wait" && queuedMs < WAIT_MS / 2, { wake, wakeMs, queued, queuedMs });
+
   // what a model writes first: Node idioms (the trial session's failures)
   const r1 = await run("const { execSync } = require('child_process')\nexecSync('echo hi').toString()");
   check("require() works in a script", r1.value === "hi\n", r1);
