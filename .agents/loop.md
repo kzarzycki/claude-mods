@@ -1,11 +1,11 @@
 # Loop facts
 
-The `engineering-loop` skill reads this file at every step but the gate.
+The `engineering-loop` skill reads this file at every step but the gate; `AGENTS.md` turns the loop on. No script reads a setting here: the policy is `.gatekeeper.yml` and the loop's operational config `.agents/loop.yml`.
+Replace each prompt with this project's fact; keep the headings.
 
 ## Owner
 
 kzarzycki
-
 
 ## Proof on a branch
 
@@ -15,18 +15,15 @@ A session with the changed mod loaded: `claude --plugin-dir plugins/<mod>`, or t
 
 Keep this line: a demo goes on the PR through the `demo` skill's script; when it refuses, stop and report.
 
-
 ## Acceptance references
 
 In order: what a real Claude Code session does (an e2e suite, or a session started with the
 mod loaded), Claude Code's mod API docs and `claude plugin` output, then the owner's report of
 what they saw.
 
-
 ## Approvals
 
-Only people approve; the rest is the standing policy in gatekeeper.md §
-Policy, which `mise run loop:approvals` evaluates. The owner has given standing
+Only people approve; the rest is the standing policy in `.gatekeeper.yml`, which `mise run loop:approvals` evaluates. The owner has given standing
 approval for every spec and every merge, so the loop doesn't stop for a label
 on work the owner already approved:
 
@@ -42,7 +39,7 @@ on work the owner already approved:
 - `critical` keeps the pack's default, the owner's own go on the head. No
   `risk.critical_paths` are set, so nothing rates critical today.
 
-Withdrawing the standing approval is one edit to gatekeeper.md's block, through
+Withdrawing the standing approval is one edit to `.gatekeeper.yml`, through
 this loop.
 
 The `risk` rule decides what shows as `risk:high`. `verifier: true` rates a
@@ -50,7 +47,7 @@ change high when a verifier pass said anything but `Risk: low`, until a later
 `Scope: full` pass from the same verifier family (Claude or Codex) says
 `Risk: low`; each family's history counts on its own, and a low pass on only a
 delta since then leaves it high. The paths rate high on their own: CI's workflows and rulesets under
-`.github/`, `CODEOWNERS`, this file and gatekeeper.md, since each decides what
+`.github/`, `CODEOWNERS`, this file, `.agents/loop.yml` and `.gatekeeper.yml`, since each decides what
 the gates require and who approves. `risk` also takes `labels` (such as
 `size:XL` or `area:<name>`, one per line) and `always: true`. `cap: <n>` under
 `loop` changes the verifier's pass cap from the skill's default, and a `plan`
@@ -61,7 +58,7 @@ Required reviews go in branch protection, which the loop obeys. The repo has no
 Renovate (`mise run deps:renovate`) labels `verify` the updates an agent
 reviews: the template, the agent packages and every major. Its routine group
 runs on the developer's token, so its PRs are the developer's and a verifier
-reviews them too. The commented `bot.renovate` entry in gatekeeper.md exempts
+reviews them too. The commented `bot.renovate` entry in `.gatekeeper.yml` exempts
 them instead: it names Renovate by its `renovate/` branch, and holds only when
 every commit is the developer's (`deps:renovate` sets Renovate's git author to
 your git identity) and every file matches its `paths`.
@@ -80,18 +77,21 @@ inside Claude Code with the session's access, and model output, tool results and
 calls reach it, so a finding is judged by what a session hits and by what such input could make
 the mod do.
 
-
 ## Worktree
 
 `git worktree add ../claude-mods--<branch> -b <branch> origin/main`, then `mise trust && mise run setup:dev`.
 Before removing one, end any session started with `--plugin-dir` pointing into it.
 
-
 ## Ledger
 
 README.md § Not done or not verified
 
-
 ## Verifier checklist
 
 None
+
+## Never on GitHub
+
+The repo is public. Never: client or employer data, session transcripts or tool output from
+work sessions, credentials or API keys (the decision-model keys included), or paths and hostnames
+of private machines. Write a made-up example that shows the same behaviour instead.

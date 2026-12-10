@@ -8,6 +8,10 @@ export PATH="$HOME/.local/bin:$PATH"
 repo=$(for d in /home/user/*/; do [ -f "$d/mise.toml" ] && echo "$d" && break; done)
 if [ -n "$repo" ]; then
   cd "$repo" && mise trust -q . && mise install
+  # Hooks in every fresh clone (the template dir is in the snapshot) and in this checkout.
+  git config --global init.templateDir "$HOME/.git-template"
+  mise exec -- pre-commit init-templatedir "$HOME/.git-template" -t pre-commit -t commit-msg -t pre-push
+  mise exec -- pre-commit install -t pre-commit -t commit-msg -t pre-push
 fi
 
 # Docker, where the image ships it. sudo drops the session's proxy variables, and a dockerd started

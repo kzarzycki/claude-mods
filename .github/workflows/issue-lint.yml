@@ -1,0 +1,51 @@
+# Lints an issue and its spec against the Issue & Spec Standard and keeps the result in one sticky comment
+# (`<!-- issue-lint -->`): `mise run ci:issue-lint` runs the gatekeeper's `lint-issue --stage auto --post-comment`. It is a
+# nudge: findings never fail the run, and the gatekeeper's approvals hold the spec to .gatekeeper.yml's
+# `issue_lint.mode`. Every trigger runs the default branch's copy of this file and checks out the default branch, so an
+# issue's text is only ever read through the API, never run.
+name: Issue lint
+on:
+  issues:
+    types: [opened, edited, labeled, unlabeled]
+  # A `## Spec` comment holds the spec. A PR's comments, a bot's (the sticky comment itself) and any other comment
+  # are skipped.
+  issue_comment:
+    types: [created, edited]
+
+permissions: {}
+
+concurrency:
+  # An issue's newer event cancels its older run; an event the job skips gets a group of its own, so it never cancels one.
+  group: >-
+      ${{ (github.event_name == 'issues'
+      || (github.event_name == 'issue_comment' && !github.event.issue.pull_request && github.event.comment.user.type != 'Bot'
+          && !startsWith(github.event.comment.body, '<!-- issue-lint -->') && contains(github.event.comment.body, '## Spec')))
+      && format('issue-lint-{0}', github.event.issue.number)
+      || format('issue-lint-skipped-{0}', github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  issue-lint:
+    if: >-
+      ${{ github.event_name == 'issues'
+      || (github.event_name == 'issue_comment' && !github.event.issue.pull_request && github.event.comment.user.type != 'Bot'
+          && !startsWith(github.event.comment.body, '<!-- issue-lint -->') && contains(github.event.comment.body, '## Spec')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # keeps the sticky lint comment on the issue
+    steps:
+      # the default branch's code and policy on every trigger; the issue is read through the API.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          install_args: uv # gatekeeper.py runs with uv run, which installs its PyYAML; gh is on the runner
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+        run: mise run ci:issue-lint

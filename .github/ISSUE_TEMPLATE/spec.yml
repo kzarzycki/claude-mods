@@ -1,0 +1,103 @@
+# A ready spec: the size-tiered canonical spec the loop builds from.
+# The `component` dropdown lists .gatekeeper.yml's `tracker.components` as `area:` labels, sorted:
+# `mise run setup:github` keeps it in step (github-tracker's issue_forms.py --sync) when that list changes.
+# The category dropdown lists the loop's four kinds, then .gatekeeper.yml's `tracker.categories`. The form adds no label:
+# its category, component and size become labels at triage, and approved:spec is only ever the owner's approval.
+name: Ready Spec
+description: A spec ready for the owner's approval, in the canonical size-tiered sections.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fill each section. A size:S spec needs Problem, Solution, Before merge, After merge and Out of Scope; size:M and size:L also need Implementation Decisions and Testing Decisions. The owner approves a spec by adding `approved:spec`; this form never adds it.
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: The kind of change, as its `kind:` label.
+      options:
+        - kind:bug
+        - kind:enhancement
+        - kind:chore
+        - kind:documentation
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where the change lands, as its `area:` label.
+      options:
+        - area:agent-hub
+        - area:auto-effort
+        - area:code-mode
+        - area:compact-methods
+        - area:decision-model
+        - area:docs
+        - area:e2e
+        - area:resume-on-stop
+        - area:self-compact
+        - area:tooling
+        - area:ttsr-rules
+    validations:
+      required: true
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      description: size:S is one small change; size:M and size:L also need the Implementation and Testing Decisions.
+      options:
+        - size:S
+        - size:M
+        - size:L
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Who needs what, and why the project falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Solution
+      description: What the change does, as its user sees it.
+    validations:
+      required: true
+  - type: textarea
+    id: implementation-decisions
+    attributes:
+      label: Implementation Decisions
+      description: Required for size:M and size:L. The choices the build follows, such as the modules, interfaces and data it changes.
+    validations:
+      required: false
+  - type: textarea
+    id: testing-decisions
+    attributes:
+      label: Testing Decisions
+      description: Required for size:M and size:L. What the tests prove, and at which level.
+    validations:
+      required: false
+  - type: textarea
+    id: before-merge
+    attributes:
+      label: Before merge
+      description: "One bullet per criterion, each ending with its check (`Check: <command>`, or a test or acceptance path), or a `Manual:` line with its `Evidence:`."
+    validations:
+      required: true
+  - type: textarea
+    id: after-merge
+    attributes:
+      label: After merge
+      description: What happens after the merge, such as a release or a rollout step, or `none`.
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of Scope
+      description: What this change leaves out, so the build stops there.
+    validations:
+      required: true

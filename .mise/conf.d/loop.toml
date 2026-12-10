@@ -1,16 +1,16 @@
 
 [tasks."ci:narrowed"]
-description = "Says in CI's step output whether a PR or a push runs the narrowed check: loop.md names an `Affected tests:` command and not `Gate: full`, as the pack reads it."
+description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml names a `checks.affected` command, as the pack reads it."
 # The pack's own reader (gatekeeper.py narrowing) judges the text, so the grammar is the pack's. It runs under
 # uv with the dependencies the pack declares in its script header (it imports PyYAML, which a bare python3 may lack).
-# A PR reads loop.md from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
+# A PR reads .gatekeeper.yml from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
 # its own gate; a push to the default branch reads the working tree. A file the base lacks or an event that never narrows is
 # not narrowed and says nothing; a pack that cannot answer is not narrowed either, with a warning that names why.
 run = '''
 narrowed=false
 case "${GITHUB_EVENT_NAME:-}" in
-  pull_request) loop="$(git show HEAD^1:docs/agents/loop.md 2>/dev/null)" || loop="" ;;
-  push) loop="$(cat docs/agents/loop.md 2>/dev/null)" || loop="" ;;
+  pull_request) loop="$(git show HEAD^1:.gatekeeper.yml 2>/dev/null)" || loop="" ;;
+  push) loop="$(cat .gatekeeper.yml 2>/dev/null)" || loop="" ;;
   *) loop="" ;;
 esac
 scripts=.agents/skills/gatekeeper/scripts
@@ -22,17 +22,33 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import gatekeeper
-print("narrowed" if gatekeeper.narrowing(sys.stdin.read()) else "full")
+print("narrowed" if gatekeeper.narrowing(gatekeeper.Policy(sys.stdin.read())) else "full")
 PY
   } > "$probe"
   if answer="$(printf '%s\n' "$loop" | uv run -q --script "$probe" "$PWD/$scripts" 2>"$probe.err")"; then
     [ "$answer" = narrowed ] && narrowed=true
   else
-    echo "::warning::ci:narrowed ran the full check: the pack's loop.md reader failed: $(tail -n 3 "$probe.err" | tr '\n' ' ')" >&2
+    echo "::warning::ci:narrowed ran the full check: the pack's .gatekeeper.yml reader failed: $(tail -n 3 "$probe.err" | tr '\n' ' ')" >&2
   fi
 fi
 echo "narrowed=$narrowed"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "narrowed=$narrowed" >> "$GITHUB_OUTPUT"; fi
+'''
+
+[tasks."lint:loop-config"]
+description = "Fails on a .gatekeeper.yml or .agents/loop.yml (or .agents/loop.local.yml) off its schema: the pack's loop_config.py check, which pre-commit runs when one of them changes."
+# It checks the whole repo's files whichever changed (and the setup's ~/.agents files), so it takes no file list. A repo with
+# .gatekeeper.yml and no installed checker fails, naming the fix, since a check that passes unseen is how a policy off its
+# schema reaches the base; a repo without .gatekeeper.yml has nothing to check.
+# ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
+run = '''
+checker=.agents/skills/omnigent-agents/scripts/loop_config.py
+if [ ! -f "$checker" ]; then
+  [ -f .gatekeeper.yml ] || exit 0
+  echo "lint:loop-config: $checker is missing, so .gatekeeper.yml and .agents/loop.yml go unchecked; run mise run agent:sync and commit its output" >&2
+  exit 1
+fi
+uv run -q --script "$checker" check
 '''
 
 [tasks."ci:last-green"]
@@ -109,7 +125,7 @@ first="$(printf '%s\n' "$out" | sed -n 1p)"
 case "$code" in
   0) post "$head" success "${first:-every proof holds}" ;;
   3) post "$head" pending "$first" ;;
-  # a PR with no loop trail where gatekeeper.md sets `required: false` under `loop`: the gatekeeper doesn't judge it
+  # a PR with no loop trail where .gatekeeper.yml sets `required: false` under `loop`: the gatekeeper doesn't judge it
   4) post "$head" success "${first:-outside the loop; its checks and labels decide}" ;;
   *) post "$head" failure "${first:-loop:approvals exited $code}"; exit 1 ;;
 esac
@@ -118,10 +134,10 @@ esac
 '''
 
 [tasks."setup:github"]
-description = "Writes GitHub settings (the ruleset and head branch deletion; on a plan without rulesets, squash-only merges and head branch deletion), then syncs the labels with the pack's labels.py, from the repo's files; runs no checks. --dry-run prints the checks the ruleset would require and the label plan, and writes nothing; --revert deletes the ruleset."
+description = "Writes GitHub settings (the ruleset and head branch deletion; on a plan without rulesets, squash-only merges and head branch deletion), then syncs the labels with the pack's labels.py and the issue forms' dropdowns with its issue_forms.py, from the repo's files; runs no checks. --dry-run prints the checks the ruleset would require, the label plan and the forms' drift, and writes nothing; --revert deletes the ruleset."
 usage = '''
 flag "--revert" help="Delete the loop-merge-queue ruleset; the repository settings are restored with the command apply printed"
-flag "--dry-run" help="Print the checks the ruleset would require and what labels.py would change; write nothing to GitHub (no ruleset, settings or labels)"
+flag "--dry-run" help="Print the checks the ruleset would require, what labels.py would change and the issue forms' drift (.github/ISSUE_TEMPLATE/); write nothing (no ruleset, settings, labels or forms)"
 '''
 # The task owns only the ruleset named loop-merge-queue and never reads or changes another one:
 # GitHub layers every active ruleset on a branch, so the repo's own rules keep applying.
@@ -133,9 +149,16 @@ flag "--dry-run" help="Print the checks the ruleset would require and what label
 # the ruleset, rerun this.
 run = '''
 command -v gh >/dev/null || { echo "error: gh is required; install the GitHub CLI and run 'gh auth login'" >&2; exit 127; }
-# The labels are the pack's: labels.py is their one definition, read from docs/agents/issue-tracker.md.
+# The labels are the pack's: labels.py is their one definition, read from .gatekeeper.yml's `tracker:` section.
 # ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
 labels=.agents/skills/github-tracker/scripts/labels.py
+# The issue forms' component and category dropdowns follow .gatekeeper.yml's `tracker:` as the labels do: the pack's
+# issue_forms.py rewrites them (--check under --dry-run, which writes nothing). A pack without it leaves the forms alone.
+forms=.agents/skills/github-tracker/scripts/issue_forms.py
+sync_forms() {
+  [ -f "$forms" ] || return 0
+  if [ "${usage_dry_run:-false}" = true ]; then uv run "$forms" --check || true; else uv run "$forms" --sync; fi
+}
 # Checked before any write, so a missing skill never leaves the ruleset applied and the labels not.
 if [ "${usage_revert:-false}" = true ]; then
   if [ "${usage_dry_run:-false}" = true ]; then echo "error: --dry-run and --revert cannot be combined" >&2; exit 2; fi
@@ -153,7 +176,9 @@ fi
 if [ "$free" = true ] && [ "${usage_revert:-false}" = true ]; then echo "no rulesets on this plan: nothing to revert"; exit 0; fi
 if [ "$free" = true ] && [ "${usage_dry_run:-false}" = true ]; then
   echo "dry run: this plan has no rulesets, so none would be applied; the repository settings are left as they are"
-  exec uv run "$labels" --dry-run
+  uv run "$labels" --dry-run || exit
+  sync_forms
+  exit 0
 fi
 if [ "$free" = true ]; then
   # Squash-only merges and head branch deletion are what Free allows; the ruleset is skipped.
@@ -242,8 +267,9 @@ PY
   if [ "${usage_dry_run:-false}" = true ]; then
     echo "dry run: the ruleset and repository settings are left as they are"
     # no exec, so the EXIT trap removes the ruleset file
-    uv run "$labels" --dry-run
-    exit
+    uv run "$labels" --dry-run || exit
+    sync_forms
+    exit 0
   fi
   if [ -n "$id" ]; then
     gh api -X PUT "repos/{owner}/{repo}/rulesets/$id" --input "$ruleset" --jq '"updated ruleset loop-merge-queue (\(.id))"'
@@ -257,4 +283,28 @@ PY
   echo "revert the ruleset: mise run setup:github --revert"
 fi
 uv run "$labels"
+sync_forms
+'''
+
+[tasks."ci:issue-lint"]
+description = "CI's issue lint (issue-lint.yml): lints issue ISSUE_NUMBER and its spec with the gatekeeper's lint-issue --stage auto and keeps its findings in one sticky comment. A nudge: findings (exit 1) pass; only a lint that cannot run fails."
+# The workflow sets ISSUE_NUMBER and GH_TOKEN. Whether a finding blocks is the gatekeeper's call at approve and build
+# time, under .gatekeeper.yml's issue_lint.mode; this only tells the author early.
+# ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
+run = '''
+gatekeeper=.agents/skills/gatekeeper/scripts/gatekeeper.py
+# A pack older than the issue linter has gatekeeper.py without lint-issue: issue_lint.py beside it says the verb is there.
+linter=.agents/skills/gatekeeper/scripts/issue_lint.py
+if [ ! -f "$gatekeeper" ] || [ ! -f "$linter" ]; then
+  echo "ci:issue-lint: the issue linter is not installed; run mise run agent:sync, or upgrade the gatekeeper pack, and commit its output. Nothing linted."
+  exit 0
+fi
+[ -n "${ISSUE_NUMBER:-}" ] || { echo "ci:issue-lint: no ISSUE_NUMBER for this run" >&2; exit 2; }
+code=0
+uv run "$gatekeeper" lint-issue "$ISSUE_NUMBER" --stage auto --post-comment || code=$?
+case "$code" in
+  0) ;;
+  1) echo "::notice::issue #$ISSUE_NUMBER has lint findings; the sticky comment on it lists them" ;;
+  *) echo "ci:issue-lint: lint-issue exited $code" >&2; exit "$code" ;;
+esac
 '''

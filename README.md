@@ -131,3 +131,7 @@ Each item was observed in a run, not read from docs.
   - The context isn't sealed: `import`, Bun and `node:*` work, and that work goes around Claude Code's permissions. The prompt tells the model to use the globals.
   - Permissions: a `repl` call asks no permission of its own, since it is answered at `tool.call`, ahead of the check (with `showPictures` off; the verifier ran `repl` in `default`, `acceptEdits`, `plan` and `dontAsk` modes under `claude -p` with no allow rule). The tool calls a script makes go through `$.tool.call`: hooks (PreToolUse, other mods' `tool.call` hooks) run on each, but deny rules don't, because they bind only the model's own calls. Exclusive mode depends on that. `file().exists()` is a `test -e` call of the Bash tool, so it passes through the same hooks.
 - **omp features left out of this MVP.** Snapcompact, omp's soft compaction, idle compaction, TTSR rules on streamed text (Claude Code can't take back text it has already shown), and multi-vendor models.
+
+## Engineering loop
+
+Agents run the `engineering-loop` skill for every change, as the line under the title of `AGENTS.md` tells them. To work without it, put `Engineering loop: off` in your `CLAUDE.local.md` or `AGENTS.local.md` (both gitignored), and the agent won't load the skill. Where `.gatekeeper.yml` keeps `loop.required` on, your PR still needs the loop's approvals to merge.
