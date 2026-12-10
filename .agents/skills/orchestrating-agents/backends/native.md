@@ -41,7 +41,7 @@ only the host's Claude Code login, `git` and `gh`:
 - **`setup [--secret-as-variable] [--no-proof]`** is what a colleague runs once, and again after the
   definition changes. It makes or updates their own cloud environment from the committed
   `.claude/claude-cloud-environment.json` (`name`, `setup_script`, `network`, `variables`, `registries`, `proof`) and
-  setup script `.claude/claude-cloud-setup.sh` (`.claude/cloud-setup.sh` is still read), adds each registry's token as a
+  setup script `.agents/scripts/cloud-setup.sh` (or the definition's `setup_script`), adds each registry's token as a
   network secret (replacing the host's), pins the checkout and proves the result with one cloud run. A registry's token
   is read from `fnox -P claude-cloud get <secret>`, else a hidden prompt, and never printed or written to disk. When
   the network-secret endpoint, which is undocumented, fails, setup stops and names `--secret-as-variable`, which

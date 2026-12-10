@@ -26,10 +26,13 @@ so a bug here never blocks work. Stdlib only, no subprocess: it runs on every Ba
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import shlex
+import stat
 import sys
+import textwrap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -62,6 +65,51 @@ READERS |= {"cp", "dd", "tee", "grep", "egrep", "fgrep", "rg", "ag", "ack", "col
 EXTRA_WRAPPERS = {"nice", "ionice", "stdbuf", "busybox", "setsid", "builtin", "chrt", "taskset"}
 INTERPRETERS = re.compile(r"^(python[\d.]*|node|nodejs|deno|bun|perl|ruby|php|lua)$")
 CODE_FLAGS = {"-c", "-e", "-p", "-r", "--eval", "--print", "-E"}
+# flags that consume the next argument as a module/option value rather than a script path
+INTERP_VALUED_FLAGS = {
+    "-W",
+    "-X",
+    "-I",
+    "--require",
+    "--import",
+    "--loader",
+    "--conditions",
+    "--env-file",
+    "--check-hash-based-pycs",
+}
+# `-r` loads a module in node/ruby (not inline code, unlike `php -r`)
+MODULE_R_INTERPS = {"node", "nodejs", "ruby"}
+# maximum script file size (bytes) read when an interpreter runs `<file>`
+MAX_SCRIPT_BYTES = 65536
+SHELL_CALLS = frozenset(
+    {"system", "popen", "getoutput", "getstatusoutput", "create_subprocess_shell"}
+)
+ARGV_CALLS = frozenset(
+    {"run", "Popen", "call", "check_call", "check_output", "create_subprocess_exec", "spawn"}
+)
+# quoted string literal (single, double, or JS template backticks) for non-Python fallback
+_QSTR = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)"""
+_FALLBACK_SHELL_CALL = re.compile(
+    rf"\b(?P<fn>execSync|exec|system|popen|getoutput|getstatusoutput|shell_exec|passthru)"
+    rf"\s*\(\s*(?P<cmd>{_QSTR})"
+)
+_FALLBACK_SUBPROC_SHELL = re.compile(
+    rf"\b(?:run|Popen|call|check_call|check_output)\s*\(\s*(?P<cmd>{_QSTR})[^)]{{0,500}}\bshell\s*=\s*True\b"
+)
+_FALLBACK_SHELL_LIST = re.compile(
+    rf"[\[(]\s*(?P<sh>{_QSTR})\s*,\s*(?:{_QSTR}\s*,\s*){{0,32}}(?P<flag>{_QSTR})\s*,\s*(?P<cmd>{_QSTR})"
+)
+_FALLBACK_SPAWN_SHELL = re.compile(
+    rf"\b(?:spawn\w*|execFile\w*|system)\s*\(\s*(?P<sh>{_QSTR})\s*,\s*(?:\[\s*)?"
+    rf"(?:{_QSTR}\s*,\s*){{0,32}}(?P<flag>{_QSTR})\s*,\s*(?P<cmd>{_QSTR})"
+)
+_FALLBACK_SPAWN_DIRECT = re.compile(
+    rf"\b(?:spawn\w*|execFile\w*)\s*\(\s*(?P<prog>{_QSTR})(?:\s*,\s*\[(?P<args>[^\]]{{0,500}})\])?"
+)
+_FALLBACK_DIRECT_PROGS = frozenset(
+    {"env", "printenv", "cat", "head", "tail", "strings", "grep", "awk", "gawk"}
+)
+_REGEX_DOT = re.compile(r"/[a-z]*\.\s*$")
 ENV_RUN = re.compile(r"/proc/[^\s'\"]*\benviron\b")  # also /proc/self/task/1/environ
 # code that starts a command that dumps, or opens the file
 # (`set`, `export` and `env` count only as the whole string or list, with nothing but options and
@@ -72,15 +120,16 @@ ENV_ITEM = r"(?:-u['\"]\s*,\s*['\"]\w+|-[^\s'\",]+|\w+=[^'\",]*)"
 CODE_EXEC = re.compile(
     r"(?:popen|system|check_output|check_call|\brun|\bcall|exec\w*|spawn\w*)\(\s*[\[(]?\s*['\"]"
     r"(?:printenv\b"
-    rf"|env(?:\s+{ENV_OPT})*\s*['\"]\s*(?:[\])]|,(?!\s*['\"]))"
+    rf"|env(?:\s+{ENV_OPT})*\s*['\"]\s*(?:[\])]|,(?!\s*[\['\"]))"
     rf"|env['\"]\s*(?:,\s*['\"]{ENV_ITEM}['\"]\s*)*[\])]"
-    r"|(?:env|set|export)(?:\s*['\"]\s*(?:[\])]|,(?!\s*['\"]))|\s+-[0p]\b|\s*(?:\d*[<>]|[;&|\n])))"
+    r"|(?:env|set|export)(?:\s*['\"]\s*(?:[\])]|,(?!\s*[\['\"]))|\s+-[0p]\b|\s*(?:\d*[<>]|[;&|\n])))"
 )
+_JS_REGEX_EXEC = re.compile(r"/[^/\n]+/[a-z]*\.\s*exec\s*\(")
 # code that reduces a value to a length, a digest or a test, or only assigns the environment:
 # the parts that leave no value in the output
 CODE_REDUCED = re.compile(
     r"\blen\(|hashlib|\bsha\d+|\bmd5\b|\bbool\(|\bis\s+(?:not\s+)?None\b|[!=]=\s*None\b"
-    r"|['\"]\s*(?:not\s+)?in\s+(?:(?:os\.)?environb?|process\.env)\b|\.length\b|\bhasOwnProperty\b"
+    r"|(?:['\"]\s*(?:not\s+)?|\bnot\s+)in\s+(?:(?:os\.)?environb?|process\.env)\b|\.length\b|\bhasOwnProperty\b"
 )
 CODE_ASSIGNED = re.compile(
     r"(?:=|\*\*|\.\.\.)\s*(?:dict\(\s*)?(?:(?:os\.)?environb?|process\.env)(?:\.copy\(\))?"
@@ -209,8 +258,304 @@ def names_used(words: list[str], tainted: frozenset = frozenset()) -> list[str]:
     return found
 
 
+def _unquote(token: str) -> str:
+    """Unwrap a matched quoted string literal from non-Python source."""
+    inner = token[1:-1]
+    return re.sub(
+        r"\\([\\\"'`nt])",
+        lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)),
+        inner,
+    )
+
+
+def _call_attr(func: ast.AST) -> str:
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    if isinstance(func, ast.Name):
+        return func.id
+    return ""
+
+
+def _kw_arg(call: ast.Call, names: tuple[str, ...]) -> ast.AST | None:
+    for kw in call.keywords:
+        if kw.arg in names:
+            return kw.value
+    return None
+
+
+def _kw_truthy(call: ast.Call, name: str) -> bool:
+    node = _kw_arg(call, (name,))
+    return isinstance(node, ast.Constant) and bool(node.value)
+
+
+def _eval_str(node: ast.AST, bindings: dict[str, object], depth: int = 0) -> str | None:
+    if depth > 64:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        val = bindings.get(node.id)
+        return val if isinstance(val, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_str(node.left, bindings, depth + 1)
+        right = _eval_str(node.right, bindings, depth + 1)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        has_const = False
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+                has_const = True
+            else:
+                parts.append("x")
+        return "".join(parts) if has_const else None
+    return None
+
+
+def _eval_argv(node: ast.AST, bindings: dict[str, object]) -> list[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items: list[str] = []
+        for elt in node.elts:
+            s = _eval_str(elt, bindings)
+            if s is None:
+                return None
+            items.append(s)
+        return items or None
+    if isinstance(node, ast.Name):
+        val = bindings.get(node.id)
+        return list(val) if isinstance(val, list) else None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "split"
+    ):
+        if (
+            isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "shlex"
+            and node.args
+            and (s := _eval_str(node.args[0], bindings)) is not None
+        ):
+            try:
+                return shlex.split(s) or None
+            except ValueError:
+                return None
+        if not node.args and (s := _eval_str(node.func.value, bindings)) is not None:
+            return s.split() or None
+    return None
+
+
+def _argv_to_command(argv: list[str]) -> str | None:
+    if not argv:
+        return None
+    if (inner := shell_string(argv)) is not None:
+        return inner
+    return shlex.join(argv)
+
+
+def _python_embedded_commands(code: str) -> list[str] | None:
+    """Return shell commands executed by Python ``code`` via AST, or None when ``code`` isn't
+    valid Python (so the caller falls back to regex extraction for other languages)."""
+    try:
+        tree = ast.parse(textwrap.dedent(code))
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    bindings: dict[str, object] = {}
+    for _ in range(2):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                name = node.targets[0].id
+                if (s := _eval_str(node.value, bindings)) is not None:
+                    bindings[name] = s
+                elif (argv := _eval_argv(node.value, bindings)) is not None:
+                    bindings[name] = argv
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        attr = _call_attr(node.func)
+        if not attr:
+            continue
+        first = node.args[0] if node.args else _kw_arg(node, ("args", "cmd", "command"))
+        shell_true = _kw_truthy(node, "shell")
+        if attr in SHELL_CALLS or (attr in ARGV_CALLS and shell_true):
+            if first is not None:
+                if (s := _eval_str(first, bindings)) is not None:
+                    out.append(s)
+                elif (argv := _eval_argv(first, bindings)) is not None:
+                    out.append(argv[0])
+        elif attr in ARGV_CALLS:
+            if attr == "create_subprocess_exec":
+                items = [_eval_str(a, bindings) for a in node.args]
+                if (
+                    items
+                    and all(x is not None for x in items)
+                    and (cmd := _argv_to_command([x for x in items if x is not None])) is not None
+                ):
+                    out.append(cmd)
+            elif first is not None:
+                if (argv := _eval_argv(first, bindings)) is not None:
+                    if (cmd := _argv_to_command(argv)) is not None:
+                        out.append(cmd)
+                elif (s := _eval_str(first, bindings)) is not None and not any(
+                    c.isspace() for c in s
+                ):
+                    out.append(shlex.join([s]))
+        elif attr.startswith(("exec", "spawn")):
+            found_argv = False
+            for arg in node.args:
+                if (argv := _eval_argv(arg, bindings)) is not None:
+                    if (cmd := _argv_to_command(argv)) is not None:
+                        out.append(cmd)
+                    found_argv = True
+                    break
+            if not found_argv:
+                strs = [s for a in node.args if (s := _eval_str(a, bindings)) is not None]
+                if (
+                    len(strs) >= 2
+                    and Path(strs[0]).name == Path(strs[1]).name
+                    and (cmd := _argv_to_command(strs[1:])) is not None
+                ):
+                    out.append(cmd)
+    return out
+
+
+def _fallback_embedded_commands(code: str) -> list[str]:
+    """Best-effort extraction of embedded shell/env commands for non-Python interpreters
+    (Node, Ruby, Perl, PHP) or unparseable snippets."""
+    out: list[str] = []
+    for m in _FALLBACK_SHELL_CALL.finditer(code):
+        if m.group("fn") == "exec":
+            before = code[max(0, m.start() - 200) : m.start()]
+            if _REGEX_DOT.search(before):
+                continue
+        out.append(_unquote(m.group("cmd")))
+    for m in _FALLBACK_SUBPROC_SHELL.finditer(code):
+        out.append(_unquote(m.group("cmd")))
+    for pattern in (_FALLBACK_SHELL_LIST, _FALLBACK_SPAWN_SHELL):
+        for m in pattern.finditer(code):
+            sh = Path(_unquote(m.group("sh"))).name
+            flag = _unquote(m.group("flag"))
+            if sh in SHELLS and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag):
+                out.append(_unquote(m.group("cmd")))
+    for m in _FALLBACK_SPAWN_DIRECT.finditer(code):
+        prog = _unquote(m.group("prog"))
+        if Path(prog).name not in _FALLBACK_DIRECT_PROGS:
+            continue
+        raw_args = m.group("args") or ""
+        argv = [prog] + [_unquote(tok) for tok in re.findall(_QSTR, raw_args)]
+        out.append(shlex.join(argv))
+    return out
+
+
+def embedded_commands(prog: str, code: str) -> list[str]:
+    """Shell commands launched from inside interpreter ``code``."""
+    if prog.startswith("python"):
+        parsed = _python_embedded_commands(code)
+        if parsed is not None:
+            return parsed
+    return _fallback_embedded_commands(code)
+
+
+def read_script(path_str: str, cwd: str | None) -> str:
+    """Read a small regular script file (<= MAX_SCRIPT_BYTES), else empty string (fail-open)."""
+    try:
+        p = Path(path_str)
+        if not p.is_absolute():
+            p = (Path(cwd) if cwd else Path.cwd()) / p
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SCRIPT_BYTES:
+            return ""
+        with p.open("rb") as fh:
+            data = fh.read(MAX_SCRIPT_BYTES + 1)
+        if len(data) > MAX_SCRIPT_BYTES:
+            return ""
+        return data.decode("utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _stdin_sources(stdin: str) -> list[str]:
+    return heredoc_bodies(stdin) or ([stdin] if stdin else [])
+
+
+def _interpreter_sources(prog: str, args: list[str], stdin: str, cwd: str | None) -> list[str]:
+    """The code snippets an interpreter invocation executes (inline ``-c``/``-e``, stdin/heredoc,
+    or a small readable script file)."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-r" and prog in MODULE_R_INTERPS:
+            i += 2
+            continue
+        if a in CODE_FLAGS or re.fullmatch(r"-[a-zA-Z]*[ceE]", a):
+            rest = args[i + 1 :]
+            if not rest:
+                return []
+            if len(rest) == 1:
+                return [rest[0]]
+            return [rest[0], " ".join(rest)]
+        if a == "-":
+            return _stdin_sources(stdin)
+        if a == "-m":
+            return []
+        if a in INTERP_VALUED_FLAGS:
+            i += 2
+            continue
+        if a == "--":
+            if i + 1 < len(args):
+                nxt = args[i + 1]
+                if nxt == "-":
+                    return _stdin_sources(stdin)
+                text = read_script(nxt, cwd)
+                return [text] if text else []
+            return []
+        if a.startswith("-"):
+            i += 1
+            continue
+        text = read_script(a, cwd)
+        return [text] if text else []
+    return _stdin_sources(stdin)
+
+
+def check_code(prog: str, code: str, depth: int, tainted: frozenset, cwd: str | None) -> str | None:
+    """Check one interpreter code snippet for direct env dumps, secret prints, or embedded
+    shell/subprocess commands."""
+    if ENV_RUN.search(code) or CODE_EXEC.search(_JS_REGEX_EXEC.sub("(", code)):
+        return f"`{prog}` code reads or dumps the whole environment"
+    if CODE_PRINTS.search(code) and not CODE_REDUCED.search(code):
+        bare = CODE_ASSIGNED.sub("=", CODE_STRING.sub("''", code))
+        if CODE_IMPORT_ENVIRON.search(bare):
+            bare = CODE_BARE_ENVIRON.sub("os.environ", CODE_IMPORT_ENVIRON.sub("", bare))
+        if CODE_WHOLE.search(bare):
+            return f"`{prog}` code prints the whole environment"
+        named = CODE_NAMED.findall(code) + CODE_GET.findall(code)
+        if any(secret(n) for n in named):
+            return f"`{prog}` code prints a variable that looks like a secret"
+    if depth < SHELL_DEPTH:
+        for embedded in embedded_commands(prog, code):
+            try:
+                why = judge(embedded, depth + 1, tainted, cwd)
+            except ValueError:
+                why = None
+            if why:
+                return why
+    return None
+
+
 def judge_words(
-    rest: list[str], reduced: bool, stdin: str = "", tainted: frozenset = frozenset()
+    rest: list[str],
+    reduced: bool,
+    stdin: str = "",
+    tainted: frozenset = frozenset(),
+    depth: int = 0,
+    cwd: str | None = None,
 ) -> str | None:
     """The refusal for one command (its leading words stripped), else None. ``reduced``: its output
     goes into a hasher or counter; ``stdin``: the whole command line, the code an interpreter with
@@ -262,26 +607,9 @@ def judge_words(
     ):
         return "`curl` in verbose or trace mode prints the request headers, a secret included"
     if INTERPRETERS.match(prog) and not reduced:
-        code = ""
-        for i, a in enumerate(args):
-            if a in CODE_FLAGS or re.fullmatch(r"-[a-zA-Z]*[ceE]", a):
-                code = " ".join(args[i + 1 :])
-                break
-        else:
-            if not plain:  # no script file: it reads its code from stdin (a heredoc or a pipe)
-                code = stdin
-        if code:
-            if ENV_RUN.search(code) or CODE_EXEC.search(code):
-                return f"`{prog}` code reads or dumps the whole environment"
-            if CODE_PRINTS.search(code) and not CODE_REDUCED.search(code):
-                bare = CODE_ASSIGNED.sub("=", CODE_STRING.sub("''", code))
-                if CODE_IMPORT_ENVIRON.search(bare):
-                    bare = CODE_BARE_ENVIRON.sub("os.environ", CODE_IMPORT_ENVIRON.sub("", bare))
-                if CODE_WHOLE.search(bare):
-                    return f"`{prog}` code prints the whole environment"
-                named = CODE_NAMED.findall(code) + CODE_GET.findall(code)
-                if any(secret(n) for n in named):
-                    return f"`{prog}` code prints a variable that looks like a secret"
+        for code in _interpreter_sources(prog, args, stdin, cwd):
+            if why := check_code(prog, code, depth, tainted, cwd):
+                return why
     return None
 
 
@@ -356,7 +684,13 @@ def stdin_shell(rest: list[str]) -> bool:
 
 
 def judge_stdin_shell(
-    items: list, i: int, reads: list[str], command: str, depth: int, tainted: frozenset
+    items: list,
+    i: int,
+    reads: list[str],
+    command: str,
+    depth: int,
+    tainted: frozenset,
+    cwd: str | None = None,
 ) -> str | None:
     """The refusal for a shell at ``items[i]`` that runs what is fed to it: a here-string, a
     here-document or the echo before a pipe."""
@@ -369,15 +703,21 @@ def judge_stdin_shell(
         if before and Path(before[0]).name in PRINTERS | {"cat"}:
             fed.append(" ".join(before[1:]))
     for text in fed:
-        if why := judge(text, depth + 1, tainted):
+        if why := judge(text, depth + 1, tainted, cwd):
             return why
     return None
 
 
-def judge(command: str, depth: int = 0, tainted: frozenset = frozenset()) -> str | None:
+def judge(
+    command: str,
+    depth: int = 0,
+    tainted: frozenset = frozenset(),
+    cwd: str | None = None,
+) -> str | None:
     """The reason ``command`` is refused, else None. ``tainted``: names assigned from a secret
     variable by an outer command line."""
     items = pipelines(command)
+    cur_path: Path | None = Path(cwd) if cwd else Path.cwd()
     for i, (words, _sep, reads) in enumerate(items):
         # a segment whose output a later segment of its pipeline reduces to a length or a digest
         j, reduced = i, False
@@ -386,7 +726,8 @@ def judge(command: str, depth: int = 0, tainted: frozenset = frozenset()) -> str
             reduced = reduced or reduces(items[j][0])
         if not reduced and any(ENV_RUN.search(r) for r in reads):
             return "it reads a process's whole environment (/proc/<pid>/environ)"
-        rest, _, _ = strip_leading(words, None)
+        rest, _, cur_path = strip_leading(words, cur_path)
+        cur_cwd = str(cur_path) if cur_path is not None else cwd
         prefix = words[: len(words) - len(rest)]
         tainted = taint(prefix, tainted)
         rest = unwrap(rest)
@@ -399,25 +740,27 @@ def judge(command: str, depth: int = 0, tainted: frozenset = frozenset()) -> str
                 return "`env` with no command prints the whole environment"
             continue
         if Path(rest[0]).name == "eval":
-            if depth < SHELL_DEPTH and (why := judge(" ".join(rest[1:]), depth + 1, tainted)):
+            if depth < SHELL_DEPTH and (
+                why := judge(" ".join(rest[1:]), depth + 1, tainted, cur_cwd)
+            ):
                 return why
             continue
         if (inner := shell_string(rest)) is not None:
-            if depth < SHELL_DEPTH and (why := judge(inner, depth + 1, tainted)):
+            if depth < SHELL_DEPTH and (why := judge(inner, depth + 1, tainted, cur_cwd)):
                 return why
             continue
         if stdin_shell(rest) and not reduced:
-            if why := judge_stdin_shell(items, i, reads, command, depth, tainted):
+            if why := judge_stdin_shell(items, i, reads, command, depth, tainted, cur_cwd):
                 return why
             continue
         if Path(rest[0]).name == "find" and not reduced and depth < SHELL_DEPTH:
             for found in find_commands(rest):
-                if why := judge(found, depth + 1, tainted):
+                if why := judge(found, depth + 1, tainted, cur_cwd):
                     return why
         fed = [r[3:] for r in reads if r.startswith("<<<")]
         if fed and not reduced and Path(rest[0]).name in READERS and names_used(fed, tainted):
             return f"`{Path(rest[0]).name}` prints ${names_used(fed, tainted)[0]}, which looks like a secret"
-        if why := judge_words(rest, reduced, command, tainted):
+        if why := judge_words(rest, reduced, command, tainted, depth, cur_cwd):
             return why
     return None
 
@@ -429,7 +772,9 @@ def verdict(payload: dict) -> tuple[int, str]:
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str) or not command.strip():
         return 0, ""
-    why = judge(command)
+    raw_cwd = payload.get("cwd")
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
+    why = judge(command, cwd=cwd)
     if why is None:
         return 0, ""
     return 2, f"secret_env_guard: refused, {why}. {HOW}"

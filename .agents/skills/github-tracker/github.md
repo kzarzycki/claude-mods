@@ -1,8 +1,7 @@
 # Tracker: GitHub
 
 How the loop's issue conventions (the `engineering-loop` skill's issues.md) are done on GitHub. A project
-whose `docs/agents/issue-tracker.md` says `Tracker: GitHub (github-tracker's github.md)`, or
-`engineering-loop's github.md` as it did before this file moved here,
+whose `.gatekeeper.yml` names GitHub as its tracker (`adapters.tracker: github`, the default)
 follows this file in place, never a copy, so a fix here reaches every project. Run `gh`
 inside the repository: it infers the repo from the remote. The loop's files (issues.md, its
 SKILL.md) are the `engineering-loop` skill's; `<gatekeeper>` and `<engineering-loop>` stand for
@@ -10,7 +9,31 @@ those skills' folders, wherever the host installed them.
 
 ## Operations
 
-- Create: `gh issue create --title "..." --body "..."`
+Create, edit and spec an issue with `uv run <this skill's folder>/scripts/issue.py`, so its text is
+checked before GitHub keeps it:
+
+- Create: `issue.py create --title "..." (--body "..." | --body-file <f>) --label kind:<kind> --label area:<component>`
+- Edit: `issue.py edit <number> [--title "..."] [--body "..." | --body-file <f>] [--add-label ...] [--remove-label ...]`
+- Spec: `issue.py spec <number> (--body "..." | --body-file <f>)` replaces the body; `--comment` posts it as a
+  comment whose first line is `## Spec`, added when the text lacks it.
+
+The rules it holds:
+
+- The deny list (`LOOP_DENY_LIST`, HYG-001) is a hard block whatever the flags: the title, body and labels given
+  are checked before any `gh` call, a read included, and a hit exits 1 with nothing posted, since a public repo
+  keeps an issue's first text in its edit history.
+- Then the gatekeeper's issue lint runs on the issue as it will stand, with the tracker's labels and
+  `.gatekeeper.yml`'s `issue_lint` settings, as `lint-issue` reads them: `edit` and `spec` read the
+  issue's title, body, labels and comments first and apply the change. `create` adds LBL-003, since
+  `approved:spec` is the owner's approval and never set at creation. `--stage intent|spec|auto` picks the stage
+  (`auto`, the default, infers it); `spec` always lints as a spec. An unset `public_repo_hygiene` holds a public
+  repo's issue to HYG-002, and one whose visibility `gh` can't read counts as public.
+- Findings are a nudge by default: one stderr line each, the write still goes through, exit 0. `--strict`
+  refuses on any lint error, and makes a missing `kind:` or `area:` label an error: exit 1, nothing written.
+- `--dry-run` runs both checks and prints the `gh api` calls it would make, writing nothing: exit 1 (and no
+  call printed) where a real run would refuse, else 0.
+- `--body-file -` reads standard input. Every call is REST `gh api` with a list argv, never a shell.
+
 - Read: `gh issue view <number> --comments`
 - List: `gh issue list --state all --json number,title,body,labels,url`
 - Comment: `gh issue comment <number> --body "..."`
@@ -88,11 +111,31 @@ it by hand, `--dry-run` first, only to resync between setups. Its docstring says
   `gh api --paginate -X GET 'repos/{owner}/{repo}/issues' -f labels=<name> -f state=all -f per_page=100 --jq '.[].number'`.
   A label any issue or PR carries is never deleted, since that loses who had it.
 
+## Issue Forms
+
+`uv run <this skill's folder>/scripts/issue_forms.py --sync` keeps a form's dropdowns in step with the tracker; `--check`
+writes nothing and exits 1 naming each drifting form, field and option, so a setup check can run it. `--root <dir>`
+reads another checkout. Run `--sync` after changing the tracker's `components` or `categories`, beside `labels.py`.
+
+- A dropdown opts in by its field id: `id: component` lists the tracker's components as `area:` labels, sorted;
+  `id: category` lists the loop's four kinds (`kind:bug`, `kind:enhancement`, `kind:chore`,
+  `kind:documentation`), then the tracker's extra categories as `kind:` labels, sorted. Order counts as drift.
+- Only those `options:` lists are rewritten, line by line, so the form keeps its comments and layout: a comment on an
+  option's line or on the lines just above it moves with that option. A flow list (`options: [...]`, on one line or
+  several) becomes a block list, and an option that reads as a mapping or a list is replaced.
+- A file with no `body:` list, such as `config.yml`, is skipped; a repo with no `.github/ISSUE_TEMPLATE/` passes (exit 0).
+- A managed dropdown with nothing to list, as when `.gatekeeper.yml` has no `tracker:` section, exits 1, and so does a
+  form that is not YAML.
+- The lines of each list are found from the YAML parser's own marks, so a flow list's quotes, nesting and line breaks
+  read as YAML reads them. Each rewrite is parsed again before it is written: one that does not parse, or that reads
+  back as anything but the original form with its managed options made the listed ones (another field, key or
+  value changed, added or dropped), is not written (exit 1). A form is written whole or not at all, and a second `--sync` changes nothing.
+
 ## Assignee
 
-The calls behind issues.md, Assignee. `uv run <this skill's folder>/scripts/approvals.py check build <pr>` (a number no PR has is read as the issue, like `--issue`) reads
-who added `approved:spec` (the approver) from the issue's timeline, refuses an issue
-assigned to anyone else, and, once every build proof holds, assigns the approver where no
+The calls behind issues.md, Assignee. `uv run <this skill's folder>/scripts/approvals.py check build <pr>` (a number no PR has is read as the issue, like `--issue`) refuses
+an issue assigned to anyone but the account it runs as, and, once every build proof holds,
+assigns the approver (who added `approved:spec`, read from the issue's timeline) where no
 one is and the PR its issue's assignees. Before assigning it comments `Assigned: @<login>`
 on the issue as the record that the loop made the assignment; when that comment is refused
 it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (the gatekeeper's SKILL.md). When you park an issue (`needs-owner`) or drop
@@ -116,7 +159,7 @@ from the remote.
 - Reply on a thread: `gh api 'repos/{owner}/{repo}/pulls/<pr>/comments/<first comment databaseId>/replies' -f body="Fixed in <sha>."`
 - Resolve it with the triage's reason, `ADDRESSED`, `WONT_FIX` or `INVALID` (the loop's SKILL.md,
   Review trail on the PR): `gh api graphql -f t=<thread id> -f r=ADDRESSED -f query='mutation($t:ID!,$r:PullRequestReviewThreadResolutionReason){resolveReviewThread(input:{threadId:$t,resolutionReason:$r}){thread{isResolved}}}'`.
-  GitHub keeps no readable reason, so the reply says why.
+  GitHub keeps no readable reason, so the reply says why and starts with the reason word (`ADDRESSED in <sha>`, `WONT_FIX: <triage>`, `INVALID: <why>`): `verifier_metrics.py` counts it from there.
 - Dismiss a review, only as the loop's SKILL.md, Review trail on the PR allows:
   `gh api -X PUT 'repos/{owner}/{repo}/pulls/<pr>/reviews/<id>/dismissals' -f message="<the owner's ask, quoted>" -f event=DISMISS`.
 - `gh pr create --draft` needs a commit the base lacks: before anything is built, push an
@@ -148,14 +191,15 @@ can't read or set (no board, no `project` scope) is a line in its output, never 
 `board.py field <issue or PR> <field> <option>` sets any single-select field by name the same way.
 
 A board with other column names, or one column for several loop columns, maps them in the
-project's `docs/agents/issue-tracker.md` settings under an optional `board`, one
+project's `.gatekeeper.yml` under an optional `tracker.board`, one
 `loop column: board column` line per mapping:
 
 ```yaml
-board:
-  Build: In progress
-  Verify: In progress
-  Done: Closed
+tracker:
+  board:
+    Build: In progress
+    Verify: In progress
+    Done: Closed
 ```
 
 A loop column the section does not name keeps its own name. `board.py <issue> <column>` sets

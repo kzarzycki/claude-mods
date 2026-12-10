@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""A Claude Code PreToolUse hook on Bash: refuse a heavy test or check run on a host (#1233).
+"""A Claude Code PreToolUse hook on Bash: refuse a heavy test or check run on a host (#1233), and a hand-written
+poll loop anywhere in a loop repo (#2623).
 
-engineering-loop's SKILL.md, Where heavy steps run, sends a lead's own suite, build and check runs
+engineering-loop's SKILL.md, Where work runs, sends a lead's own suite, build and check runs
 to a Claude cloud session; this hook makes that the default. It reads the tool call's JSON on
 stdin and refuses (exit 2, the reason on stderr, as Claude Code's PreToolUse contract takes it) a
 command one of whose segments is heavy (``heavy``), when all of these hold:
 
 - the session is not a cloud one (``CLAUDE_CODE_REMOTE`` is not ``true``);
-- the call's ``cwd`` is inside a repository with ``docs/agents/loop.md``, whose ``Cloud worker:``
-  line is not ``none`` (a project that keeps its workers on hosts runs there);
+- the call's ``cwd`` is inside a gated repository (``.gatekeeper.yml`` at its root) whose loop config's
+  ``cloud.worker`` (``.agents/loop.yml``, a local layer over it) is not ``none`` (a project that keeps its workers on hosts runs there);
 - the segment is not prefixed ``LOOP_HOST_RUN=<reason>`` (nor the whole command), the host
   fallback: the cloud route failed, or the run needs this host;
 - the cloud route can run here: an Omnigent server is configured for this session
   (``RUNNER_SERVER_URL`` set). Without one (plain Claude Code) the run is allowed with one line on
   stderr saying it stayed on this machine, so nobody is blocked by a route they can't use.
 
+A hand-written poll loop (``poll_loop``: a ``while``/``until`` loop that ``sleep``s, or a bare ``sleep`` of 30 seconds or
+more) is refused in a cloud session too, where the heavy-run rules above do not apply: the pack's ``wait-for`` helper
+is the wait, and a loop of one's own can hang a session for hours on a line that never comes (``POLL_REFUSAL`` names it).
+
 The refusal names the ``claude-cloud-run`` call for that exact command and the fallback. Anything it
-can't read or parse is allowed (exit 0), so a bug here never blocks work. Stdlib only, no
-subprocess: it runs on every Bash call.
+can't read or parse is allowed (exit 0), so a bug here never blocks work. Stdlib only (PyYAML where it is there), no
+subprocess: it runs on every Bash call. A ``cloud.worker`` it can't read for sure is cloud-routed (fails closed).
 """
 
 from __future__ import annotations
@@ -29,15 +34,19 @@ import shlex
 import sys
 from pathlib import Path
 
-LOOP_FILE = Path("docs") / "agents" / "loop.md"
-NO_CLOUD = re.compile(r"^Cloud worker:[ \t]*none\b", re.MULTILINE | re.IGNORECASE)
+# a gated repository: the gatekeeper's policy at its root, which the git hooks and these guards activate on
+GATEKEEPER_FILE = Path(".gatekeeper.yml")
+# the loop config (omnigent-agents' loop_config.py), whose `cloud.worker` says whether workers run in the cloud
+LOOP_YML = Path(".agents") / "loop.yml"
+LOCAL_YML = Path(".agents") / "loop.local.yml"
+UNREAD = "\0unread"  # a cloud.worker the hook can't read for sure: cloud-routed
 HOST_RUN = "LOOP_HOST_RUN"
 # the Omnigent server claude-cloud-run launches through; unset, the cloud route can't run here
 RUNNER = "RUNNER_SERVER_URL"
 NOTICE = (
     "heavy_run_guard: this test or check run stayed on this machine, since no Omnigent server is"
     f" configured for this session ({RUNNER} unset), so it can't go to a Claude cloud session; how to"
-    " set up the cloud route is in engineering-loop's SKILL.md, Cloud worker."
+    " set up the cloud route is in engineering-loop's references/cloud-worker.md, Cloud worker."
 )
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "\n"}
@@ -107,7 +116,7 @@ UV_VALUED = {
     "--index",
     "--from",
 }
-LAUNCHER = Path("skills") / "orchestrating-agents" / "scripts" / "omnigent_agent.py"
+LAUNCHER = Path("skills") / "omnigent-agents" / "scripts" / "omnigent_agent.py"
 
 
 def repo_root(cwd: Path) -> Path | None:
@@ -118,17 +127,86 @@ def repo_root(cwd: Path) -> Path | None:
     return None
 
 
-def loop_repo(cwd: Path) -> Path | None:
-    """The repository root when it runs the loop with cloud workers: it has ``docs/agents/loop.md``
-    and no ``Cloud worker: none`` line there; else None."""
+def gated_repo(cwd: Path) -> Path | None:
+    """The repository root when it is gated: it has ``.gatekeeper.yml`` at its root; else None."""
     root = repo_root(cwd)
-    if root is None:
-        return None
+    return root if root is not None and (root / GATEKEEPER_FILE).is_file() else None
+
+
+def loop_repo(cwd: Path) -> Path | None:
+    """The repository root when it runs the loop with cloud workers: it is gated (``.gatekeeper.yml``) and its loop
+    config's ``cloud.worker`` is not ``none``; else None."""
+    root = gated_repo(cwd)
+    return None if root is None or on_hosts(root) else root
+
+
+def loop_files(root: Path) -> list[Path]:
+    """The loop config's files, highest layer first (loop_config.py's layers): this checkout's, the repo's, this
+    machine's, the setup's."""
+    home = Path.home()
+    return [root / LOCAL_YML, root / LOOP_YML, home / LOCAL_YML, home / LOOP_YML]
+
+
+def worker_of(text: str) -> str | None:
+    """``cloud.worker`` in a loop.yml's ``text``, None where it sets none; UNREAD where it can't be read for sure, which
+    the caller takes as cloud-routed. PyYAML where it is installed, else a read of the two forms a person writes,
+    ``cloud:`` with an indented ``worker:`` under it, or ``cloud: {worker: ...}``."""
     try:
-        text = (root / LOOP_FILE).read_text(errors="replace")
-    except OSError:
+        import yaml  # optional: the hook stays stdlib only without it
+    except ImportError:
+        return _worker_by_line(text)
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return UNREAD
+    cloud = data.get("cloud") if isinstance(data, dict) else None
+    worker = cloud.get("worker") if isinstance(cloud, dict) else None
+    return worker if isinstance(worker, str) else None if worker is None else UNREAD
+
+
+def _worker_by_line(text: str) -> str | None:
+    lines = text.splitlines()
+    for at, line in enumerate(lines):
+        found = re.match(r"^cloud:[ \t]*(.*?)[ \t]*$", line)
+        if not found:
+            continue
+        rest = re.sub(r"[ \t]+#.*$|^#.*$", "", found[1])
+        if rest.startswith("{"):
+            flow = re.search(r"(?:^|[{,])[ \t]*worker:[ \t]*([^,}]*?)[ \t]*(?:[,}]|$)", rest)
+            return flow[1].strip("'\"") if flow and flow[1] else None
+        if rest:
+            return UNREAD
+        indent = None
+        for row in lines[at + 1 :]:
+            if not row.strip() or row.lstrip().startswith("#"):
+                continue
+            depth = len(row) - len(row.lstrip())
+            if depth == 0:
+                break
+            indent = depth if indent is None else indent
+            if depth != indent:
+                continue
+            item = re.match(r"^[ \t]+worker:[ \t]*(.*?)[ \t]*(?:[ \t]#.*)?$", row)
+            if item:
+                return item[1].strip("'\"") or None
         return None
-    return None if NO_CLOUD.search(text) else root
+    return None
+
+
+def on_hosts(root: Path) -> bool:
+    """Whether the loop config keeps this repo's workers on hosts: the highest layer that sets ``cloud.worker`` sets it
+    to ``none``. Unset everywhere is a cloud worker (``claude-cloud``, the default), and a file the hook can't read for
+    sure is too, so a heavy run off the host is refused, never allowed on a guess."""
+    for path in loop_files(root):
+        try:
+            text = path.read_text(errors="replace")
+        except OSError:
+            continue
+        worker = worker_of(text)
+        if worker is None:
+            continue
+        return worker is not UNREAD and worker.strip().lower() == "none"
+    return False
 
 
 def drop_heredocs(command: str) -> str:
@@ -397,18 +475,20 @@ def cloud_command(command: str, cwd: Path, root: Path) -> str | None:
 
 
 def launcher(root: Path) -> str:
-    """Where orchestrating-agents' launcher is for this repository: the consumer's deployed skill,
-    this pack's own copy beside the hook, else a placeholder naming it."""
+    """Where the `omnigent-agents` skill's launcher is for this repository: the consumer's deployed skill,
+    this pack's own copy, else a placeholder naming it. Never the deprecated orchestrating-agents
+    forwarder, which prints a deprecation notice before it runs (#3280)."""
     here = Path(__file__).resolve().parent
     for path in (
         root / ".claude" / LAUNCHER,
         root / ".agents" / LAUNCHER,
-        root / "engineering" / LAUNCHER,
+        root / "omnigent" / LAUNCHER,
+        here.parent.parent / "omnigent" / LAUNCHER,
         here.parent / LAUNCHER,
     ):
         if path.is_file():
             return str(path)
-    return "<orchestrating-agents>/scripts/omnigent_agent.py"
+    return "<omnigent-agents>/scripts/omnigent_agent.py"
 
 
 def refusal(command: str, cwd: Path, root: Path) -> str:
@@ -419,7 +499,7 @@ def refusal(command: str, cwd: Path, root: Path) -> str:
     run = cloud_command(command, cwd, root)
     if run is None:
         head = (
-            "Heavy run refused on this host: engineering-loop's SKILL.md, Where heavy steps run, sends"
+            "Heavy run refused on this host: engineering-loop's SKILL.md, Where work runs, sends"
             f" a test or check run to a Claude cloud session, but a `cd` in it goes outside {root} or"
             " can't be followed, so no claude-cloud-run call runs it as written. Rewrite it to run"
             f" inside that checkout, or, when it needs this host, run it with the reason as a prefix:"
@@ -431,7 +511,7 @@ def refusal(command: str, cwd: Path, root: Path) -> str:
             f" -- {shlex.quote(run)}"
         )
         head = (
-            "Heavy run refused on this host: engineering-loop's SKILL.md, Where heavy steps run, sends"
+            "Heavy run refused on this host: engineering-loop's SKILL.md, Where work runs, sends"
             " a test or check run to a Claude cloud session. Run it there (commit and push first; it"
             " exits with the command's own code):\n"
             f"  {call}\n"
@@ -445,17 +525,56 @@ def refusal(command: str, cwd: Path, root: Path) -> str:
     )
 
 
+POLL_REFUSAL = (
+    "poll_loop_guard: a hand-written wait loop (`while`/`until` with `sleep`, or a long `sleep`) is refused: one"
+    " typo in the line it greps for and it never ends. Wait with the pack's helper: `omnigent_agent.py wait-for --log"
+    " <log> --pid <pid file> --budget 570` (from the pack's omnigent-agents skill), or `wait-for --pr <n>`, called"
+    " again on `still running`."
+)
+LONG_SLEEP = 30  # seconds: a shorter sleep is a pause, not a wait
+LOOPS = {"while", "until"}
+
+
+def poll_loop(command: str, depth: int = 0) -> bool:
+    """Whether ``command`` waits by hand: a ``while`` or ``until`` loop with a ``sleep`` command in it, or a
+    ``sleep`` of ``LONG_SLEEP`` seconds or more, in no command that also runs the helper (``wait-for``). A
+    ``sh -c`` string is read too. A line it can't parse is no poll loop."""
+    try:
+        parts = segments(command)
+    except ValueError:
+        return False
+    if any(w.endswith("wait-for") or w == "wait-for" for words in parts for w in words):
+        return False
+    looped = any(words[0] in LOOPS for words in parts)
+    for words in parts:
+        words, _, _ = strip_leading(words, None)
+        if words and words[0] == "sleep":
+            nums = [w for w in words[1:] if re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", w)]
+            long = any(
+                float(w.rstrip("smhd")) * {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(w[-1], 1)
+                >= LONG_SLEEP
+                for w in nums
+            )
+            if looped or long:
+                return True
+        if depth < SHELL_DEPTH and (inner := shell_string(words)) and poll_loop(inner, depth + 1):
+            return True
+    return False
+
+
 def verdict(payload: dict, env: dict[str, str]) -> tuple[int, str]:
     """The hook's exit code and stderr line for this tool call: ``(2, <refusal>)`` for a heavy run
     the cloud route could make, ``(0, NOTICE)`` for one it can't (no Omnigent server), else ``(0, "")``."""
-    if env.get("CLAUDE_CODE_REMOTE") == "true":
-        return 0, ""
     if payload.get("tool_name", "Bash") != "Bash":
         return 0, ""
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str) or not command.strip():
         return 0, ""
     cwd = Path(payload.get("cwd") or os.getcwd())
+    if loop_repo(cwd) and poll_loop(command):  # a cloud session too: its waits are where this hangs
+        return 2, POLL_REFUSAL
+    if env.get("CLAUDE_CODE_REMOTE") == "true":
+        return 0, ""
     parts = segments(command)
     if parts and parts[0][0].startswith(HOST_RUN + "=") and parts[0][0].partition("=")[2].strip():
         return 0, ""  # the whole command starts with the fallback prefix
