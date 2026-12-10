@@ -1,6 +1,6 @@
 {
   "name": "code-mode",
-  "version": "0.4.6",
+  "version": "0.4.8",
   "description": "Claude Code's Code Mode as a mod: one `repl` tool runs JavaScript in a persistent kernel with $, file, edit, write, tools and agent(). Preferred beside the other tools, or the one way to work when the session denies them.",
   "userConfig": {
     "bun": { "type": "string", "title": "Bun executable", "description": "Command that runs the kernel", "default": "bun" },
@@ -8,6 +8,7 @@
     "mode": { "type": "string", "title": "Prompt mode", "description": "auto: exclusive when Bash, Read and Edit are denied, preferred otherwise; or force preferred / exclusive", "default": "auto" },
     "subagents": { "type": "string", "title": "Subagents' REPL", "description": "shared: a subagent's scripts run in the session's kernel and see its variables; own: each subagent gets a kernel of its own", "default": "shared" },
     "backgroundAfterSeconds": { "type": "number", "title": "Background after (seconds)", "description": "A repl call still running after this many seconds returns a receipt and its script runs on; the result arrives as a message. 0 turns it off", "default": 30, "min": 0 },
-    "scriptTimeoutSeconds": { "type": "number", "title": "Script timeout (seconds)", "description": "A script that has run longer than this, not counting time inside its tool calls, is cancelled; a call's timeout input overrides it. 0 means no limit", "default": 0, "min": 0 }
+    "scriptTimeoutSeconds": { "type": "number", "title": "Script timeout (seconds)", "description": "A script that has run longer than this, not counting time inside its tool calls, is cancelled; a call's timeout input overrides it. 0 means no limit", "default": 0, "min": 0 },
+    "showPictures": { "type": "boolean", "title": "Show pictures", "description": "A picture a script reads with tools.Read is shown to the model with the repl call's result (8 a script). Costs: repl then goes through the permission check like any tool, so default, acceptEdits and dontAsk modes need an allow rule for mcp__code-mode__repl, plan mode refuses it, and a managed mod that runs first (such as cc-plugin-sec-default) can skip code-mode's own allow", "default": false }
   }
 }

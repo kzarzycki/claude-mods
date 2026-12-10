@@ -232,14 +232,17 @@ class ShellOutput {
   stderr = "";
   truncated = false;
   whole = true;
+  /** set when Claude Code moved the command to a background task at its timeout: it runs on, its output streaming to outputPath */
+  running?: { taskId: string; outputPath: string };
   constructor(public stdout: string, public exitCode: number | null, public error?: string, public note?: string) {}
   text() { return this.stdout; }
   lines() { const s = this.stdout.replace(/\n$/, ""); return s ? s.split("\n") : []; }
   json() { return JSON.parse(this.stdout); }
   get output() {
-    return [this.stdout, this.error && `[error] ${this.error}`, this.exitCode ? `[exit ${this.exitCode}]` : ""].filter(Boolean).join("\n");
+    const running = this.running && `[running in the background as ${this.running.taskId}; its output streams to ${this.running.outputPath}]`;
+    return [this.stdout, this.error && `[error] ${this.error}`, this.exitCode ? `[exit ${this.exitCode}]` : "", running].filter(Boolean).join("\n");
   }
-  toJSON() { return { exitCode: this.exitCode, output: this.output, ...(this.note ? { note: this.note } : {}) }; }
+  toJSON() { return { exitCode: this.exitCode, output: this.output, ...(this.note ? { note: this.note } : {}), ...(this.running ? { running: this.running } : {}) }; }
 }
 class ShellError extends Error {
   stdout: string; stderr = ""; exitCode: number | null; truncated = false;
@@ -257,6 +260,14 @@ async function runShell(cmd: string, o: { throws: boolean; timeout?: number; cwd
   const command = `(${env}${dir}${cmd}\n)`;
   const r = await host("tool", { tool: "Bash", args: { command, description: cmd.trim().split("\n")[0]!.slice(0, 80), ...(o.timeout ? { timeout: o.timeout } : {}) } });
   let out: ShellOutput;
+  const taskId = r?.result?.backgroundTaskId, outputPath = r?.result?.backgroundOutputPath;
+  if (!r?.isError && typeof taskId === "string" && taskId && typeof outputPath === "string" && outputPath) {
+    // At its timeout Claude Code moved the command to a background task, which runs on: no exit code yet.
+    // An answer without both a task id and a path reads as before, so a partial one never claims a task.
+    out = new ShellOutput(String(r.result.stdout ?? ""), null);
+    out.running = { taskId, outputPath };
+    return out;
+  }
   if (!r?.isError) {
     // Claude Code saves a large Bash output to a file and may leave stdout empty: read the saved
     // file's first page, and say the output was cut. An empty stdout falls back to the result text.

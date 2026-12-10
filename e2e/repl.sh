@@ -165,6 +165,41 @@ Then reply with only the word DONE." "${E[@]}" --allowedTools "mcp__code-mode__r
   expect "a Bash call longer than the limit runs to its end" "$T/timeout.jsonl" 'not counted\)\\nTool calls at the stop:\\n- Bash sleep 8: finished'
 fi
 
+# Pictures (spec #56): with showPictures on, a picture a script reads reaches the model with the call's
+# result. The picture (e2e/fixtures/picture.png) shows the words "OTTER 715" in purple on yellow; the prompt
+# doesn't say so, and exclusive mode leaves the model no Read of its own, so naming them means it saw the
+# picture. repl then goes through the permission check, so it needs its allow rule; the other cases run
+# with the setting off, as by default.
+if want picture && model "pictures"; then
+  mkdir -p "$T/pic"; cp "$ROOT/e2e/fixtures/picture.png" "$T/pic/picture.png"
+  claude_run "$T/pic.jsonl" "Make one repl call whose script is: await tools.Read({ file_path: '$T/pic/picture.png' }); 'read'
+Then reply in one line with the words and the number the picture shows, and its background colour." \
+    --plugin-dir "$PLUGINS/code-mode" --settings "{$OFF,\"pluginConfigs\":{\"code-mode@inline\":{\"options\":{\"showPictures\":true}}}}" \
+    --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
+  blocks=$(jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | .content | if type == "array" then map(.type) else "text" end' "$T/pic.jsonl" 2>/dev/null | tr '\n' ' ')
+  if [[ "$blocks" == *'["text","image"]'* ]]; then pass "the repl result carries the picture after its text"; else fail "no image block in the repl result ($blocks) in $T/pic.jsonl"; fi
+  jq -r 'select(.type == "result") | .result' "$T/pic.jsonl" > "$T/pic.answer" 2>/dev/null
+  expect "the model reads the picture a script read" "$T/pic.answer" 'OTTER.{0,3}715'
+fi
+
+# Background commands (spec #58): a $ command past its timeout moves to a Claude Code background task and
+# resolves with exitCode null and running; its output file fills as it runs. With background tasks
+# disabled it is stopped at its timeout and throws exit 143. A bare `sleep` is moved too, since $ sends
+# every command wrapped in (cd … && …).
+if want running; then
+  run="/repl const srv = await \$\`echo up-58; sleep 8; echo late-58\`.timeout(3000)
+const sl = await \$\`sleep 6\`.timeout(2000).nothrow()
+({ exit: String(srv.exitCode), task: srv.running?.taskId, log: (await file(srv.running.outputPath).text()).trim(), out: srv.output.includes('running in the background as'), sleepExit: String(sl.exitCode), sleepRunning: !!sl.running })"
+  claude_run "$T/running.jsonl" "$run" "${E[@]}"
+  expect "a command past its timeout resolves with exitCode null" "$T/running.jsonl" 'code-mode: => .*exit: null'
+  expect "running names the background task" "$T/running.jsonl" 'task: b[a-z0-9]+'
+  expect "running.outputPath holds the output so far" "$T/running.jsonl" 'log: up-58'
+  expect "the output says the command runs in the background" "$T/running.jsonl" 'out: true'
+  expect "a bare sleep through \$ moves too" "$T/running.jsonl" 'sleepExit: null.*sleepRunning: true'
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 claude_run "$T/stopped.jsonl" "/repl await \$\`echo up-58; sleep 8\`.timeout(3000)" "${E[@]}"
+  expect "with background tasks disabled it is stopped and throws exit 143" "$T/stopped.jsonl" 'ShellError: exit 143'
+fi
+
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.
 if want long; then
   claude_run "$T/long.jsonl" "/repl await sleep(45000)

@@ -24,8 +24,28 @@ const get = (path: string) => fetch(`http://localhost${path}`, { unix: sock } as
 /** Claude Code's tools, as $.tool.call answers them (probed shapes). */
 const bashDescriptions: string[] = [];
 function fakeTool(tool: string, a: any): unknown {
+  if (tool === "Bash" && /bg-(error|only-path|only-task|empty-task|empty-path|number-task|object-path)/.test(a.command)) {
+    // Partial or failed answers that carry background fields: none of them is a moved command.
+    const kind = /bg-(\S+)/.exec(a.command)![1];
+    const path = join(dir, "tasks", "bk2.output");
+    if (kind === "error") return { text: "Exit code 143\nCommand timed out after 3s", result: { stdout: "", stderr: "", backgroundTaskId: "bk2", backgroundOutputPath: path }, isError: true };
+    const bg = {
+      "only-path": { backgroundOutputPath: path },
+      "only-task": { backgroundTaskId: "bk2" },
+      "empty-task": { backgroundTaskId: "", backgroundOutputPath: path },
+      "empty-path": { backgroundTaskId: "bk2", backgroundOutputPath: "" },
+      "number-task": { backgroundTaskId: 7, backgroundOutputPath: path },
+      "object-path": { backgroundTaskId: "bk2", backgroundOutputPath: { path } },
+    }[kind];
+    return { text: "hi", result: { stdout: "hi", stderr: "", ...bg }, isError: false };
+  }
   if (tool === "Bash") {
     bashDescriptions.push(a.description);
+    // A command past its timeout, as Claude Code answers when it moves one to the background (probed, #58).
+    if (a.timeout && a.command.includes("serve-forever")) {
+      const path = join(dir, "tasks", "bk1.output");
+      return { text: `started\nCommand did not complete within its ${a.timeout / 1000}s timeout and was moved to the background (ID: bk1). Output is being written to: ${path}.`, result: { stdout: "started", stderr: "", interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: "bk1", backgroundOutputPath: path, timedOutAfterMs: a.timeout }, isError: false };
+    }
     const r = Bun.spawnSync(["bash", "-c", `${a.command} 2>&1`]);
     const out = r.stdout.toString();
     // Claude Code saves a large output to a file and leaves stdout empty.
@@ -153,6 +173,23 @@ try {
 
   const s7 = await run("({status: $`echo one`, other: $`echo two`.text()})");
   check("promises in a returned object are awaited, keys rendered one by one", s7.value === "status: one\nother:\ntwo\n" || s7.value === "status:\none\n\nother:\ntwo\n", s7);
+
+  const s8 = await run("const srv = await $`serve-forever`.timeout(3000)\nJSON.stringify({ exitCode: srv.exitCode, running: srv.running, stdout: srv.stdout, output: srv.output, json: JSON.parse(JSON.stringify(srv)) })");
+  const bg = s8.status === "done" ? JSON.parse(s8.value) : {}, bgPath = join(dir, "tasks", "bk1.output");
+  check("a command moved to the background resolves with running", bg.exitCode === null && bg.running?.taskId === "bk1" && bg.running.outputPath === bgPath && bg.stdout === "started"
+    && bg.output === `started\n[running in the background as bk1; its output streams to ${bgPath}]` && bg.json.exitCode === null && bg.json.running?.outputPath === bgPath, s8);
+
+  const s10 = await run("await $`bg-error`.timeout(3000)");
+  const s11 = await run("const er = await $`bg-error`.timeout(3000).nothrow()\nJSON.stringify({ exitCode: er.exitCode, running: er.running ?? null })");
+  check("a Bash error that carries background fields throws ShellError, and nothrow() gives its exit code and no running", s10.status === "error" && s10.error.includes("ShellError: exit 143") && s11.value === '{"exitCode":143,"running":null}', { s10, s11 });
+
+  for (const kind of ["only-path", "only-task", "empty-task", "empty-path", "number-task", "object-path"]) {
+    const p = await run(`const pa = await $\`bg-${kind}\`.timeout(3000)\nJSON.stringify({ exitCode: pa.exitCode, running: pa.running ?? null, output: pa.output })`);
+    check(`an answer with ${kind.replace("-", " ")} reads as a command that ended`, p.value === '{"exitCode":0,"running":null,"output":"hi"}', p);
+  }
+
+  const s9 = await run("(await $`echo done`.timeout(3000)).running ?? 'none'");
+  check("a command that ends in time has no running", s9.value === "none", s9);
 
   // files through Read, Edit and Write
   const f1 = await run("await write('sub/a.txt', 'alpha\\nbeta\\nalpha\\n')\nawait file('sub/a.txt').text()", () => null);

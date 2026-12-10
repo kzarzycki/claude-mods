@@ -50,7 +50,7 @@ run, so a stopped run keeps what it finished. Each log line is also printed to s
 `wait-for --stall` watches) advances with it. Exit 0 when every patch was killed, 1 when one survived (the log names it),
 else 3 when one was inconclusive, 2 when it refuses, a patch doesn't apply, or the tree can't be restored (stderr names the paths). The log goes outside the
 checkout or to an ignored path, never a tracked file or a patch, since writing it would destroy that file. Standard
-library and git, and approvals.py, beside it, to read the policy and run each test command under the host's heavy wrapper (so PyYAML).
+library and git, and the gatekeeper skill's approvals.py, to read the policy and run each test command under the host's heavy wrapper (so PyYAML).
 """
 
 from __future__ import annotations
@@ -128,9 +128,14 @@ def slot_path(name: str = SHORT) -> str:
     return approvals().slot_file(name)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _installed import installed
+
+
 def approvals() -> Any:
-    """approvals.py beside this script, which holds the policy's reader and the heavy-step runner."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    """The gatekeeper skill's approvals.py, found by the host's install layout, which holds the policy's reader and the
+    heavy-step runner."""
+    sys.path.insert(0, str(installed("gatekeeper")))
     import approvals as loaded
 
     return loaded
