@@ -375,6 +375,10 @@ async function supervise($: EngineInterface, argv: string[], cwd: string, at: st
   }
 }
 
+/** Claude Code's refusal of a settings-file access names the mod API's $.settings.read, which a script's $ (the shell helper) doesn't have; point at file(path).text() instead, which goes through Read. Only a message that is exactly the refusal is rewritten: a tool's own output that happens to hold the phrase is left alone. */
+const SETTINGS_REFUSAL = "a Claude Code settings file is not for plugins outside policy to write; read settings with $.settings.read";
+const scriptHint = (text: string) => (text.trim() === SETTINGS_REFUSAL ? SETTINGS_REFUSAL.replace("read settings with $.settings.read", "read a settings file with file(path).text()") : text);
+
 /** One host call a script made, as its result lists it: what it was and what it did. */
 type Call = { about: string; state: "running" | "finished" | "failed" | "denied"; denied?: string };
 /** A stopped script's result lists this many of its calls, then counts the rest. */
@@ -409,9 +413,9 @@ async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): 
     const r = await $.tool.call({ tool: String(p.tool), ...(p.args ?? {}) });
     if (r.deny !== undefined) {
       if (call) call.denied = r.deny;
-      return { isError: true, text: `denied: ${r.deny}` };
+      return { isError: true, text: `denied: ${scriptHint(String(r.deny))}` };
     }
-    return { text: r.text ?? (typeof r.result === "string" ? r.result : JSON.stringify(r.result)), result: r.result, isError: r.isError === true };
+    return { text: r.isError === true && typeof r.text === "string" ? scriptHint(r.text) : (r.text ?? (typeof r.result === "string" ? r.result : JSON.stringify(r.result))), result: r.result, isError: r.isError === true };
   }
   if (kind === "tools") return await $.tool.list();
   if (kind === "complete") {
