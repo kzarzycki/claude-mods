@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = ["PyYAML==6.0.3"]
 # ///
-"""Label sync (engineering loop): make the repo's labels the loop's fixed set plus docs/agents/issue-tracker.md's.
+"""Label sync (engineering loop): make the repo's labels the loop's fixed set plus .gatekeeper.yml's `tracker:`'s.
 
     uv run scripts/labels.py [--dry-run]
 
@@ -21,7 +21,7 @@ Run in the project's checkout, from the installed engineering-loop skill, `--dry
   count, since deleting it would lose who had it. A label whose name has a comma is kept and reported, never
   deleted or folded, since its carriers can't be counted. Dependabot's are kept, since it recreates them and its PRs use them.
 
-A second run changes nothing. `--dry-run` reads the same and writes nothing. Without docs/agents/issue-tracker.md it
+A second run changes nothing. `--dry-run` reads the same and writes nothing. Without .gatekeeper.yml's `tracker:` it
 refuses, since nothing would say which labels are the repo's. Exit 1 with gh's reason. Stdlib, and PyYAML through approvals.py.
 """
 
@@ -49,15 +49,16 @@ from gatekeeper import (  # the label names, defined once
     MERGE_LABEL,
     NEEDS_OWNER,
     POINTS,
+    POLICY,
     QUEUED,
     READY,
     RISK_LABEL,
     SIZE_ORDER,
-    TRACKER,
     Refused,
     one_repo,
     qualified,
     read,
+    split_policy,
     toplevel,
     tracker_settings,
 )
@@ -217,9 +218,15 @@ def labelled(name: str) -> str:
 
 def sync(dry_run: bool) -> int:
     root = toplevel()
-    if not (root / TRACKER).exists():
-        raise Refused(f"no {TRACKER}: nothing says which labels are the repo's")
-    actions, unlisted = plan(existing(), read(root / TRACKER))
+    if not (root / POLICY).exists():
+        raise Refused(f"no {POLICY}: nothing says which labels are the repo's")
+    # a policy with no `tracker:` section names no label either: synced against it, every unused label would go
+    tracker, _ = split_policy(read(root / POLICY))
+    if tracker is None:
+        raise Refused(
+            f"{POLICY} has no `tracker:` section: nothing says which labels are the repo's"
+        )
+    actions, unlisted = plan(existing(), tracker)
     would = "would " if dry_run else ""
     for verb, name, value, description in actions:
         if verb == "rename":

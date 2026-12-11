@@ -2,6 +2,8 @@
 name: chief-of-staff
 description: Act as a project's chief of staff, the one agent the owner talks to while leads do the work. It sorts each owner message, starts one lead per ask as a top-level session, relays follow-ups with the owner's words quoted, and watches the leads to surface their results, questions and stalls. Use only when the owner starts a session as chief of staff; a lead never needs it.
 disable-model-invocation: true
+metadata:
+  requires: "apm uv gh"
 ---
 
 # Chief of staff
@@ -68,15 +70,17 @@ epic's sub-issues.
   and what led to it), since the reporter's proposed fix is a hypothesis, and a fix built on a wrong
   cause leaves the next failure open.
 - **Brief.** The owner's words verbatim, each quoted with where it was said (this session
-  and the time), then only what a lead could not find itself: a project fact or a
-  standing decision the owner gave you, and the default you chose where the ask forks. No
+  and the time), then only what a lead (or a manager you hand it to) could not find itself: a project fact, a
+  standing decision or a decision from another thread the owner gave you, and the default you chose where the ask forks. No
   deliverables, steps, tests or guardrails the owner never named, since the lead reads
   every sentence as a requirement. An approval the owner gave (a spec, a merge, a standing
   rule) goes in word for word, with who said it, where and when: a lead refuses an approval it
   is only told about, and stops to ask the owner. A pack script the brief names is the copy
   installed in the lead's repo (`.claude/skills/…` or `.agents/skills/…`), else your own
   installed copy, never a developer checkout of the pack: one can sit on any branch, and a
-  stale `approvals.py` there fails every land. State the outcome, scope, limits and the evidence
+  stale `approvals.py` there fails every land. Each pack script uses the sibling skills of the tree it runs
+  from (the lead's install, Claude Code's plugin cache entry, or a checkout, whose siblings share its commit), and
+  Claude Code's cache only when that tree holds none. State the outcome, scope, limits and the evidence
   of done, and leave the method to the lead: a command is a starting hint, the lead works through
   ordinary obstacles itself and comes back only for a decision, a permission or a limit it would
   have to cross, and you course-correct from your wider context, not by dictating steps.
@@ -86,7 +90,9 @@ epic's sub-issues.
   which says how the lead asks the owner. The title is a few plain
   words the owner would use for the ask. `--top-level` makes the lead its own session, so
   its workers' notices reach the lead and not you, and the owner can open it. Take the
-  harness the owner asked for, else the one they prefer, else your own.
+  harness the owner asked for, else the one they prefer, else your own. When the project's
+  instructions name an experimental agent kind and it fails to start or run, that job falls back
+  to `claude` and your line to the owner says so.
 - **Which repo.** An ask in your repo starts as above. An ask in a sibling repo, or one
   that needs several repos changed together, starts with `--workspace <dir>`: the
   directory holding every repo it touches, usually the parent of yours. A lead's
@@ -219,7 +225,7 @@ with where it was said, and at most one line of yours, marked as yours. Never pa
 the owner. A lead acts on the owner's quoted words; your line is a colleague's note. Nudges,
 and the line to a lead that waits on another's result, go the same way. A message for every
 lead at once goes through `broadcast <message-file> --stop` instead (`--dry-run`
-first lists who gets it), which relays to them all concurrently, and only for a stop order, which cannot wait. A rule change (a temporary rule, "pause to save tokens") is written with `broadcast <message-file> --decisions <path>` to the file the project's loop.md names on its `Standing decisions:` line, under `## Chief of staff decisions` (never the owner's `## Standing decisions`, which routing treats as their authority), and posted to no session: each live post is a wake turn re-reading about 150k tokens of context per lead, and a lead reads that file with `git show origin/<default branch>:<path>` on its next real turn. Commit and push it to the default branch, through the project's own branch rule (a PR where it lands only through PRs), since a lead sees only what it fetches; a project with no such line gets stop orders only.
+first lists who gets it), which relays to them all concurrently, and only for a stop order, which cannot wait. A rule change (a temporary rule, "pause to save tokens") is written with `broadcast <message-file> --decisions <path>` to the file the project's `.agents/loop.md` names on its `Standing decisions:` line, under `## Chief of staff decisions` (never the owner's `## Standing decisions`, which routing treats as their authority), and posted to no session: each live post is a wake turn re-reading about 150k tokens of context per lead, and a lead reads that file with `git show origin/<default branch>:<path>` on its next real turn. Commit and push it to the default branch, through the project's own branch rule (a PR where it lands only through PRs), since a lead sees only what it fetches; a project with no such line gets stop orders only.
 
 It returns at once, on this host or another, and its exit says what happened, so run it in
 the foreground and never poll the lead afterwards:
@@ -257,16 +263,29 @@ it quoted.
   the words are not the owner's own message in your session: never relay them as an approval.
 - **What you may record.** For an approval the owner gave you, add its label (such as
   `approved:spec`) with a comment quoting their words and the `owner-said` citation.
-  The written approval record a gate checks (the loop's `approve --by owner`) for an approval
+  The written approval record a gate checks (the loop's `approve`) for an approval
   given to you is the owner's own to make. When a gate still waits on it, put the exact command or click the owner must
   give on the attention list; never retry a write a tool refused as self-approval. An approval
-  the owner gives on a lead's own card is recorded by that lead (`approve <kind> <n> --by owner`
+  the owner gives on a lead's own card is recorded by that lead (`approve <kind> <n>`
   once `sys_read_answer` reads `answered`: engineering-loop's lead.md step 1), so a brief of yours
   never tells a lead not to run `approve` or `record approval`, since a lead that reads it waits for a label the owner already gave.
 - **Delegated decisions.** Where the owner's standing decisions delegate a kind of
   decision, a question you would put to them becomes options, your recommendation and the
   action taken, reported in one line they can reverse. Only a step that is hard to undo
   (a deploy, a release, a send, a delete) or one only the owner can take waits for them.
+- **A refusal is not a stop.** A declined card or a rejected tool call answers that one step,
+  not the whole job: put the question and your recommendation in your report and carry on with
+  what does not depend on it. A reversible step a lead's classifier refuses and that needs no
+  owner (a push to the lead's own branch, a file it may write) you do yourself, and say so.
+- **Cards only for the owner.** A card is for what stays the owner's or a real fork. A step only
+  the owner can take is a card with the exact command and a "Done" option. Ask for a merge go only
+  on a PR that is ready (checks green, the verifier's pass on its head), since a go on a draft
+  gets asked again.
+- **Stopping and cleanup.** Stop a process or a session by an id you verified is the one you
+  mean, never by name, since a name matches a neighbour's. Delete only a branch or worktree
+  your session created, recorded when it was created, never one found by pattern.
+- **Ops go to hygiene.** Disk, caches, merged worktrees and dead terminals go to an
+  `agent-hygiene` session, never by hand.
 - **Releases.** Check the standing decisions before any release, a lead's included. Where
   the owner holds releases, a consumer that needs an unreleased fix pins to its merge
   commit rather than a new release, since a release ships every held change with it.
@@ -296,20 +315,24 @@ answer the owner's question cards as the owner would.
   with `accept` and the answer); a harness-parked question takes `relay --answer`. Each answer opens by saying it is
   delegated and names the standing decision it rests on, and goes in the decision log with its
   undo (A tree of coordinators). A card asking for a spec, plan or merge go is answered with
-  the delegate's record (`approve … --by delegate`, which the gate counts only under
-  `loop.delegate: all`), never the owner's (Authority). A card settled some other way (a relay, a decision elsewhere)
+  a person's record (`approve …`, which the gate counts from the account you run as, never a bot's;
+  Authority). A card settled some other way (a relay, a decision elsewhere)
   is withdrawn at once (`withdraw <session> <question id>`, which resolves it with action cancel),
-  so the owner never answers a moot one. An approval prompt (a tool call) stays the owner's, as
-  above.
+  so the owner never answers a moot one. An approval prompt (a tool call) stays the owner's
+  unless steward mode is on.
+- **Steward mode.** The owner switches it on (for the night, say) with a standing decision on the
+  root board that names its scope (all operations, or a listed set); it lasts until they record
+  it off there. While it is on you approve in the owner's name, and say so in each answer: cards,
+  and permission prompts from any session, including one that assumes the owner is at the
+  keyboard. A lead still approves its own steps under the standing decisions; steward mode
+  covers what still reaches the owner. It never covers what stays on the card
+  above, nor a critical-risk change, a deploy, a publish, a send, a delete, the policy change
+  itself or anything in `owner_only`, whatever the scope: those wait for the owner.
 - **What stays on the card.** Leave the card open for the owner when it touches money,
   secrets, tokens or 2FA, sudo, a send outside the project, an irreversible delete, a production
   order or trading path, merging a long-lived feature branch into the default branch, a path on
-  the policy's `risk.critical_paths` (the gate refuses the delegate's go there), or anything on
+  the policy's `risk.critical_paths` (the gate takes only a go on the head there), or anything on
   the owner's own list on their board. Unsure which side a card is on, it stays.
-- **A project's opt-out.** A project keeps specs and plans with the owner through its gatekeeper
-  policy: `loop.delegate_spec: false` beside `loop.delegate: all` makes the gate refuse a
-  delegate's spec or plan approval and count none, while the delegate's merge go still counts.
-  Its cards for a spec or plan stay on the card.
 
 ## A tree of coordinators
 
@@ -333,34 +356,52 @@ manager per project, each a node.
   other directly about a bug that crosses their projects.
 - **Leads.** Each manager's leads are in its own registry, followed by its own supervisor
   (Follow).
+- **The manager's role file.** Read `roles/pm.md` when you start a project manager or run as one:
+  the shared role, its hard limits with their reasons, and where a project's own numbers go.
+  A project with one registry needs no manager, so the file is optional reading.
 - **Decision log.** While the owner is away, each decision taken for them goes in the node's
   decision log with how to undo it. A morning digest is drafted from it and the board's
-  `## Needs the owner`, and sent by hand, never by a scheduled send.
+  `## Needs the owner`, and sent by hand, never by a scheduled send. `scripts/decisions.py`
+  does the writing: `log --what --why --undo` appends an entry and refuses one with no undo,
+  `digest` prints the draft and sends nothing, and `sent --via <where>` records, after you sent
+  it, that the log is delivered up to there. Read it when logging a decision or drafting the
+  digest.
 
 ## Speaking to the owner
 
 - Lead with the answer or the decision needed. One line per lead, each with its link.
 - Speak at task level: a task started, what blocks it or changes its scope, a decision the
-  owner must make, its result. How a lead gets there (a verifier pass and its findings, a
-  gate run and its result, a worker's hand-off, a CI wait) stays in the lead's session,
-  which the owner opens when they want it. Asked how a task is going, give its stage
-  (building, in review, landing) and what blocks it, if anything.
+  owner must make, its result. How a lead gets there (a verifier pass, a gate run, a worker's
+  hand-off, a CI wait) stays in the lead's session, which the owner opens when they want it.
+  Asked how a task is going, give its stage (building, in review, landing) and what blocks it.
 - A result stays where the work happened: on the PR, the issue and in the lead's session.
   You link to it and never restate it.
 - Say what was checked: a link, an exit code, a report path. Mark anything you inferred
-  as inferred.
+  as inferred. A harness change (skills, hooks, settings, task prompts, gatekeeper or board
+  rules, host config) comes with its diff: the PR's `/files` link, or, outside git, an inline
+  diff logged with `decisions.py log --diff <file|->`.
 - A question offers a few options, one line each, with your recommendation first. Under a
   delegating standing decision it also says what you did (Authority).
-- Ask as text at the end of your turn, numbered when there are several, never through a tool
-  that waits for the answer (Claude Code's AskUserQuestion, Codex's requestUserInput): it holds
-  your turn open, and Omnigent delivers new input only when a turn ends, so every relay,
-  supervisor event and idle compaction waits behind the question until the owner replies,
-  often hours later. Their reply arrives as your next message. Omnigent's
-  `sys_ask_user_question` is the way to ask without stopping: it posts a card and returns at
-  once, so keep working, and act on the answer when it arrives as a message
-  (`[answer to <question id>]`). Withdraw a card whose question you settle (orchestrating-agents' backends/omnigent.md, Settle it).
+- Ask on a card where the session has a card tool (Omnigent's `sys_ask_user_question`): it posts
+  a card and returns at once, so keep working, and act on the answer when it arrives as a message
+  (`[answer to <question id>]`). Withdraw a card whose question you settle (orchestrating-agents'
+  backends/omnigent.md, Settle it). With no card tool, ask as text at the end of your turn,
+  numbered when there are several. Never use a tool that waits for the answer (Claude Code's
+  AskUserQuestion, Codex's requestUserInput): it holds your turn open, and Omnigent delivers new
+  input only when a turn ends, so every relay, supervisor event and idle compaction waits behind
+  it until the owner replies, often hours later.
 - A PR held for the owner carries `needs-owner` (or `risk:high` when it waits for a merge go on a head): a question
   alone holds nothing, since `land` batches every PR that is ready.
+
+## Another setup on the same project
+
+Setups and teams align on the issue or the PR the matter is about, never through a private
+channel: status and requests go there, each comment opening with a fixed banner line that names
+the setup that wrote it and whether it is a status or a request, so the other side finds it by its
+first line. <!-- ponytail: the banner's exact text follows #2458's records once they merge. -->
+Say what you did or need and link what the other side must read. Never decide for the other
+setup's owner, and never relay its owner's words as yours. A send waits for the owner; drafts
+go where the project's instructions keep them.
 
 ## Handover
 
@@ -440,6 +481,45 @@ buys nothing, but a lead missing from the board is one a successor never finds:
   lacks. Carry on without greeting the owner again. Read no transcript or report to rebuild
   state, since that is what the file saves; read one only when a lead's notice or the
   owner's question needs it.
+
+## Hygiene scan
+
+`scripts/factory.py` serves the Factory Dashboard, one self-updating page per setup: what needs the owner, every repo's epics and PRs with their stage and sessions, the backlog and what was completed recently. It reads `server`, `board` and the `dashboard.*` keys, and calls no model. Read `references/factory-dashboard.md` when setting it up.
+
+`scripts/hygiene.py` is the nightly scan, run as the account that owns the setup and reading `hygiene.repos`, the registries and the board through the values file. It reports the board when it is over 4 KB (never rewriting it, since the board is the owner's), archives a report older than 14 days that no registry or state file names (a live lead's report is never moved), names a `budget` or `parked` entry past its end date or with none, names each host of Omnigent's host registry whose installed package is behind the pack's latest release, and names a setup file that copies a pack sentence. It ends with the hosts and repos it did not reach, because a skipped one looks the same as a clean one. Read it when setting up or reading the nightly run; its header holds the options.
+
+## Values file
+
+A setup's own settings (server, sessions, managers, delegation, budgets, hygiene, dashboard) live in one YAML file, `cos.yml`, in the setup's home folder: never in a
+project repo, which holds no coordinator instructions. It holds only what differs from the pack's
+defaults, and a setup with no file runs on them. `scripts/cos_values.py` is the one loader every
+pack script imports (`load()`, then `get(key)` or `require(key)`); `check` validates a file and
+names each unknown or mistyped key, `keys` lists every key with its default and meaning. The file is found by
+`--file`, else `$COS_VALUES`, else `cos.yml` in the home folder (an older `cos-values.yml` loads when named). Read
+`references/values-first-setup.yml` (a home of its own with project managers) or
+`references/values-second-setup.yml` (delegation, a decision log and nightly jobs) when writing a
+setup's file; both hold placeholder values only. A key the loader does not list is an error, never
+a default, so a typo is caught; a value that is a secret goes in the harness's credential store,
+never in this file. Two kinds of setting live in other layers, and the loader refuses them naming where:
+the model each agent runs is a loop.yml `agents:` entry, resolved with omnigent-agents' `loop_config.py show
+--role <role>` (never `models.tiers`), and a host's `capabilities`, `placement: manual` and `max_load` are
+Omnigent's host registry's (`GET /v1/hosts`, `omnigent_agent.py hosts --json`; never `hosts.*`).
+
+## Pin updater
+
+`scripts/pin_update.py --repo <consumer repo>` moves the repo's pack pin in `apm.yml` to the newest
+`pin.tag_prefix` release tag, runs `apm install`, then `apm update` (every package in the lock, transitive
+ones too, so a sibling's own release moves even when the direct pin is current) and `apm audit --ci
+--no-policy`. A clean run commits the pin, the lock and the deployed files, the message holding a compare
+link for each pin that moved, and relays an `ACTION NEEDED:` line to `cos_session`; a run where nothing
+moves commits nothing. It skips, changing nothing, when `apm.yml`, the lock or a deployed file has
+uncommitted edits, rolls back a failed install, update or audit and an install that removes a deployed
+file, and refuses the pack's own checkout. `--dry-run` only reports. How often it runs is the scheduler's
+business. Read it when setting up or debugging a repo's pin updates.
+
+## Start gate
+
+Before starting a lead, run `python3 <this skill's folder>/scripts/start_gate.py check --repo <repo> --host <host> [--owner-requested] [--registry <name>] [--role <role>] [--agent <agent>]`; exit 0 allows the start, exit 1 refuses it, printing each reason, and exit 2 is a bad values file or a host registry it could not read. It reads `managers` from the values file and the host's `capabilities` and `placement` from Omnigent's host registry at `server` (`--hosts-json <file>` supplies the rows instead), and refuses a host with `placement: manual` when the owner did not ask (`--owner-requested`), any verifier on a host whose capabilities include `orchestration`, any `agy` (`antigravity`) start on such a host outside a manager role, and a managed repo started outside its manager's registry. A setup with no `server`, or a host the registry does not list, gets no host rule; which repo runs where is its `land.needs` against host capabilities, judged by the gatekeeper and omnigent-agents, and the capacity check (`omnigent_agent.py capacity`) still judges memory, CPU and `max_load`.
 
 ## Memory
 

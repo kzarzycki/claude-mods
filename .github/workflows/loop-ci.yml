@@ -6,7 +6,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # The full check on the default branch, since a PR or a push may run only the tests it affects (loop.md `Affected tests:`).
+  # The full check on the default branch, since a PR or a push may run only the tests it affects (.gatekeeper.yml `checks.affected`).
   schedule:
     - cron: "41 3 * * *"
 
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A PR or a push is narrowed when loop.md names an `Affected tests:` command and not `Gate: full`: the
+  # A PR or a push is narrowed when .gatekeeper.yml names a `checks.affected` command: the
   # `affected` job then runs in place of the parts loop-checks.yml plans. The nightly and a queue entry keep the full parts.
   narrowed:
     if: ${{ !github.event.pull_request.draft }}
@@ -44,7 +44,7 @@ jobs:
 
   # The narrowed run, in place of the parts: the tests this change affects plus the project's cheap
   # whole-repo checks. affected-tests runs the full `mise run check` itself for a base git can't resolve
-  # (the all-zeros SHA of a new branch) and when loop.md has no `Affected tests:` line.
+  # (the all-zeros SHA of a new branch) and when .gatekeeper.yml has no `checks.affected`.
   affected:
     needs: narrowed
     if: ${{ needs.narrowed.outputs.narrowed == 'true' }}

@@ -1,0 +1,40 @@
+# A bug report: something that does not work as it should.
+# The `component` dropdown lists .gatekeeper.yml's `tracker.components` as `area:` labels, sorted:
+# `mise run setup:github` keeps it in step (github-tracker's issue_forms.py --sync) when that list changes.
+name: Bug report
+description: Something does not work as it should.
+labels: ["kind:bug"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The shortest steps, command or input that shows it.
+    validations:
+      required: false
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where the fix lands, as its `area:` label.
+      options:
+        - area:agent-hub
+        - area:auto-effort
+        - area:code-mode
+        - area:compact-methods
+        - area:decision-model
+        - area:docs
+        - area:e2e
+        - area:resume-on-stop
+        - area:self-compact
+        - area:tooling
+        - area:ttsr-rules
+    validations:
+      required: true

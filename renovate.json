@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended",
-    "github>kzarzycki/agent-skills//renovate/stable",
+    "github>kzarzycki/agent-skills//renovate/dev",
     ":semanticCommitTypeAll(chore)"
   ],
   "timezone": "UTC",
