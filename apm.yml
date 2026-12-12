@@ -13,7 +13,7 @@ dependencies:
   apm:
 
     - git: kzarzycki/agent-skills/engineering
-      ref: engineering-v0.37.45-dev
+      ref: engineering-v0.37.47-dev
 
 
   mcp: []

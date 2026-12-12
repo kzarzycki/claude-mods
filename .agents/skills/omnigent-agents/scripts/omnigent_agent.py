@@ -15658,13 +15658,49 @@ def supervise_registry(
                 "news",
             )
         now = time.time()
-        if now - float(lead.get("news_at") or 0) < PR_POLL_SECONDS:
+        turn = lead.get("turn") or ""
+        if (
+            lead.get("news_turn") == turn
+            and now - float(lead.get("news_at") or 0) < PR_POLL_SECONDS
+        ):
             return
         lead["news_at"] = now
+        lead["news_turn"] = turn
         wait = lead.get("wait") or ""
+        has_trailer = bool(said and trailer_items(text_of(said[-1]).strip()))
         items = (
             [] if wait in ("unknown", "parked") or wait.startswith("until ") else wait.split(", ")
         )
+        # For prose STILL WORKING without an explicit Waits: trailer:
+        # - If ``items`` holds no structured wait target (session id, PR ref, or run URL), check
+        #   named 32-hex ids for bad/terminal ends without letting them hold ``pending``.
+        # - If ``items`` holds a session id, also check 32-hex ids explicitly conjoined with
+        #   ``and`` / ``&`` (e.g. "worker <id1> and verifier <id2>"), ignoring parenthesized or
+        #   bystander ids ("(it replaces <old>)", "will report to <cos>") (#4105).
+        has_structured = any(
+            re.fullmatch(r"[0-9a-f]{32}", i)
+            or re.fullmatch(r"(?:[\w.-]+/[\w.-]+)?#\d+", i)
+            or re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+", i)
+            for i in items
+        )
+        extra_named: list[str] = []
+        if not has_trailer and wait != "parked" and not wait.startswith("until "):
+            if not has_structured:
+                extra_named = [n for n in (lead.get("named") or []) if n not in items]
+            elif said and any(re.fullmatch(r"[0-9a-f]{32}", i) for i in items):
+                last_txt = text_of(said[-1]).strip()
+                if (st := still_start(last_txt)) >= 0:
+                    para = re.split(r"\n\s*\n", last_txt[st:], maxsplit=1)[0]
+                    # Strip parenthesized asides so "(replaces X and Y)" is never treated as waited.
+                    para = re.sub(r"\([^)]*\)", " ", para)
+                    joined = re.findall(
+                        r"(?:\band\b|&)\s+(?:(?:the|a|an)\s+)?"
+                        r"(?:(?:worker|verifier|lead|session|child|agent)\s+)?"
+                        r"([0-9a-f]{32})(?![0-9a-f])",
+                        para,
+                        re.IGNORECASE,
+                    )
+                    extra_named = [n for n in dict.fromkeys(joined) if n not in items]
         head = f"{sid} {lead['title']}".rstrip()
         done: list[str] = []  # members that ended well
         unblocks: list[int] = []  # issues a member that ended well was recorded as blocking
@@ -15688,18 +15724,74 @@ def supervise_registry(
             so an old idle session is no news."""
             try:
                 info = og.info(other)
-                over = lead_status(info, og.items(other))
             except Exception as e:  # noqa: BLE001 - unread: not known to have ended
-                log(("kin", other), f"{other}: history not read: {reason(e)}")
+                log(("kin", other), f"{other}: info not read: {reason(e)}")
                 return None
-            log(("kin", other), None)
+            status = str(info.get("status") or "")
+            terminal_info = bool(info.get("archived")) or status in (
+                "failed",
+                "stopped",
+                "cancelled",
+            )
+            unread_history = False
+            try:
+                other_items = og.items(other)
+            except Exception as e:  # noqa: BLE001 - unread: terminal info still wakes its waiter
+                log(("kin", other), f"{other}: history not read: {reason(e)}")
+                if not terminal_info:
+                    return None
+                other_items = []
+                unread_history = True
+            else:
+                log(("kin", other), None)
+            over = lead_status(info, other_items)
             seen[other] = (info, over)
+            unread_woke = lead.setdefault("unread_terminal_woke", {})
+            stamp_key = [over["state"], status, float(info.get("updated_at") or 0)]
+            unread_id = f"|{stamp_key[2]:.0f}"
+            if not terminal_info:
+                unread_woke.pop(other, None)
+            elif unread_history:
+                unread_woke[other] = stamp_key
+
+            def terminal_key(fallback: str) -> str:
+                # If an earlier tick woke for this exact terminal snapshot with unread history,
+                # keep the same key once history reads so the waiter is not woken twice (#4105).
+                if unread_history or unread_woke.get(other) == stamp_key:
+                    return unread_id
+                unread_woke.pop(other, None)
+                return fallback
+
             at = datetime.fromtimestamp(over["turn_at"], timezone.utc).strftime("%H:%MZ")
-            if over["state"] in ("failed", "archived"):
-                return f"{other} {over['state']}", True, end_of(over)
+            unread_at = (
+                f" at {datetime.fromtimestamp(stamp_key[2], timezone.utc).strftime('%H:%MZ')}"
+                if unread_history and stamp_key[2] > 0
+                else ""
+            )
+            if over["state"] == "archived":
+                ended = f" (ended {over['ending']} at {at})" if over["ending"] else ""
+                return (
+                    f"{other} archived{ended}{unread_at}{said_of(over)}",
+                    True,
+                    terminal_key(end_of(over)),
+                )
+            if over["state"] == "failed":
+                return (
+                    f"{other} failed{unread_at}{said_of(over)}",
+                    True,
+                    terminal_key(end_of(over)),
+                )
+            if status in ("stopped", "cancelled") and unread_woke.get(other) == stamp_key:
+                return f"{other} {status}{unread_at}{said_of(over)}", True, unread_id
             if over["state"] == "idle" and over["ending"]:
                 line = f"{other} ended {over['ending']} at {at}{said_of(over)}"
                 return line, over["ending"] != "DONE", end_of(over)
+            if status in ("stopped", "cancelled"):
+                return (
+                    f"{other} {status}{unread_at}{said_of(over)}",
+                    True,
+                    terminal_key(f"{over['turn']}|{over['last']}"),
+                )
             if (
                 over["state"] == "idle"
                 and over["turn"]
@@ -15797,6 +15889,15 @@ def supervise_registry(
                 else:
                     done.append(end[0])
                     ends.append(f"{item}@{end[2]}")
+        extra_failed: set[str] = set()
+        for extra in extra_named:
+            if not re.fullmatch(r"[0-9a-f]{32}", extra):
+                continue
+            end = session_end(extra)
+            if end is not None and end[1]:
+                failed = failed or end[0]
+                ends.append(f"{extra}@{end[2]}")
+                extra_failed.add(extra)
         if failed or (items and not pending and done):
             line = f"{head}: {failed or '; '.join(done)}; your wait names it"
             if unblocks and not failed:  # the native link says what it frees: one line, once
@@ -15806,7 +15907,9 @@ def supervise_registry(
             key = hashlib.sha1("|".join(ends).encode()).hexdigest()[:16]
             say(line, sid, f"wait:{sid}:{kind}:{key}", "news")
         try:
-            kin = [k for k in og.kin(sid) if k != notify and k not in items]
+            kin = [
+                k for k in og.kin(sid) if k != notify and k not in items and k not in extra_failed
+            ]
         except Exception as e:  # noqa: BLE001 - unread: only what the wait names is told
             log(("kin", sid), f"{sid}: children not read: {reason(e)}")
             return
