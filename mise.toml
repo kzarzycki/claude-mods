@@ -13,7 +13,7 @@ ghalint = "1.6.0"  # job timeouts and other workflow policies
 python = "3.14"
 bun = "1.3.14"  # the code-mode kernel and the type check
 
-"github:microsoft/apm" = "0.33.0"
+"github:microsoft/apm" = "0.40.1"
 fnox = "1.30.0"
 
 

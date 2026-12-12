@@ -419,9 +419,12 @@ gate step runs on every PR whose tree has no pass of it. `local-ci --record --st
 `--record` alone; a name `checks.steps` lacks is refused) runs those steps alone and records, publishes and reuses each
 pass as any step's, by its inputs key, so an unchanged input never runs it again; it writes no `gate` status or event,
 since it is no pass of the gate, and `gate-record <head> -- <its command>` reads its pass. A step that names `select`
-(#3745) runs that selector from a worktree of the head's merge base first; exit 10 records and publishes a skip record
-in place of a run (`<step>: not selected for <head> against <base>`), keyed by the tree, that base and the setting,
-which `gate-record`, `local-ci` and `land` count as the step's pass while the key holds. A cloud session runs no `host` step: `local-ci --record` there runs the rest, says
+(#3745, #4099) runs that selector from a worktree of the head's merge base first; exit 10 records and publishes a skip
+record in place of a run (`<step>: not selected for <head> against <base>`), keyed by the tree, that base and the
+setting, which `gate-record`, `local-ci`, `check merge` and `land` count as the step's pass while the key holds; with
+neither a pass nor a skip record (for a step not in `select.unkeyed`), `gate-record` asks the selector itself against
+that merge base and counts exit 10 as not needed. A cloud session runs no `host` step: `local-ci --record` there runs
+the rest, says
 which step it left and exits 0, with no head proof and no pass on the whole gate, which `local-ci <pr>` needs
 and refuses there. Each step that runs, or the one gate, holds the host gate slot (an exclusive flock on
 `${XDG_CACHE_HOME:-~/.cache}/engineering-loop/gate.<n>.lock`, n up to the host's slot count) for its run only, with `LOOP_GATE_SLOT_HELD` set to that

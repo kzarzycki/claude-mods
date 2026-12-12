@@ -7585,11 +7585,12 @@ def checked(point: str, pull: dict[str, Any]) -> int:
 
 
 def gate_step_records(pull: dict[str, Any], loop: str | None) -> list[str]:
-    """`check merge`'s advice for a policy with `gate_steps` (#3745): one line per step `land`'s record check
+    """`check merge`'s advice for a policy with `gate_steps` (#3745, #4099): one line per step `land`'s record check
     (head_recorded) will need on the PR's head, saying whether origin holds its pass, holds a skip record its
-    `select` wrote (not selected), or holds neither, read by gate_record, the same read `land` makes, so the two never
-    disagree and a PR learns which record is missing before `land` refuses it. No `gate_steps`, or one the narrowed
-    run stands in for (unnarrowed_steps), whose record `land` reads instead (head_recorded): nothing."""
+    `select` wrote or its `select` does not pick the head (not selected), or holds neither, read by gate_record, the
+    same read `land` makes, so the two never disagree and a PR learns which record is missing before `land` refuses it.
+    No `gate_steps`, or one the narrowed run stands in for (unnarrowed_steps), whose record `land` reads instead
+    (head_recorded): nothing."""
     if not settings(loop).get("gate_steps") or (
         narrowing() is not None and not unnarrowed_steps(loop)
     ):
@@ -15838,7 +15839,8 @@ def write_pending(numbers: Sequence[int] = ()) -> int:
 def gate_record(head: str, words: list[str]) -> int:
     """`gate-record <head> [-- <command>]`: whether origin holds a pass record (record_ref) of the gate, each step of
     `gate_steps` (gate_plan), or of `<command>`, on `head`'s tree, so the verifier reads it instead of running the
-    same tests again. A step its `select` did not pick for the head counts by its skip record (origin_skip, #3745).
+    same tests again. A step its `select` did not pick for the head counts by its skip record, or by asking its
+    `select` directly against `skip_base` when neither a pass nor a skip record exists (origin_skip, #3745, #4099).
     Exit 0 names each record branch; exit 1 names each command with
     no record and why, which the verifier then runs. A record is keyed by the tree and the command's digest
     (record_name), so another tree, another command or another test list in it is another record and never reused;
@@ -15901,17 +15903,24 @@ def gate_record(head: str, words: list[str]) -> int:
 
 
 def origin_skip(head: str, held: str, step: dict[str, Any]) -> bool:
-    """gate_record's read of a skip record (#3745): whether origin holds one for gate step `step` on tree `held`, keyed
-    as skip_pass keys it (the tree, `head`'s skip base and the setting), said in one line when it does."""
+    """gate_record's read of a skip record (#3745) and fallback to the step's selector (#4099): whether origin holds a
+    skip record for gate step `step` on tree `held`, keyed as skip_pass keys it (the tree, `head`'s skip base and the
+    setting), said in one line when it does. With no skip record, asks the step's `select` itself against `skip_base`
+    (select_picks, run from the base, never the head): exit SELECT_SKIP_EXIT counts the step as not needed and says so;
+    every other answer, an `unkeyed` step, and no skip base keep the refusal."""
     if not step.get("select") or step.get("unkeyed") or (base := skip_base(head)) is None:
         return False
     skip = record_ref(held, skip_command(step, base), step["sets"])
-    if skip is None:
+    if skip is not None:
+        print(
+            f"not selected: `{step['command']}` by its `select` against {base}, skip record {skip['ref']} at"
+            f" {skip['time']}, on tree {held}"
+        )
+        return True
+    picked, line = select_picks(head, base, step)
+    if picked:
         return False
-    print(
-        f"not selected: `{step['command']}` by its `select` against {base}, skip record {skip['ref']} at"
-        f" {skip['time']}, on tree {held}"
-    )
+    print(f"not selected: `{step['command']}` ({line})")
     return True
 
 
