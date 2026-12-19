@@ -1,19 +1,26 @@
 # Orchestrating with native subagents
 
-The default backend: every harness has one, and it needs no setup.
+The default backend for plain Claude Code, T3code, and any harness with built-in
+subagents: zero external server or setup required.
 
-- **Start:** your harness's own subagent tool, in the background, working in the item's
-  worktree. The first message is the role file's path plus the specifics (spec and item,
-  worktree, branch, base, report path). Name agents by spec, item and role
-  (`s120-parser-worker`, `s120-verifier-p1`: one verifier per pass).
-- **Message:** the harness's send-to-agent operation while the agent is live; otherwise
-  a fresh agent whose brief points at the earlier report.
-- **Wait:** end your turn. The harness notifies you when a background agent finishes,
-  with its final reply, the report path; read the report then.
-- **Watch:** the same notification arrives for every background agent you started, so
-  there is nothing to arm for one no wait is on.
-- **List:** the harness's list of running agents and background tasks.
-- **Close:** stop the agent once its final reply has arrived.
+- **`spawn` (start / message / list / close):** start your harness's own subagent tool in
+  the background, working in the item's worktree. The first message is the role file's path
+  plus the specifics (spec and item, worktree, branch, base, report path). Name agents by
+  spec, item and role (`s120-parser-worker`, `s120-verifier-p1`: one verifier per pass).
+  Message via the harness's send-to-agent operation while live (otherwise start a fresh
+  subagent pointing at the earlier report), inspect live agents through the harness's
+  background-task list, and close each agent once its final reply arrives.
+- **`await`:** end your turn while background subagents are live. The harness wakes you
+  with each subagent's final reply (the report path); read the report then. Because there
+  is no external server, pending children do not wake you if the parent CLI exits.
+- **`watch`:** no always-on daemon runs once your CLI closes, so external waits (CI runs,
+  PR merges, timers) run as foreground/background checks inside the active session or
+  resume when the user returns.
+- **`place`:** single local host; match capability requirements against the `host:` block
+  of `~/.agents/loop.local.yml`.
+- **`session_url`:** none (unset). A native subagent session exposes no session URL and
+  therefore cannot satisfy a project policy that requires one; whether a session URL is
+  required is the consuming project's own policy decision.
 
 ## A child of another model family
 

@@ -31,13 +31,17 @@ The loop never names a project's tools. Each step reads a section of one of thes
 |---|---|---|
 | mise tasks (`mise tasks ls`) | `test:changed` while iterating; `approvals.py affected-tests` (else `test:changed`) on each pushed head; `check`, the full suite, only in the nightly; `loop:approvals <build\|merge> [pr]`, `loop:land <pr>`, `setup:dev` on a fresh checkout | Build, Gates, Land |
 | `.gatekeeper.yml` | The policy, pure YAML, read from `origin/<base>` (the gatekeeper skill's policy.md has every key): `checks` (the gate, the `affected` tests, the `acceptance` command), `tracker` (labels and board, read by `approvals.py`, `labels.py`, `board.py`) and the rules | Spec, Gates, Land |
-| `.agents/loop.yml` | The loop's operational config, resolved by omnigent-agents' `loop_config.py` (a checkout's own values in the gitignored `.agents/loop.local.yml`): `backend`, `agents.<role>` (a verifier's `session`: Independent verification), `placement`, `cloud`, `ledger.path` (default `docs/ledger.md`) | every step |
+| `.agents/loop.yml` | The loop's operational config, resolved by omnigent-agents' `loop_config.py` (a checkout's own values in the gitignored `.agents/loop.local.yml`): `backend`, `agents.<role>` (a verifier's `session`: Independent verification), `placement`, `cloud`, `ledger.path` (default `docs/ledger.md`), `loop.ignore_branches` (Scopes) | every step |
 | `.agents/loop.md` | Owner; Proof on a branch (bring an instance up, tell it is up, read its log, a step to rerun after a schema or build change); Acceptance references, in order; Approvals (the owner's reasons for the settings, short); Risk criteria (optional, the project's own, in words, which the verifier reads); In use (how to judge a finding); Worktree (create and tear down); Verifier checklist; Verifier brief (`loop.py brief` puts it into each verifier brief); Never on GitHub. Prose only and optional, with a gitignored `.agents/loop.local.md` beside it. Lines an agent reads: `OMP worker profile: <name>` (an OMP worker's) and `Standing decisions: <path>` (lead.md reads it each turn). | every step but Gates |
 | `docs/coding-standards.md` | Domain facts | Build, Verify |
 
 ### Settings
 
 The gatekeeper's policy is `.gatekeeper.yml` at the repo root, pure YAML, read only by the `gatekeeper` skill's `scripts/gatekeeper.py`, from `origin/<base>`, never the working tree, so a PR can't weaken its own gate (its policy.md has every key and default); omnigent-agents' `loop_config.py check` validates it and `.agents/loop.yml` in pre-commit. Its verbs (`check build|merge`, `record approval|verdict|checks`, `land [--wait]`, `report [--json]`) exit 0 allowed, 1 refused, 3 waiting; `scripts/approvals.py`, its former name, runs it with today's verbs (`approve`, `verdict`, `local-ci`), so every `approvals.py` command here works. This skill's `scripts/loop.py` runs `brief` (a verifier pass's brief), `release` (drops the loop's assignee) and `stamp` (a host verifier's report lines).
+
+### Scopes
+
+Hygiene (the hold and secret guards) holds on every branch. The workflow is per developer (`Engineering loop: off`) and per branch: on a branch `loop.ignore_branches` names (`spike/*`) no step is forced, and the pack's push-merge and heavy-run hooks stand down. Merge authority is per base: a PR meets its base's `.gatekeeper.yml` and `targets:` entry; under `loop.spec_required: false` it needs no approved spec but every other proof, so a promoted spike is verified and landed from Verify on (the gatekeeper skill's policy.md, Three scopes).
 
 ## A check runs only if it can fail because of the change
 
@@ -76,6 +80,7 @@ A head at a level whose .gatekeeper.yml `levels.<level>.rerun` is on (off by def
 | Spec | the spec in the issue, with Before merge and After merge examples and each one's reference | `to-spec` |
 | Plan, only when `practice` names one | ordered slices with checks, as a `## Plan` comment | none |
 | Build | commits on the branch, its affected tests green | the worker role |
+| Test, only when `practice` names one | tests per `.gatekeeper.yml`'s `practice.test` (invariants, deterministic `pr` profile, shrunk regressions) | none |
 | Review | findings with path, cost and repro, then the verdict lines | `code-review`, by the verifier |
 | Land | the PR body | `pr` |
 

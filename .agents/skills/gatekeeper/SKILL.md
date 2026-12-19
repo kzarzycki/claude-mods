@@ -20,10 +20,11 @@ it exits with one line saying so. It needs Python 3.9 or later and `gh`, logged 
 |---|---|
 | `check build\|merge` | whether the change may be built, or merge |
 | `record approval\|verdict\|checks` | records a person's approval, a verifier report as a review, or a check pass on the head |
-| `land [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head |
+| `land [<pr>... [--only\|--all]] [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head (named PRs default to `--only`; bare `land` or `--all` batch-lands) |
+| `auto-land <pr> [--dry-run]` | opt-in forge auto-land: squash-merges `<pr>` pinned to its head only when `origin/<base>` sets `land.auto_land: true`, no `land.queue` is set, and `check merge` passes with `merge: gates` |
 | `report [--json]` | reads a verifier report as the gatekeeper does; `--json` prints its facts |
 | `claim <issue> [--takeover\|--release]` | an early claim as a record on the issue naming this session (none for a run with no session), `check build` exits 1 naming the holder when another session holds it, `--takeover` writes a `Handover:` record, `--release` a `Released:` one |
-| `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget` |
+| `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget`, judging by neither a test the log's `budget-exempt <node id>` lines name |
 | `timeouts [--json\|--mergify\|--check]` | every time limit the policy's `timeouts` derive; `--mergify` renders `.mergify.yml`, `--check` exits 1 where it is out of step |
 | `heavy [--override <reason>] <command>` | run a heavy command under a host gate slot and heavy wrapper until its process group exits; `--plan` prints the slot plan; `--check` preflights the host (exits `machine_exit` on an orchestration host) |
 
@@ -37,12 +38,14 @@ script's docstring is the manual: every proof each verb checks and every record 
 A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `check merge` alike, with a line naming the
 label: `loop:hold` is a lead's hold, or another coordinator's claim, and its PR comment says who and why.
 
+When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking on an owner card; only `merge: go` or `merge: approval` (high-risk or critical paths, unless delegated) requires an owner card.
+
 The session that holds an issue: under Omnigent, `check build`'s claim adds `Session: <server>/c/<lead's session id>`
 to the issue's `Assigned:` record and sets the issue's `Session` issue field to the same link, so an issue, and a PR
-through the issue it closes, leads to its lead and the lead's children. The field is optional: the account's owner
-creates it once, as a text field, in the account's issue settings, since the loop's token can't. An account without
-it uses the gatekeeper unchanged: every command works, the record still carries the link, and the missing field costs
-one lookup and one informational line a run, never an error or a non-zero exit. Outside Omnigent neither is written.
+through the issue it closes, leads to its lead and the lead's children. The field is optional unless `loop.session_required: true`: the account's owner
+creates it once, as a text field, in the account's issue settings, since the loop's token can't. When `loop.session_required` is off and no `loop.session_field_id` write is refused, an account without
+it uses the gatekeeper unchanged: every command works, the record still carries the link when one is present, and the missing field costs
+one lookup and one informational line a run, never an error or a non-zero exit. Where `loop.session_field_id` records the field, a run that has a session link (`LOOP_SESSION_URL`, `OMNIGENT_SESSION_URL` or `OMNIGENT_SESSION_LINK`) must set it, and `check build` fails when that write is refused; a local run with no link is not blocked and still writes its assignment record (`Assigned:` without `Session:`), writing nothing to the issue field. When `loop.session_required: true`, a missing session link or an empty `Session` issue field (even when `loop.session_field_id` is unset) refuses `check session` and `check merge` with a non-zero exit.
 Where GitHub refuses GraphQL, REST checks the field exists and sets it, reading the field's id off an issue that
 already carries a value, or reading the id `check setup` recorded as `loop.session_field_id`, since no REST route lists a personal account's fields: with neither, the run says so in its
 one line, and the omnigent-agents supervisor, which runs where GraphQL works, sets the field from the claim's `Session:` line. `check setup` prints its findings under the two groups of policy.md § Where each setting lives (settings on GitHub, and keys in .gatekeeper.yml), and reports a missing field in one line, with the steps to create it on GitHub (Settings >
@@ -55,7 +58,7 @@ Planning > Issue fields > New field, name `Session`, type Text), and exits as it
   forge and the evidence store only through ports, each served by the adapter the policy's
   `adapters` section names; GitHub's is the only one, and `gatekeeper.py` loads it from
   beside itself.
-- `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, engineering-loop's `nightly.py` and `omnigent_agent.py` run on a text before posting it; an Omnigent session link is let through. Read it to change the rule.
+- `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, the loop's nightly run and `omnigent_agent.py` run on a text before posting it; an Omnigent session link is let through. Read it to change the rule.
 - `scripts/folding.py`: builds and reads the folded comments the gatekeeper and the loop post.
 - `scripts/issue_lint.py`: the tracker-agnostic linter of an issue or its spec (rule ids `HYG`, `LBL`, `INT`, `SPEC` in
   its docstring), which `gatekeeper.py lint-issue` runs, and the Stage 2 spec verifier's seam (`--json`, the folded
@@ -81,9 +84,92 @@ Planning > Issue fields > New field, name `Session`, type Text), and exits as it
 - [breakglass.md](breakglass.md): the owner's break-glass land of a head with a red required check, its proof and
   the owner-side bypass setup. Read it when a required check blocks a PR the owner wants landed anyway.
 - [queue-only-ci.yml](queue-only-ci.yml): the CI of mergify.yml's "Gate in the queue only" variant, a gate that runs only on the queue's draft PRs and an always-on `lint` job (changed files, no tests, no build) that stays a required check. Read it when setting up or auditing that variant (#2687).
+- [auto-land.yml](auto-land.yml): opt-in GitHub Actions workflow template for forge-side auto-land (`land.auto_land: true` in `.gatekeeper.yml`, off by default), running `gatekeeper.py auto-land <pr>` from the default branch to squash-merge verified `merge: gates` PRs pinned to their head SHA (#4200). Read it when enabling forge-side auto-land in a repo without a merge queue.
 - `scripts/approvals.py`: the gatekeeper's former name, kept for one release line. It runs
   `gatekeeper.py` with today's verbs (`approve`, `verdict`, `local-ci`), so a project's
   `approvals.py` command keeps working.
+- `scripts/push_merge_guard.py`, `scripts/hold_guard.py` and the helpers they share, `scripts/_guard_common.py`: the
+  push guards, git's `pre-push` hook for any agent or person and gatekeeper-hooks' Claude Code PreToolUse hooks. Push
+  guards below says what they refuse and how to wire them; read the scripts to change a rule.
+- `scripts/hook_sync.py`: run by a project's agent sync after `apm install` (stdlib, no `uv`), it rewrites or drops, in
+  one pass, each entry in `.claude/settings.json`, `.claude/apm-hooks.json` and `.pre-commit-config.yaml` naming a
+  pack hook or skill script the install moved (a package rename) or pruned, so a missing PreToolUse script refuses no
+  Bash call (#4113); entries naming no pack path stay. Its docstring has the rules; run it with `--check` to see what
+  it would change.
+
+## Push guards
+
+Two stdlib-only scripts (Python 3.9+, no `uv`, no PyYAML) guard a push in a gated repo, one with `.gatekeeper.yml` at
+its root; outside one they allow everything, except that legacy `docs/agents/gatekeeper.md` or `docs/agents/loop.md`
+without `.gatekeeper.yml` refuses, naming the migration (#4188).
+
+- `push_merge_guard.py` refuses a push of a branch tip that is a clean merge of the base (the push destination's default branch)
+  into a PR branch: the merge's second parent is on the base and its first is not, they merge with no conflict, and
+  the tip's tree is that mechanical merge (#2602). `land` merges each head onto the base itself, and a merge of the
+  base changes the head, voiding the verifier's verdict on it. A merge that resolved a conflict, one carrying a
+  semantic-conflict fix, and a push of no merge pass. When `land` would fail on the merged tree, prefix the push with
+  `LOOP_MERGE_MAIN=<why>`. It skips a push when the developer turned the loop off (the line `Engineering loop: off`
+  on its own in `AGENTS.local.md` or `CLAUDE.local.md` at the repo root, or at a linked worktree's main checkout, read
+  before anything reaches the network), when the loop config's `loop.ignore_branches` (`.agents/loop.yml`,
+  `.agents/loop.local.yml` or their home layers, the highest that sets it winning) names the destination branch as a
+  glob (#4240, also read before the network; an unreadable file keeps the guard on), or when `gh api` answers that no branch the push updates has an open PR into the base (#4238): each destination is
+  judged by the commit pushed to it, so a spike destination never exempts a PR branch in the same push, and a merge
+  of the base earlier in the same command counts only for the refs it lands on, whatever is checked out after it. A branch it can't name, a repo off
+  GitHub, a reply it can't read and a missing or offline `gh` keep it on, since the merge check needs no network.
+- `hold_guard.py` refuses a push of a branch whose open PR carries `loop:hold`, or closes an issue that does (or,
+  before a PR exists, an issue a pushed commit names, whichever branch is checked out), and a PR created for a held
+  issue (#2998). `hold <n>`
+  sets the label; the guard reads it on every call, so removing it lifts the hold. A missing or offline `gh` allows.
+  Neither the loop opt-out nor `loop.ignore_branches` turns it off (policy.md, Three scopes).
+
+Each runs in two modes. With `--git-pre-push` it is git's `pre-push` hook: it reads git's ref rows on stdin (or, under
+the `pre-commit` framework, `PRE_COMMIT_LOCAL_BRANCH`, `PRE_COMMIT_REMOTE_BRANCH` and `PRE_COMMIT_TO_REF`), skips a
+deletion, clears git's repository-local variables first (so it works in a linked worktree) and exits 1 with the
+refusal on stderr. The `pre-commit` framework reads git's rows itself and hands a hook only the push's first ref, so
+under it a guard reads the arguments of the `git push` it runs under (its ancestor process, from `/proc` or `ps`) and
+works out from them which refs it updates: refspecs (a tag may update a branch; a tag destination is no branch; a
+source without `:<dst>` honours configured `remote.<r>.push` mappings), `*`
+patterns, `--tags` alone as no branch, and with no refspec `remote.<r>.mirror=true`, the remote's `push` refspecs or
+`push.default` (`upstream`
+to the branch's merge ref), never treating a remote-tracking branch's cached tip as up to date. Only a push whose refs depend on the remote's (`--all`, `--branches`, `--mirror`, `remote.<r>.mirror=true`, the matching `:`, a `*` wildcard
+refspec, multiple explicit refspecs such as `git push origin aaa pr`, or no refspec where the remote's `push` refspec
+uses `:`, `*`, or multiple entries, or `push.default` is `matching`, including command-level `-c` push-selection
+settings) asks git which refs it updates (`git push --dry-run --porcelain --no-verify`):
+the branches it would create, move or force, never one already up to date or a tag; a single named branch push
+(`git push origin pr`) is read from the arguments with no probe. That probe passes on only the
+ref-choosing options it knows (`--all`, `--force`, `--force-with-lease`, ...) and runs not at all for a push carrying
+any other, since one such as `--no-dry-run` would turn it into a real push; with no probe, or the remote unreachable,
+the arguments decide. When that push sends just the checked-out branch to its own
+name, or no ancestor is a `git push`, pre-commit's one ref is the push. The Claude mode reads the push the same way,
+and never probes when an earlier step of the command moved `HEAD` (a `checkout` or `switch`, a branch it creates with
+`-b`/`-c` at its start point) or a branch tip (`commit`, `merge`, `pull`, `rebase`, `cherry-pick`, `revert`, `reset`,
+`am`). Both judge each ref on the remote it goes to, by the URL it pushes to (git's `<url>` argument or
+`PRE_COMMIT_REMOTE_URL`, else the remote's `pushurl`, else its URL): that repo's PRs and that remote's default branch
+(a fork's `upstream`, say), asked once a run. Without
+`--git-pre-push`, it is a Claude Code PreToolUse hook on Bash: the tool call's JSON on stdin, exit 2 to
+refuse, following a merge and a push chained in one command; gatekeeper-hooks' `hooks/` wrappers run it so. Anything
+either can't read exits 0. Wire the pre-push mode with `pre-commit install --hook-type pre-push` and a local hook per
+guard, the path being wherever the project installed this skill:
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: push_merge_guard
+        name: push_merge_guard
+        entry: python3 .agents/skills/gatekeeper/scripts/push_merge_guard.py --git-pre-push
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+      - id: hold_guard
+        name: hold_guard
+        entry: python3 .agents/skills/gatekeeper/scripts/hold_guard.py --git-pre-push
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+```
 
 ## Host config
 
@@ -92,7 +178,8 @@ A host's own settings live in the `host:` map of its machine layer, `~/.agents/l
 Omnigent's generic host rows (`GET /v1/hosts`) instead; the tuning keys below stay local. A file
 that can't be read, is not YAML, or holds an unknown key or a value off its form is refused naming
 it where a step needs a capability (`land.needs`, `match-hosts`), and read as absent (one stderr
-line) by the heavy wrapper and admission, which never fail the gate.
+line) by admission, which never fails the gate. A `heavy_wrapper` off its form is refused naming the
+file wherever a heavy step reads it, since it decides whether the step takes a host slot at all.
 
 ```yaml
 host:
@@ -108,7 +195,7 @@ host:
 | `name` | this host's name (a non-empty string); `LOOP_HOST_NAME` wins over it |
 | `capabilities` | a list of capabilities (policy.md, Capability tags) this host offers beside its `os:` tag and `net:forge-direct`; `orchestration` marks a coordinating host where `heavy` and `heavy --check` refuse with the project's `checks.machine_exit` (default `78`) before starting; `--override <reason>` allows a one-off run and prints the reason in the log |
 | `placement` | `auto` (default) or `manual`: a manual host is never matched unasked |
-| `heavy_wrapper` | command prefix every heavy step runs under (`LOOP_HEAVY_WRAPPED=1` prevents double-wrapping) |
+| `heavy_wrapper` | how heavy steps are throttled on this host, in the host gate slot's place (`verbs.md`, `local-ci`): unset, the slot as before (`${XDG_CACHE_HOME:-~/.cache}/gatekeeper/gate.<n>.lock`; `GATE_SLOTS=off` turns it off); `none`, every heavy step runs directly, with no slot and no slot folder (a pod or a VM of its own); a command prefix, split as a shell splits it and never run through one, every heavy step runs as `<prefix> <command>` with no slot, each in a call of its own: every step of `checks.steps` (a lint step there too), `pre_land`, `mutate.py`'s runs and `approvals.py heavy`, while lint run outside the gate (a PR push's `lint-changed`, pre-commit) stays unwrapped. Either way a step carries `GATE_SLOTS=off`, so a slot taker inside it (`gate-slot`, a nested `heavy`) takes none either, and `LOOP_HEAVY_WRAPPED=1` prevents double-wrapping; a custom wrapper must forward `LOOP_HEAVY_WRAPPED`, `GATE_SLOTS`, and (when set) `LOOP_HEAVY_ADMITTED` to the step (so a wrapper that clears the environment uses a small script that forwards them, e.g. `exec env -i PATH=/bin:/usr/bin HOME="$HOME" ${LOOP_HEAVY_WRAPPED:+"LOOP_HEAVY_WRAPPED=$LOOP_HEAVY_WRAPPED"} ${GATE_SLOTS:+"GATE_SLOTS=$GATE_SLOTS"} ${LOOP_HEAVY_ADMITTED:+"LOOP_HEAVY_ADMITTED=$LOOP_HEAVY_ADMITTED"} "$@"`). A prefix that can't be split, blank, `''` or holding a NUL byte is refused naming the file; one whose command is missing (no executable on `PATH`) prints one line and the step runs unwrapped under the normal host slot settings (the slot, none under `GATE_SLOTS=off`). Otherwise the prefix decides and is never run to probe it: its exit is the step's, so a busy wrapper (`flock -n <lock>` held elsewhere) or one that refuses never lets the step run, and one that can't be started (an exec error) is refused, the step not run |
 | `max_load` | 1-minute load ceiling, a positive number; `take_slot()` waits while above it, reporting every `SLOT_SAY_SECONDS` |
 | `load_wait_seconds` | bounded wait in seconds for load/memory/swap admission (default `300`); on expiry, frees the slot and exits with `machine_exit` |
 | `min_available_mb` | minimum live available RAM in MiB required before admitting a second (or subsequent) concurrent heavy job; a single job on an idle host is never held back |

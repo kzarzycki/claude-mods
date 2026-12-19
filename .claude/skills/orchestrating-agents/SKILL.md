@@ -5,6 +5,40 @@ description: Start, message, wait on, watch, list and close agent sessions throu
 
 # Orchestrating agents
 
+## Five runtime seams
+
+Every orchestration backend implements the same five runtime seams (with honest graceful
+degradation where a local runtime lacks an always-on server):
+
+1. **`spawn`** (start, message, list, close): create a child session with its role brief,
+   send follow-ups, enumerate live sessions, and close finished ones.
+2. **`await`**: deliver a child's completion, question, or failure back to whoever started
+   it (this covers both direct `wait` calls and the legacy child-observing `watch` verb in
+   existing backend docs).
+3. **`watch`**: wake the caller on external events outside any child session (PR checks
+   settling, queue evictions, merges, or timers) — distinct from child completion (`await`).
+4. **`place`**: match a step's required capabilities (OS, tool, cloud environment) against
+   available local, remote, or cloud hosts.
+5. **`session_url`** *(optional)*: expose a canonical URL for the running session via
+   `LOOP_SESSION_URL` (with `OMNIGENT_SESSION_URL` as the Omnigent-specific export) when
+   the runtime hosts durable sessions; local-only CLIs leave it unset.
+
+| Seam | Native Claude / T3code | Plain Herdr (CLI / managed sessions) | Omnigent (host & cloud) |
+|---|---|---|---|
+| `spawn` | Harness background subagents (same family) | Managed CLI sessions (Claude Code, Codex, etc.) | Host & cloud sessions across harnesses |
+| `await` | In-session subagent notification (ends if parent exits) | Live session peer/completion tracking while host runs | Host turn-end subscriptions; today `supervise --registry` bridges cloud turn-end recovery (target: native server-side cloud coverage) |
+| `watch` | Foreground wait or manual resume (closed local CLI cannot wake offline) | Foreground wait or user-triggered resume | Today bridged by `supervise --registry` polling PR checks, queue evictions, and timed waits (target: native server-side PR/event watches) |
+| `place` | Single local host (`~/.agents/loop.local.yml` `host:`) | Local host(s) managed by Herdr | Capability-matched placement across hosts (`GET /v1/hosts`) and cloud envs |
+| `session_url` | None — cannot satisfy a policy requiring a session URL | Optional (`LOOP_SESSION_URL` when hosted) | Canonical per-session URL (`OMNIGENT_SESSION_URL` / `LOOP_SESSION_URL`) |
+
+Both a conversational orchestrator (an agent lead) and an external deterministic workflow
+engine can drive these same five seams, sharing the same role briefs, enforcement checks,
+adapters, and durable forge state (claims, approvals, verdicts, and labels live on the
+forge, not in local supervisor files). An always-on server adapter upgrades `await` and
+`watch` without changing any caller's workflow or role briefs; a closed local CLI cannot
+receive background wakeups hours later, so it falls back cleanly to foreground waits or
+resuming on the next user turn.
+
 ## Backend
 
 Agents are started, messaged, listed and closed through one backend, the first that holds:
@@ -13,7 +47,9 @@ a pin in the project's instructions (under the engineering loop, loop.md's line
 the session you run in, read from its environment (`OMNIGENT=1` is omnigent,
 `HERDR_ENV=1` is herdr); else native. Then read that backend's file:
 [backends/native.md](backends/native.md), the `omnigent-agents` skill (in the `omnigent`
-package) or [backends/herdr-link.md](backends/herdr-link.md). Only that line names a backend: an
+package), or for Herdr with MCP link tools [backends/herdr-link.md](backends/herdr-link.md)
+(plain Herdr users running Claude Code or other CLIs drive sessions with Herdr's CLI
+directly under the same five seams above). Only that line names a backend: an
 instruction about which CLI or model to use is not one, and never turns a child into a
 separate process outside the backend, since nothing then lists, watches or closes it. This skill's
 `scripts/omnigent_agent.py`, the Omnigent driver's former path, runs the `omnigent-agents`

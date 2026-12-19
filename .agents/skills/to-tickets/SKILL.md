@@ -42,9 +42,9 @@ Leave file paths and code snippets out of tickets; they go stale. The exception 
 
 <issue-template>
 
-## Parent
+## Parent (optional)
 
-A reference to the parent issue, when the source was one; otherwise omit this section.
+The parent issue's title followed by its reference on the tracker; omit this section when there is no parent issue.
 
 ## What to build
 
