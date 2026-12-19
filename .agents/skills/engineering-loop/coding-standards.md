@@ -16,6 +16,9 @@ second occurrence of a mistake; a line that would not change behaviour goes.
   against the nightly's durations. Build a fixture repo once per session and copy it into each test, stub `git` (and any other
   process) a test does not check, and never sleep or wait on real time: inject the clock. A test that must spawn a process or
   wait carries `@pytest.mark.slow`, and the reason.
+- Property tests co-locate beside the module's tests so `checks.affected` selects only PBTs covering changed code; keep PR
+  properties deterministic (`pr` profile) under `timeouts.test_budget`, mark heavy stateful PBTs Nightly-only
+  (`@pytest.mark.slow` or stack equivalent), and commit every shrunk counterexample as a permanent regression test.
 - Evidence is by kind: a UI change gets one e2e test that fails if the feature breaks,
   plus a link to see it; a data change gets counts and timings from a real run in the
   commit and PR body; any other kind gets what `.agents/loop.md` § Proof on a branch names.

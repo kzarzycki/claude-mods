@@ -74,7 +74,9 @@ def headers(run: Run = _run, secret: Callable[..., None] = lambda *_: None) -> d
     if not raw:
         raise Refused("no Claude Code login on this host: run `claude auth login`")
     oauth = json.loads(raw)["claudeAiOauth"]
-    secret(oauth.get("accessToken"), oauth.get("refreshToken"))
+    for token in (oauth.get("accessToken"), oauth.get("refreshToken")):
+        if token:
+            secret(token)
     if oauth.get("expiresAt", 0) / 1000 < time.time() + 60:
         raise Refused(
             "the Claude Code login's token has expired: run `claude` once to refresh it, then try again"
@@ -240,6 +242,17 @@ MISE_HOSTS = (
     "mise-java.jdx.dev",
     "tuf-repo-cdn.sigstore.dev",
 )
+# agy proxy auth (#4655): a definition with `"agy_proxy_auth": true` gets the hosts agy calls with the owner's Google
+# login allowed, and `agy_cloud_token.py` keeps a bearer network secret on each, so the VM holds no Google token.
+# engineering-loop's cloud_verifier.py reads the same key in the VM. A network secret covers a whole host: the API
+# refuses a host with a path and ignores a path field, so these are bare hosts.
+AGY_OPT_IN = "agy_proxy_auth"
+AGY_SECRET_HOSTS = (
+    "daily-cloudcode-pa.googleapis.com",  # model calls
+    "www.googleapis.com",  # agy's user-info call
+)
+# the old route's variable, the agy login with its refresh token inside the VM: an opted-in environment drops it
+AGY_OLD_VARIABLE = "AGY_OAUTH_JSON"
 TOKEN_PREFIXES = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "sk-", "xox")
 LONG_SECRET = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # a long base64 or hex run, as a token is
 
@@ -265,7 +278,7 @@ def committed_script(root: str | Path, wanted: str = "") -> tuple[str, str] | No
 def definition_of(text: str) -> dict:
     """The environment definition ``text`` holds, checked: ``variables`` non-secret strings only (a value that
     looks like a token is refused, since the variable sits inside the VM), ``network.access`` one of ``ACCESS``,
-    ``registries`` a list of ``{host, secret}``."""
+    ``registries`` a list of ``{host, secret}``, ``agy_proxy_auth`` a boolean."""
     try:
         found = json.loads(text)
     except ValueError as e:
@@ -294,23 +307,41 @@ def definition_of(text: str) -> dict:
             and isinstance(reg.get("secret"), str)
         ):
             raise Refused(f"{DEFINITION}: each of `registries` must be {{host, secret}}")
+    if not isinstance(found.get(AGY_OPT_IN, False), bool):
+        raise Refused(f"{DEFINITION}: `{AGY_OPT_IN}` must be true or false")
     proof = found.get("proof") or []
     if not isinstance(proof, list) or not all(isinstance(c, str) for c in proof):
         raise Refused(f"{DEFINITION}: `proof` must be a list of shell commands")
     return found
 
 
+def environment_name(definition: dict, configured: tuple[str, str], repo: str) -> tuple[str, str]:
+    """The claude.ai environment a checkout's cloud sessions run in, and where it was named: ``configured`` (the loop
+    config's ``cloud.envs.<owner/repo>`` or ``cloud.env``, as the caller resolved it), else the definition's ``name``,
+    else ``repo``, the repository's name; ("", "") for none. ``omnigent_agent.py claude-cloud-env`` and
+    ``agy_cloud_token.py`` both resolve through it, so both reach the same environment."""
+    named, named_from = configured
+    if named:
+        return named, named_from
+    if definition.get("name"):
+        return str(definition["name"]), f"{DEFINITION}'s name"
+    return (repo, "the repository's name") if repo else ("", "")
+
+
 def merged(config: dict, script: str, definition: dict) -> dict:
     """``config`` with ``script`` as its setup script and ``definition``'s network and variables applied: the
     variables it names are set and every other variable stays (a colleague's own, a seeded login), and the
-    registries' hosts are allowed, since a network secret reaches only a host the VM may call. A network with the
-    VM's default hosts also allows ``MISE_HOSTS``."""
+    registries' hosts, and with ``agy_proxy_auth`` the ``AGY_SECRET_HOSTS``, are allowed, since a network secret
+    reaches only a host the VM may call. A network with the VM's default hosts also allows ``MISE_HOSTS``. With
+    ``agy_proxy_auth`` the old route's ``AGY_OAUTH_JSON`` variable is dropped, since the VM then holds no Google token."""
     out = {**config, "init_script": script}
-    if "network" in definition or definition.get("registries"):
+    agy = AGY_SECRET_HOSTS if definition.get(AGY_OPT_IN) is True else ()
+    if "network" in definition or definition.get("registries") or agy:
         network = definition.get("network") or {}
         hosts = [
             *(network.get("allowed_hosts") or []),
             *(r["host"] for r in definition.get("registries") or []),
+            *agy,
         ]
         out["network_config"] = {
             **(config.get("network_config") or {}),
@@ -323,6 +354,8 @@ def merged(config: dict, script: str, definition: dict) -> dict:
         out["network_config"] = {**net, "allowed_hosts": list(dict.fromkeys(hosts))}
     if definition.get("variables"):
         out["environment"] = {**(config.get("environment") or {}), **definition["variables"]}
+    if agy and AGY_OLD_VARIABLE in (out.get("environment") or {}):
+        out["environment"] = {k: v for k, v in out["environment"].items() if k != AGY_OLD_VARIABLE}
     return out
 
 

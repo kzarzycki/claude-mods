@@ -19,7 +19,9 @@ message listing a compare link for each pin that moved, the direct one and every
 Reads ``pin.tag_prefix`` (required: with none set there is no pin updater) and ``cos_session``
 through ``cos_values``. Each outcome that needs a person (updated, skipped, rolled back) prints an
 ``ACTION NEEDED:`` line, and relays it to ``cos_session`` through the installed ``omnigent-agents``
-script; with no ``cos_session`` set it only prints. How often it runs is the scheduler's business.
+script; with no ``cos_session`` set it only prints. A pin that moves by a major, or by a minor under 1.0, is
+marked for the label ``risk:critical`` (a ``LABEL:`` line, a ``Label:`` trailer in the commit and a sentence in the
+relay), so the PR opened from it waits for a person's approval; a patch, or a minor at 1.x and later, is not. How often it runs is the scheduler's business.
 
 * It skips, changing nothing, when the repo's ``apm.yml``, its lock or any file the lock lists as
   deployed has uncommitted changes, since those edits are the consumer's.
@@ -56,6 +58,9 @@ try:
     import yaml
 except ImportError:
     sys.exit(f"{Path(sys.argv[0]).name} needs PyYAML: run it with `uv run {sys.argv[0]}`")
+
+
+RISK_CRITICAL = "risk:critical"  # the gatekeeper's label for a change only a person approves
 
 
 class PinError(Exception):
@@ -238,6 +243,16 @@ def deployed(repo: Path) -> set[str]:
     return files
 
 
+def critical_move(old: str, new: str, prefix: str) -> bool:
+    """Whether the pin moves by a major (`1.x` to `2.0`), or by a minor under 1.0 (`0.37.x` to `0.38.0`), which may break;
+    a patch, or a minor at 1.x and later, does not. A `-dev` tag compares by its `X.Y.Z`."""
+    a, b = version_key(old, prefix), version_key(new, prefix)
+    if not a or not b:
+        return False
+    x, y = (a[0] + (0, 0, 0))[:3], (b[0] + (0, 0, 0))[:3]
+    return y[0] > x[0] or (y[0] == 0 and y[:2] > x[:2])
+
+
 def compare_link(git_path: str, old: str, new: str) -> str:
     owner, repo = git_path.split("/")[:2]
     return f"https://github.com/{owner}/{repo}/compare/{old}...{new}"
@@ -342,17 +357,24 @@ def run(args: argparse.Namespace) -> int:
             print(f"{git_path}: nothing moved")
             continue
         what = f"pin {old} -> {new}" if moved else "sibling packages"
+        critical = moved and critical_move(old, new, prefix)
+        mark = f" Label the PR `{RISK_CRITICAL}`: the pin moved by a major or a 0.x minor." * bool(
+            critical
+        )
         git(
             repo,
             "commit",
             "-q",
             "-m",
             f"chore: move the {prefix.rstrip('-v')} {what}\n\n"
-            + "\n".join(f"Changes: {u}" for u in links),
+            + "\n".join(f"Changes: {u}" for u in links)
+            + (f"\nLabel: {RISK_CRITICAL}" if critical else ""),
         )
+        if critical:
+            print(f"LABEL: {RISK_CRITICAL}")
         say(
             f"ACTION NEEDED: {repo.name} {what} moved, installed, audited and "
-            f"committed: review. Changes: {' '.join(links)}"
+            f"committed: review. Changes: {' '.join(links)}.{mark}"
         )
     return 0
 

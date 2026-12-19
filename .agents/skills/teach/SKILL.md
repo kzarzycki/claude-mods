@@ -9,7 +9,6 @@ Teach the user a topic over several sessions. The current directory is the teach
 
 - `MISSION.md`: why the user is learning this. Every lesson traces back to it. Format: [MISSION-FORMAT.md](./MISSION-FORMAT.md).
 - `RESOURCES.md`: the high-trust sources and communities teaching draws on. Format: [RESOURCES-FORMAT.md](./RESOURCES-FORMAT.md).
-- `GLOSSARY.md`: the workspace's canonical terms; every lesson and record uses them. Format: [GLOSSARY-FORMAT.md](./GLOSSARY-FORMAT.md).
 - `learning-records/0001-<slug>.md`: what the user has demonstrably learned, read to place the next lesson. Format: [LEARNING-RECORD-FORMAT.md](./LEARNING-RECORD-FORMAT.md).
 - `lessons/0001-<slug>.html`: one self-contained lesson per file, the main unit of teaching.
 - `reference/*.html`: compressed quick-reference sheets distilled from lessons (cheat sheets, syntax, algorithms, sequences), designed to print well. The user returns to these, rarely to lessons.
@@ -21,7 +20,7 @@ Numbered files take the highest existing number plus one.
 ## What to do next
 
 - **No clear mission**: interview the user about why they want this before teaching anything. Missions shift as the user learns; confirm a change with them, update `MISSION.md`, and write a learning record.
-- **Thin `RESOURCES.md`**: find high-trust sources first. Teach from them rather than from your own recall, and cite them in lessons.
+- **Thin `RESOURCES.md`**: find high-trust sources first. Teach from them rather than from your own recall, and cite them in lessons, citing only URLs you opened this session.
 - **Otherwise**: teach what the user asked for, or else the most mission-relevant step in their zone of proximal development, judged from the learning records.
 
 ## Lessons

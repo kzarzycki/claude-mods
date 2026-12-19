@@ -56,8 +56,8 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   changed for more than 3 days (24 hours for scratch a test run made, by prefix: `agent-task-bin-`,
   `project-template-test-`, `gate-slot-test-`, `agent-sync-home-`, `engineering-fixture-`,
   `code-mode-check-`, `playwright-artifacts-`, `cloud-verifier-`, `terraform-task-bin-`, `tmp.`,
-  `TemporaryDirectory.`), each removed with its size reported. macOS's own `com.apple.*` folders are
-  skipped without a line. A directory a live
+  `TemporaryDirectory.`), each removed with its size reported. macOS's own folders (`com.apple.*`, or any carrying the `restricted` flag that
+  System Integrity Protection guards) are skipped without a line. A directory a live
   process holds, or one another user owns, is kept and named in the report; files and symlinks
   there are left alone. Scratch homes and proof directories belong under `$TMPDIR`, made with
   `T=$(mktemp -d)` and removed on exit (`trap 'rm -rf "$T"' EXIT`), never left under `/var/tmp`

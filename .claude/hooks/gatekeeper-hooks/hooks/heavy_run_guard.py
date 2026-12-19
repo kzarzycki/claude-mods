@@ -10,6 +10,9 @@ command one of whose segments is heavy (``heavy``), when all of these hold:
 - the session is not a cloud one (``CLAUDE_CODE_REMOTE`` is not ``true``);
 - the call's ``cwd`` is inside a gated repository (``.gatekeeper.yml`` at its root) whose loop config's
   ``cloud.worker`` (``.agents/loop.yml``, a local layer over it) is not ``none`` (a project that keeps its workers on hosts runs there);
+- the developer has not turned the loop off (``Engineering loop: off`` in ``AGENTS.local.md`` or ``CLAUDE.local.md``
+  at the repo root, #4238), nor is the checked-out branch one the loop config's ``loop.ignore_branches`` names (#4240);
+  either skips the poll-loop check too;
 - the segment is not prefixed ``LOOP_HOST_RUN=<reason>`` (nor the whole command), the host
   fallback: the cloud route failed, or the run needs this host;
 - the cloud route can run here: an Omnigent server is configured for this session
@@ -23,6 +26,7 @@ is the wait, and a loop of one's own can hang a session for hours on a line that
 The refusal names the ``claude-cloud-run`` call for that exact command and the fallback. Anything it
 can't read or parse is allowed (exit 0), so a bug here never blocks work. Stdlib only (PyYAML where it is there), no
 subprocess: it runs on every Bash call. A ``cloud.worker`` it can't read for sure is cloud-routed (fails closed).
+Its shell parsing is the gatekeeper skill's ``_guard_common.py``, found beside these hooks (``gatekeeper_scripts``).
 """
 
 from __future__ import annotations
@@ -34,13 +38,67 @@ import shlex
 import sys
 from pathlib import Path
 
-# a gated repository: the gatekeeper's policy at its root, which the git hooks and these guards activate on
-GATEKEEPER_FILE = Path(".gatekeeper.yml")
+# the gatekeeper skill's scripts folder, which holds _guard_common.py: in this pack's own repo the sibling package, in
+# an install the skill APM deployed beside these hooks (gatekeeper-hooks depends on gatekeeper), first match wins
+GATEKEEPER_SCRIPTS = Path("skills") / "gatekeeper" / "scripts"
+APM_SOURCE = Path("apm_modules") / "kzarzycki" / "agent-skills" / "gatekeeper" / GATEKEEPER_SCRIPTS
+MISSING = (
+    "gatekeeper-hooks: found no gatekeeper skill (its scripts/_guard_common.py) beside these hooks, so their guards"
+    " are off; install the gatekeeper package (gatekeeper-hooks depends on it)"
+)
+
+
+def gatekeeper_scripts(here: Path) -> Path | None:
+    """The gatekeeper skill's ``scripts/`` for the hooks folder ``here``: in an install (``here`` is
+    ``<project>/.claude/hooks/gatekeeper-hooks/hooks``) the skill in the same ``.claude/``, the project's
+    ``.agents/skills`` (the Codex and Antigravity copy) or its ``apm_modules`` source; in this pack's own repo
+    (``here`` is ``<repo>/gatekeeper-hooks/hooks``) the sibling ``gatekeeper/`` package. None when none holds
+    ``_guard_common.py``."""
+    up = list(here.parents)  # [package, .claude/hooks or the repo, .claude, project, ...]
+    candidates = []
+    if len(up) > 1:
+        candidates.append(up[1] / "gatekeeper" / GATEKEEPER_SCRIPTS)
+    if len(up) > 3 and up[1].name == "hooks" and up[2].name == ".claude":
+        candidates += [
+            up[2] / GATEKEEPER_SCRIPTS,
+            up[3] / ".agents" / GATEKEEPER_SCRIPTS,
+            up[3] / APM_SOURCE,
+        ]
+    return next((c for c in candidates if (c / "_guard_common.py").is_file()), None)
+
+
+SCRIPTS_DIR = gatekeeper_scripts(Path(__file__).resolve().parent)
+if SCRIPTS_DIR is None:
+    if __name__ == "__main__":
+        print(MISSING, file=sys.stderr)
+        sys.exit(0)  # fail open, saying so, as a missing hook script does
+    raise ImportError(MISSING)
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.append(str(SCRIPTS_DIR))
+from _guard_common import (  # noqa: F401  (secret_env_guard and the wrappers import these from here)
+    HEREDOC,
+    HOST_RUN,
+    SEPARATORS,
+    SHELL_DEPTH,
+    SHELLS,
+    branch_ignored,
+    chdir,
+    drop_heredocs,
+    gated_repo,
+    legacy_gated_files,
+    legacy_layout_refusal,
+    loop_layers,
+    loop_off,
+    repo_root,
+    segments,
+    shell_string,
+    strip_leading,
+)
+
 # the loop config (omnigent-agents' loop_config.py), whose `cloud.worker` says whether workers run in the cloud
 LOOP_YML = Path(".agents") / "loop.yml"
 LOCAL_YML = Path(".agents") / "loop.local.yml"
 UNREAD = "\0unread"  # a cloud.worker the hook can't read for sure: cloud-routed
-HOST_RUN = "LOOP_HOST_RUN"
 # the Omnigent server claude-cloud-run launches through; unset, the cloud route can't run here
 RUNNER = "RUNNER_SERVER_URL"
 NOTICE = (
@@ -48,22 +106,6 @@ NOTICE = (
     f" configured for this session ({RUNNER} unset), so it can't go to a Claude cloud session; how to"
     " set up the cloud route is in engineering-loop's references/cloud-worker.md, Cloud worker."
 )
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-SEPARATORS = {"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "\n"}
-HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w.-]*)\1")
-# words a segment's real command follows: shell keywords and grouping, and wrappers that run the
-# rest of the line as it is
-KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "nohup", "exec"}
-# wrappers that run the command after their own options, by the options that take a value
-WRAPPERS = {
-    "env": {"-u", "--unset", "-C", "--chdir"},
-    "time": {"-f", "--format", "-o", "--output"},
-    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group"},
-    "xargs": {"-n", "-I", "-P", "-L", "-d", "-a", "-s", "-E", "--max-args", "--max-procs"},
-    "timeout": {"-s", "--signal", "-k", "--kill-after"},
-}
-SHELLS = {"bash", "sh", "zsh", "dash"}
-SHELL_DEPTH = 3  # nested ``sh -c`` strings judged; deeper ones are allowed
 # pytest's reruns of the last failures read .pytest_cache, which a cloud clone has none of
 LAST_FAILED = {"--lf", "--last-failed", "--ff", "--failed-first"}
 # a ``cd <dir>`` step anywhere a command starts: the line's start, after an operator or a grouping
@@ -119,32 +161,54 @@ UV_VALUED = {
 LAUNCHER = Path("skills") / "omnigent-agents" / "scripts" / "omnigent_agent.py"
 
 
-def repo_root(cwd: Path) -> Path | None:
-    """The nearest directory at or above ``cwd`` holding ``.git`` (a checkout or a worktree)."""
-    for path in (cwd, *cwd.parents):
-        if (path / ".git").exists():
-            return path
-    return None
+def run_gatekeeper_guard(name: str) -> int:
+    """Run the gatekeeper skill's ``<name>.py`` guard (``SCRIPTS_DIR``) with this process's arguments and stdin, for
+    the thin hook wrappers beside this file, so its rule is written once; exit 0 with one stderr line when it is
+    missing or fails to load, as a missing hook script does. It lives here because every APM copies this file (a
+    hook command names it), where a helper module no command names may not be copied."""
+    import importlib.util
 
-
-def gated_repo(cwd: Path) -> Path | None:
-    """The repository root when it is gated: it has ``.gatekeeper.yml`` at its root; else None."""
-    root = repo_root(cwd)
-    return root if root is not None and (root / GATEKEEPER_FILE).is_file() else None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"gatekeeper_{name}", SCRIPTS_DIR / f"{name}.py"
+        )
+        assert spec and spec.loader
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+    except Exception:  # noqa: BLE001  (a gatekeeper without this guard, or one that fails to load, never blocks)
+        print(
+            f"gatekeeper-hooks: the gatekeeper skill has no loadable {name}.py, so its guard is off",
+            file=sys.stderr,
+        )
+        return 0
+    return guard.main()
 
 
 def loop_repo(cwd: Path) -> Path | None:
-    """The repository root when it runs the loop with cloud workers: it is gated (``.gatekeeper.yml``) and its loop
-    config's ``cloud.worker`` is not ``none``; else None."""
+    """The repository root when it runs the loop with cloud workers: it is gated (``.gatekeeper.yml``), the developer
+    has not turned the loop off (``Engineering loop: off`` in ``AGENTS.local.md`` or ``CLAUDE.local.md``, #4238), the
+    branch checked out there is not one ``loop.ignore_branches`` names (branch_ignored, #4240) and its loop config's
+    ``cloud.worker`` is not ``none``; else None."""
     root = gated_repo(cwd)
-    return None if root is None or on_hosts(root) else root
+    if root is None or loop_off(root) or branch_ignored(root, load=yaml_load()) or on_hosts(root):
+        return None
+    return root
+
+
+def yaml_load():
+    """PyYAML's ``safe_load`` where it is installed, for the loop config's reads; None without it, where the stdlib
+    readers read the forms a person writes and leave every other one unread (the guard stays on)."""
+    try:
+        import yaml  # optional: the hook stays stdlib only without it
+    except ImportError:
+        return None
+    return yaml.safe_load
 
 
 def loop_files(root: Path) -> list[Path]:
     """The loop config's files, highest layer first (loop_config.py's layers): this checkout's, the repo's, this
     machine's, the setup's."""
-    home = Path.home()
-    return [root / LOCAL_YML, root / LOOP_YML, home / LOCAL_YML, home / LOOP_YML]
+    return loop_layers(root)
 
 
 def worker_of(text: str) -> str | None:
@@ -207,106 +271,6 @@ def on_hosts(root: Path) -> bool:
             continue
         return worker is not UNREAD and worker.strip().lower() == "none"
     return False
-
-
-def drop_heredocs(command: str) -> str:
-    """``command`` without its here-documents' bodies, which are data, not commands."""
-    out: list[str] = []
-    ending: str | None = None
-    for line in command.split("\n"):
-        if ending is not None:
-            if line.strip() == ending:
-                ending = None
-            continue
-        out.append(line)
-        if found := HEREDOC.search(line.replace("<<<", "   ")):
-            ending = found.group(2)
-    return "\n".join(out)
-
-
-def segments(command: str) -> list[list[str]]:
-    """The words of each simple command in ``command``, split at ``&&``, ``||``, ``;``, ``|``,
-    ``&``, a newline and parentheses. Raises ValueError on a quote it can't close."""
-    lex = shlex.shlex(drop_heredocs(command), posix=True, punctuation_chars="();<>|&\n")
-    lex.whitespace = " \t\r"
-    lex.whitespace_split = True
-    lex.commenters = "#"
-    parts: list[list[str]] = [[]]
-    target = False  # the next word is a redirection's file, no argument
-    for token in lex:
-        if token in SEPARATORS or (token and set(token) <= set(";&|\n")):
-            parts.append([])
-            target = False
-        elif token and set(token) <= set("<>&") and set(token) & set("<>"):
-            if parts[-1] and parts[-1][-1].isdigit():  # the 2 of 2>file
-                parts[-1].pop()
-            target = True
-        elif target:  # the file, or the 1 of 2>&1
-            target = False
-        else:
-            parts[-1].append(token)
-    return [p for p in parts if p]
-
-
-def chdir(here: Path | None, target: str | None) -> Path | None:
-    """The directory ``cd <target>`` moves to from ``here``; None when it can't be known (no
-    target, ``-``, a variable or a substitution), and then nothing after it is judged."""
-    if here is None or not target or target == "-" or "$" in target or "`" in target:
-        return None
-    path = Path(os.path.expanduser(target))
-    if str(path).startswith("~"):
-        return None
-    return Path(os.path.normpath(path if path.is_absolute() else here / path))
-
-
-def strip_leading(words: list[str], here: Path | None) -> tuple[list[str], bool, Path | None]:
-    """The words after a segment's leading ``cd <dir>``, env assignments, shell keywords (``if``,
-    ``then``, ``do``, ``!``, ``{`` and the like), ``nohup``, ``exec``, ``command`` and the wrappers
-    in ``WRAPPERS`` with their options (and ``timeout``'s duration); whether a
-    ``LOOP_HOST_RUN=<reason>`` assignment was among them; and the directory the rest runs in."""
-    host = False
-    i = 0
-    while i < len(words):
-        word = words[i]
-        if ASSIGNMENT.match(word):
-            name, _, value = word.partition("=")
-            host |= name == HOST_RUN and bool(value.strip())
-            i += 1
-        elif word == "cd":
-            here = chdir(here, words[i + 1] if i + 1 < len(words) else None)
-            i += 2
-        elif word in KEYWORDS:
-            i += 1
-        elif word == "command":  # ``command -v`` leaves ``-v`` first, which is no run
-            i += 1
-            while i < len(words) and words[i] == "-p":
-                i += 1
-        elif word in WRAPPERS:
-            valued = WRAPPERS[word]
-            i += 1
-            while i < len(words) and words[i].startswith("-") and words[i] != "-":
-                if words[i] == "--":
-                    i += 1
-                    break
-                i += 2 if words[i] in valued else 1
-            if word == "timeout":
-                i += 1  # the duration
-        else:
-            break
-    return words[i:], host, here
-
-
-def shell_string(words: list[str]) -> str | None:
-    """The command string of ``bash|sh|zsh|dash [options] -c <string>``, else None."""
-    if not words or Path(words[0]).name not in SHELLS:
-        return None
-    i = 1
-    while i < len(words) and words[i][:1] in "-+":
-        word = words[i]
-        if not word.startswith("--") and "c" in word[1:]:
-            return words[i + 1] if i + 1 < len(words) else None
-        i += 2 if word in ("-o", "+o") else 1
-    return None
 
 
 def is_test_path(word: str) -> bool:
@@ -414,7 +378,7 @@ def find_heavy(command: str, cwd: Path, depth: int = 0) -> Path | None:
             if depth < SHELL_DEPTH and (found := find_heavy(inner, here, depth + 1)):
                 return found
             continue
-        if heavy(rest, here) and loop_repo(here) is not None:
+        if heavy(rest, here) and (loop_repo(here) is not None or legacy_gated_files(here)):
             return here
     return None
 
@@ -571,16 +535,23 @@ def verdict(payload: dict, env: dict[str, str]) -> tuple[int, str]:
     if not isinstance(command, str) or not command.strip():
         return 0, ""
     cwd = Path(payload.get("cwd") or os.getcwd())
-    if loop_repo(cwd) and poll_loop(command):  # a cloud session too: its waits are where this hangs
-        return 2, POLL_REFUSAL
+    if poll_loop(command):  # a cloud session too: its waits are where this hangs
+        if loop_repo(cwd):
+            return 2, POLL_REFUSAL
+        if legacy := legacy_gated_files(cwd):
+            return 2, legacy_layout_refusal("heavy_run_guard", legacy)
     if env.get("CLAUDE_CODE_REMOTE") == "true":
         return 0, ""
     parts = segments(command)
     if parts and parts[0][0].startswith(HOST_RUN + "=") and parts[0][0].partition("=")[2].strip():
         return 0, ""  # the whole command starts with the fallback prefix
     place = find_heavy(command, cwd)
-    root = loop_repo(place) if place else None
+    if place is None:
+        return 0, ""
+    root = loop_repo(place)
     if root is None:
+        if legacy := legacy_gated_files(place):
+            return 2, legacy_layout_refusal("heavy_run_guard", legacy)
         return 0, ""
     if not env.get(RUNNER):
         return 0, NOTICE

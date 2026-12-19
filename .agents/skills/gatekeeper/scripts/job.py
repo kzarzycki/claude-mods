@@ -15,6 +15,9 @@ Subcommands:
       outlives its parent cannot be tracked without root. Survives broken stdout/stderr pipes.
       Refuses commands matching a `Protected: <target>` line in ~/.agents/host.md
       (or AGENT_HOST_MD / --host-md).
+      On exit, success or failure, the guardian runs --on-exit; without it, `$LOOP_NOTIFY
+      "exit <code>: <log>"` when set. With neither, start prints one line on stderr saying
+      nothing wakes the session when the job ends.
 
   stop --record <file> [--pid <pid>] [--pgid <pgid>] [--timeout <seconds>] [--host-md <path>]
       Verifies ownership of the recorded process group / guardian before signaling (refusing
@@ -52,6 +55,7 @@ from pathlib import Path
 from typing import Any
 
 JOB_ID_ENV = "AGENT_JOB_ID"
+LOOP_NOTIFY_ENV = "LOOP_NOTIFY"
 HOST_MD_ENV = "AGENT_HOST_MD"
 DEFAULT_HOST_MD = Path("~/.agents/host.md")
 POLL_INTERVAL = 0.05
@@ -866,11 +870,23 @@ def run_guardian(args: argparse.Namespace) -> int:
         write_record(record_path, record)
         safe_append_log(log_path, f"exit {exit_code}\n")
 
+        # No --on-exit: tell the session in $LOOP_NOTIFY (as omnigent_agent.py notify does), so a
+        # detached job's end wakes a session that would otherwise never learn of it (#3718).
+        notify = os.environ.get(LOOP_NOTIFY_ENV, "").strip()
         if args.on_exit:
             with contextlib.suppress(OSError):
                 subprocess.run(
                     args.on_exit,
                     shell=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+        elif notify:
+            with contextlib.suppress(OSError, ValueError):
+                subprocess.run(
+                    [*shlex.split(notify), f"exit {exit_code}: {log_path or record_path}"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -903,6 +919,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_REFUSED
+
+    if not args.on_exit and not os.environ.get(LOOP_NOTIFY_ENV, "").strip():
+        print(
+            f"note: no --on-exit and ${LOOP_NOTIFY_ENV} unset: nothing wakes the session when this job ends",
+            file=sys.stderr,
+        )
 
     job_id = make_job_id()
     ready_r, ready_w = os.pipe()

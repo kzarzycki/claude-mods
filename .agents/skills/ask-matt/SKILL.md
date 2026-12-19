@@ -14,12 +14,12 @@ The summaries here are for orientation: read a skill's `SKILL.md` before stating
 
 1. **`/grill-with-docs`** sharpens the idea by interview and records what it learns in `GLOSSARY.md` and ADRs. Use it whenever there is a repo to write into; without one, use `/grilling`.
 2. **A question that needs a runnable answer** (state, business logic, a UI you have to see) detours through **`/prototype`**. The prototype lives in its own directory, so bridge with **`/handoff`** out to a fresh session and `/handoff` back, then reference what was learned from the idea thread.
-3. **Multi-session build**: **`/to-spec`**, then **`/to-tickets`** for tracer-bullet tickets with blocking edges (one file per ticket under `.scratch/<feature>/issues/` on a local tracker, native blocking links on a real one). Then either **`/implement`** per ticket, clearing context between tickets since each is self-contained, or **`/implement-spec`** to run the whole ticket graph from one coordinator, with parallel implementers in worktrees landing on one integration branch. **Single-session build**: `/implement` in the same context.
+3. **Multi-session build**: **`/to-spec`**, then **`/to-tickets`** for tracer-bullet tickets with blocking edges (one file per ticket under `.scratch/<feature>/issues/` on a local tracker, native blocking links on a real one). Then either **`/implement`** per ticket, clearing context between tickets since each run needs only its ticket and the spec, or **`/implement-spec`** to run the whole ticket graph from one coordinator, with parallel implementers in worktrees landing on one integration branch. **Single-session build**: `/implement` in the same context.
 4. **`/retro`** closes the loop after a build, especially one that went sideways: it reviews the session for changes to the agent's environment rather than the code (checks, coding standards, steering files, tooling). Run it in the session it looks back on, before clearing; afterwards, point it at that session's log.
 
 `/implement` builds with **`/tdd`** at agreed seams and closes with **`/code-review`** (Standards and Spec axes); `/implement-spec`'s implementers each drive `/tdd`, and it runs one `/code-review` over the integration branch. Both stand alone too: `/tdd` for one behaviour test-first without a spec, `/code-review` for any branch or PR against a fixed point. **`/pr`** writes the PR body.
 
-Keep steps 1 to 3 in one unbroken context window so the grilling, spec and tickets build on the same reasoning; each `/implement` then starts fresh from its ticket. If the session nears the edge of the [smart zone](https://www.aihero.dev/ai-coding-dictionary/smart-zone) (~150k tokens, where the model still reasons sharply) before `/to-tickets`, compact at the nearest phase boundary.
+Keep steps 1 to 3 in one unbroken context window so the grilling, spec and tickets build on the same reasoning; each `/implement` then starts fresh from its ticket and its spec. If the session nears the edge of the [smart zone](https://www.aihero.dev/ai-coding-dictionary/smart-zone) (~150k tokens, where the model still reasons sharply) before `/to-tickets`, compact at the nearest phase boundary.
 
 ## On-ramps
 
@@ -52,7 +52,6 @@ Model-invoked references that other skills pull in. Call one directly when the w
 - **`/demo`**: record a visible change running and post the video to its PR. `/pr` names it in the Evidence.
 - **`/context-extractor`**: extract a project's conventions into a `CLAUDE.md`.
 - **`/orchestrating-agents`**: start, message, watch and collect agents through one backend (native, Omnigent, herdr-link).
-- **`/operating-omnigent`**: operate a local Omnigent install and its raw `sys_*` tools.
 
 ## Phase boundaries
 
@@ -68,4 +67,4 @@ These are judgement calls; the value is asking them in order.
 
 ## Precondition
 
-**`.gatekeeper.yml`**: `adapters.tracker` names the issue tracker whose realization file the other skills follow (GitHub by default: the `github-tracker` skill's `github.md`), and `tracker:` holds the project's components. The project template writes it. Custom trackers work too.
+**`.gatekeeper.yml`**: `adapters.tracker` names the issue tracker whose realization file the other skills follow (GitHub by default), and `tracker:` holds the project's components. The project template writes it. Custom trackers work too.

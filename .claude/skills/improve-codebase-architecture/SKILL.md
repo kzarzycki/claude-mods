@@ -82,7 +82,7 @@ Style it editorial rather than dashboard: generous whitespace, optional `font-se
 
 ## 3. Grill the pick
 
-Walk the chosen candidate's decision tree with the `grilling` skill: constraints, dependencies, the shape of the deepened module, what sits behind the seam, which tests survive. Keep the domain model current with the `domain-modeling` skill as decisions land:
+Load the `grilling` and `domain-modeling` skills before you start, then walk the chosen candidate's decision tree: constraints, dependencies, the shape of the deepened module, what sits behind the seam, which tests survive. Keep the domain model current as decisions land:
 
 - A deepened module named after a concept missing from `GLOSSARY.md`, or a fuzzy term sharpened in conversation: update `GLOSSARY.md` there and then, creating it if needed.
 - The user rejects the candidate for a reason a future review would need: offer an ADR ("Want me to record this as an ADR so future architecture reviews don't re-suggest it?"). Skip ephemeral reasons ("not worth it right now") and self-evident ones.

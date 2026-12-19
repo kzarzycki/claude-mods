@@ -135,12 +135,14 @@ class Secrets:
         return [r for r in rows if isinstance(r, dict)]
 
     def replace(self, host: str, token: str) -> None:
-        """Delete the host's secret when there is one, then add ``token`` as its bearer: ``Authorization: Bearer
-        base64(token)`` on requests to ``host``."""
+        """Delete every secret on ``host``, then add ``token`` as its bearer: ``Authorization: Bearer <token>`` on
+        requests to ``host``. The proxy sends the value as it is, so it is the raw token. A listing row is
+        ``{credential: {id, host_constraint: [host], ...}, header_names}``."""
         masked = (token, base64.b64encode(token.encode()).decode())
         for row in self.listing():
-            if row.get("host") == host:
-                ident = row.get("id") or row.get("credential_id")
+            cred = row.get("credential") or {}
+            if host in (cred.get("host_constraint") or []):
+                ident = cred["id"]
                 self.call(
                     f"{CREDENTIALS}/{ident}?environment_id={self.env_id}",
                     None,
@@ -156,7 +158,7 @@ class Secrets:
                 "bearer": {
                     "header_name": "Authorization",
                     "prefix": "Bearer ",
-                    "value": masked[1],
+                    "value": token,
                 },
             },
             self.auth,
