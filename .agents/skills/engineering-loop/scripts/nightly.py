@@ -38,9 +38,13 @@ It needs only git and gh (REST calls through `gh api`, so a token that may read 
 (R7), and it writes `skip=true|false` to `GITHUB_OUTPUT`; the comment above the verb has the three modes, the
 `land.queue` it reads and its environment. It needs only python3 and the job's token (`actions: read`).
 
+A last green commit that is not an ancestor of the red one (main's history rewritten under it, #4472) still posts: the
+list starts at the newer of the two commits' merge base and the newest first-parent commit of the red whose author time
+is on or before the last green's (a rebase keeps author times), else covers the red's whole first-parent history, and
+the post's summary names which, so a red streak is reported on exactly the nights it exists for.
+
 On success it prints the issue's or the comment's URL. Exit codes: 0 posted (or printed, with `--dry-run`, which still reads GitHub to choose between issue and comment); 1 refused
-by the deny list, or a gh call failed; 2 a usage error, a commit git can't find, or a last green commit that is not an
-ancestor of the red one.
+by the deny list, or a gh call failed; 2 a usage error or a commit git can't find.
 """
 
 from __future__ import annotations
@@ -91,6 +95,10 @@ class Refused(Exception):
     """A post refused, or a call that failed: the message says why, and nothing was posted."""
 
 
+class NotFound(Refused):
+    """GitHub returned HTTP 404 for the requested resource."""
+
+
 class Usage(Exception):
     """A usage or git error: exit 2."""
 
@@ -106,9 +114,11 @@ def gh(*args: str) -> Any:
     """One `gh api` call, its JSON answer parsed."""
     result = subprocess.run(["gh", "api", *args], capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise Refused(
-            f"gh api {' '.join(args)}: {result.stderr.strip() or f'exit {result.returncode}'}"
-        )
+        stderr = result.stderr.strip()
+        msg = f"gh api {' '.join(args)}: {stderr or f'exit {result.returncode}'}"
+        if "HTTP 404" in stderr:
+            raise NotFound(msg)
+        raise Refused(msg)
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
@@ -149,9 +159,55 @@ def ancestor(older: str, newer: str) -> bool:
     )
 
 
-def commits(since: str, until: str) -> list[tuple[str, str, int]]:
+def merge_base(one: str, other: str) -> str | None:
+    found = subprocess.run(
+        ["git", "merge-base", one, other], capture_output=True, text=True, check=False
+    )
+    return found.stdout.strip() or None
+
+
+def start(green: str, failed: str) -> tuple[str | None, str]:
+    """Where the list starts when the last green is not an ancestor of the red (main rewritten under it, #4472), and
+    the sentence naming that fallback: the newer of the two commits' merge base and the newest first-parent commit
+    of the red whose author time is on or before the last green's (a rebase keeps author times), else the red's
+    whole first-parent history (None)."""
+    base = merge_base(green, failed)
+    when = int(git("log", "-1", "--format=%at", green).strip())
+    dated = None
+    for row in git("log", "--first-parent", "--format=%H %at", failed).splitlines():
+        sha, at = row.split()
+        if int(at) <= when:
+            dated = sha
+            break
+    lead = f"The last green `{green[:SHORT]}` is not an ancestor of the red `{failed[:SHORT]}`"
+    if dated and (base is None or (dated != base and ancestor(base, dated))):
+        return dated, (
+            lead
+            + f", so the merges listed are those since `{dated[:SHORT]}`, the newest commit the red's history "
+            "holds from on or before the last green's time."
+        )
+    if base:
+        return (
+            base,
+            lead
+            + f", so the merges listed are those since `{base[:SHORT]}`, the merge base of the two.",
+        )
+    return None, (
+        lead
+        + ", and the red's history holds no commit from on or before the last green's time, so every commit "
+        "on it is listed."
+    )
+
+
+def commits(since: str | None, until: str) -> list[tuple[str, str, int]]:
     """The first-parent commits after `since` up to `until`, oldest first: (sha, subject, parent count)."""
-    out = git("log", "--first-parent", "--reverse", "--format=%H%x00%P%x00%s", f"{since}..{until}")
+    out = git(
+        "log",
+        "--first-parent",
+        "--reverse",
+        "--format=%H%x00%P%x00%s",
+        f"{since}..{until}" if since else until,
+    )
     rows = []
     for line in out.splitlines():
         sha, parents, subject = line.split("\x00", 2)
@@ -188,8 +244,13 @@ class GitHub:
         self.issues.setdefault(parent["number"], parent)
         return parent
 
-    def pull(self, number: int) -> dict[str, Any]:
-        return gh(f"repos/{self.repo}/pulls/{number}")
+    def pull(self, number: int, *, tolerate_404: bool = False) -> dict[str, Any] | None:
+        try:
+            return gh(f"repos/{self.repo}/pulls/{number}")
+        except NotFound:
+            if tolerate_404:
+                return None
+            raise
 
     def made(self, sha: str) -> int | None:
         """The PR whose merge made commit `sha`, by GitHub's commit-to-PR lookup."""
@@ -256,9 +317,13 @@ def line(hub: GitHub, sha: str, subject: str, parents: int) -> str:
     short = sha[:SHORT]
     found = SQUASHED.search(subject) or MERGED.match(subject)
     number = int(found.group(1)) if found else hub.made(sha)
-    if number is None:
+    pull = hub.pull(number, tolerate_404=bool(found)) if number is not None else None
+    if pull is None and found:
+        # subject ended in an issue number (not a PR), so fall back to GitHub's commit-to-PR lookup (#1527)
+        number = hub.made(sha)
+        pull = hub.pull(number) if number is not None else None
+    if pull is None or number is None:
         return f"- `{short}` {subject} (no PR: a direct push)"
-    pull = hub.pull(number)
     how = "merge" if parents > 1 else "squash"
     text = f"- #{number} {pull.get('title', '')} ({how} `{short}`)"
     linked = []
@@ -270,26 +335,31 @@ def line(hub: GitHub, sha: str, subject: str, parents: int) -> str:
     return text + (": " + "; ".join(linked) if linked else ": links no issue")
 
 
-def listing(hub: GitHub, since: str, until: str) -> list[str]:
+def listing(hub: GitHub, since: str | None, until: str) -> list[str]:
     return [line(hub, sha, subject, parents) for sha, subject, parents in commits(since, until)]
 
 
 def red(args: argparse.Namespace) -> int:
     green, failed = commit(args.last_green), commit(args.red)
+    since: str | None = green
+    note = ""
     if not ancestor(green, failed):
-        raise Usage(
-            f"the last green {green[:SHORT]} is not an ancestor of the red {failed[:SHORT]}"
-        )
+        since, note = start(green, failed)
     hub = GitHub(repository(args.repo))
     title = TITLE.format(green[:SHORT])
     existing = hub.open_issue(title)
     marker = MARKER.format(green, failed)
     if existing is None:
-        lines = listing(hub, green, failed) or ["- none: the red commit is the last green one"]
+        lines = listing(hub, since, failed) or [
+            "- none: the red commit is the last green one"
+            if since == green
+            else f"- none since `{(since or '')[:SHORT]}`"
+        ]
         body = (
             fold(
                 f"The nightly is red since `{green[:SHORT]}`, its last green commit; "
                 + f"it failed on `{failed[:SHORT]}`: {args.run}",
+                summary=note,
                 details="Merged on the default branch since the last green, oldest first; bisect from these:\n\n"
                 + "\n".join(lines),
             )
@@ -300,14 +370,22 @@ def red(args: argparse.Namespace) -> int:
             c.get("body") or "" for c in hub.comments(existing["number"])
         ]
         reds = [m.group(2) for post in posts for m in MARKED.finditer(post)]
-        since = next((sha for sha in reversed(reds) if ancestor(sha, failed)), green)
+        named = next((sha for sha in reversed(reds) if ancestor(sha, failed)), None)
+        if named:
+            since, note = named, ""
         lines = listing(hub, since, failed) or [
-            f"- none since `{since[:SHORT]}`, the red commit the last post names"
+            f"- none since `{(since or '')[:SHORT]}`"
+            + (", the red commit the last post names" if named else "")
         ]
         body = (
             fold(
                 f"Still red on `{failed[:SHORT]}`: {args.run}",
-                details=f"Merged since `{since[:SHORT]}`, oldest first:\n\n" + "\n".join(lines),
+                summary=note,
+                details=(
+                    f"Merged since `{since[:SHORT]}`" if since else "Merged on the red's history"
+                )
+                + ", oldest first:\n\n"
+                + "\n".join(lines),
             )
             + f"\n{marker}"
         )

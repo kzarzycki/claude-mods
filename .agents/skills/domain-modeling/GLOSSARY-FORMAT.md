@@ -12,12 +12,13 @@
 _Avoid_: Purchase, transaction
 
 **Customer**:
-A person or organization that places orders.
+A person or organization that places an **Order**.
 _Avoid_: Client, buyer, account
 ```
 
 - Pick one word per concept and list the rejected synonyms under `_Avoid_`.
 - Define what the term is, not what it does, in one or two sentences.
+- Bold another glossary term where a definition mentions it (`**Order**`), and let the sentence say how the two relate.
 - Include only terms specific to this domain. General programming concepts (timeouts, error types, utility patterns) stay out even when the code uses them heavily.
 - Group terms under subheadings once natural clusters appear.
 

@@ -749,11 +749,12 @@ def rest_latest(reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def rest_checks(head: str) -> dict[str, Any]:
+def rest_checks(head: str, ready: str = "", draft: bool = False) -> dict[str, Any]:
     """The head's checks as `statusCheckRollup` reads them, from REST: every check run (each rerun too), named by its
     workflow, and each status context's newest state. The check runs come from rest_runs, kept for a head whose runs
-    all finished (#1771); the status contexts are read each time, since anyone can post one at any moment."""
-    nodes = list(rest_runs(head))
+    all finished (#1771) unless the PR is a `draft` or went ready at `ready` with a draft's skip not yet followed by
+    its ready run; the status contexts are read each time, since anyone can post one at any moment."""
+    nodes = list(rest_runs(head, ready, draft))
     combined = rest(f"repos/{{owner}}/{{repo}}/commits/{head}/status?per_page=100")
     for status in combined.get("statuses") or []:
         nodes.append(
@@ -769,16 +770,38 @@ def rest_checks(head: str) -> dict[str, Any]:
     return {"contexts": {"totalCount": total, "nodes": nodes}}
 
 
-def rest_runs(head: str) -> list[dict[str, Any]]:
+def rest_runs(head: str, ready: str = "", draft: bool = False) -> list[dict[str, Any]]:
     """The head's check runs as rest_checks reads them: three paged reads, kept (`kept`) once they are settled
     (read_runs), since a finished head's runs change only by a rerun, which the age bound (KEPT) still sees. An
-    unsettled head (a run queued or in progress, or none yet) is read again each time; a new head is a new key."""
+    unsettled head (a run queued or in progress, or none yet) is read again each time; a new head is a new key. Nor is
+    a draft's head kept, nor one whose draft skip (finished before `ready`, the PR's newest ready) has no run of its
+    workflow and name since: CI skips a draft and runs again on ready on the same head, which a kept read would hide
+    from a waiting land for KEPT seconds (#4335)."""
     runs: list[dict[str, Any]] | None = fresh(("runs", head))
     if runs is None:
         runs, settled = read_runs(head)
-        if settled:
+        if settled and not draft and not awaits_ready(runs, ready):
             kept[("runs", head)] = (time.monotonic(), runs)
     return [dict(run) for run in runs]
+
+
+def awaits_ready(runs: list[dict[str, Any]], ready: str) -> bool:
+    """Whether a run is a draft's skip (SKIPPED, finished before `ready`) with no run of its workflow and name started
+    since: the ready PR's CI has not reached it yet."""
+    if not ready:
+        return False
+
+    def key(run: dict[str, Any]) -> tuple[str, str]:
+        flow = ((run.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}
+        return flow.get("name", ""), run["name"]
+
+    since = {key(run) for run in runs if (run.get("startedAt") or "") >= ready}
+    return any(
+        run.get("conclusion") == "SKIPPED"
+        and (run.get("completedAt") or "") < ready
+        and key(run) not in since
+        for run in runs
+    )
 
 
 def read_runs(head: str) -> tuple[list[dict[str, Any]], bool]:
@@ -889,6 +912,15 @@ def rest_pull(pr: int) -> dict[str, Any]:
         for file in pr_changes(pr)
     ]
     state = "MERGED" if found.get("merged") else found["state"].upper()
+    timeline = rest_timeline(pr, events)
+    ready = max(
+        (
+            node.get("createdAt") or ""
+            for node in timeline.get("nodes") or []
+            if node.get("__typename") == "ReadyForReviewEvent"
+        ),
+        default="",
+    )
     return {
         "id": found["node_id"],
         "number": found["number"],
@@ -922,8 +954,18 @@ def rest_pull(pr: int) -> dict[str, Any]:
         "reviews": {"totalCount": len(reviews), "nodes": reviews},
         "reviewThreads": rest_threads(pr),
         "authored": rest_authored(pr, found.get("commits") or 0),
-        "timelineItems": rest_timeline(pr, events),
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": rest_checks(head["sha"])}}]},
+        "timelineItems": timeline,
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": rest_checks(
+                            head["sha"], ready, bool(found.get("draft"))
+                        )
+                    }
+                }
+            ]
+        },
         "closingIssuesReferences": {"nodes": []},
         **rest_queue(found, events),
     }
@@ -1422,6 +1464,19 @@ def rest_set_issue_field(number: int, field: int, text: str) -> None:
         "--silent",
         data=json.dumps({"issue_field_values": [{"field_id": field, "value": text}]}),
     )
+
+
+def rest_issue_field_value(number: int, name: str) -> str | None:
+    """The text value of issue `number`'s issue field `name`, read over REST (`issue_field_values` on the issue); None
+    when the issue holds no value for it."""
+    found = json.loads(
+        gh("api", "-X", "GET", "-H", FIELDS_VERSION, f"repos/{{owner}}/{{repo}}/issues/{number}")
+    )
+    for value in found.get("issue_field_values") or []:
+        if value.get("issue_field_name") == name:
+            text = value.get("value")
+            return str(text).strip() or None if text is not None else None
+    return None
 
 
 def minimize(comment_id: str) -> None:
@@ -1956,7 +2011,7 @@ def job_log(job: int) -> str:
 
 
 def flaky_issue_ids() -> set[str]:
-    """The test ids of the open issues titled `Flaky: <test id>` (engineering-loop's Flaky tests): the loop's own
+    """The test ids of the open issues titled `Flaky: <test id>`: the loop's own
     record of a test that passed only on a retry."""
     out = gh(
         "issue", "list", "--state", "open", "--search", "Flaky: in:title",

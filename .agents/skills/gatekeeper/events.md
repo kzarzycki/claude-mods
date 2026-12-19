@@ -86,8 +86,8 @@ exits 0, so an event reports a step and is never part of it. A native lead in th
 
 `emit` pushes `refs/loop/<kind>/<branch>` first and, where origin refuses it (a cloud session's proxy takes only
 branches), pushes the same commit as the branch `loop-event/<kind>/<branch>` (a probe from a cloud VM found the bare
-prefix pushes, as `claude/loop-event/` does). The `loop-refs.yml` workflow moves that branch to the `refs/loop/`
-name and deletes it within seconds (#2821), so a host's events and a cloud session's both end as refs. `read`, `wait` and
+prefix pushes, as `claude/loop-event/` does). The `loop-refs.yml` workflow (shipped in this skill; `check setup` warns when a repo lacks it) moves that branch to the `refs/loop/`
+name and deletes it on a 15-minute schedule (#2821, #3712), so a host's events and a cloud session's both end as refs. `read`, `wait` and
 `clear` take both prefixes, and `read` lists them in its one `ls-remote`: each maps to the same
 `refs/loop-remote/<kind>/<branch>` mirror, one event per kind and branch, the later `at` winning where both forms
 exist. The proxy refuses a branch delete too, so only a host's `clear` (run by `land` and `reap`) removes one that the workflow has not moved.

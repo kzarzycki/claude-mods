@@ -1,5 +1,5 @@
-"""denylist.py: the local deny list, one check for every script that posts to GitHub (gatekeeper.py, engineering-loop's
-nightly.py, omnigent_agent.py), so the rule is stated once.
+"""denylist.py: the local deny list, one check for every script that posts to GitHub (gatekeeper.py, the loop's
+nightly run, omnigent_agent.py), so the rule is stated once.
 
 The file the environment variable `LOOP_DENY_LIST` names holds one term per line (a name, a repo slug, a hostname; `#`
 starts a comment). `check(text)` raises `Denied` when a line of `text` names a listed term, ignoring case, at word

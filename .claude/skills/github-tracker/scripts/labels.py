@@ -44,6 +44,7 @@ from _installed import installed
 sys.path.insert(0, str(installed("gatekeeper")))
 from gatekeeper import (  # the label names, defined once
     BUG,
+    CRITICAL_LABEL,
     EPIC,
     HOLD,
     MERGE_LABEL,
@@ -77,6 +78,10 @@ LOOP_LABELS = {
     },
     MERGE_LABEL: ("0e8a16", "The owner's merge approval of a high-risk PR"),
     RISK_LABEL: ("b60205", "Its consequences need the owner at merge"),
+    CRITICAL_LABEL: (
+        "b60205",
+        "Its consequences need a person's merge approval: a major or 0.x-minor bump, or a core change",
+    ),
     QUEUED: (
         "fbca04",
         "land put it in GitHub's merge queue; off once its Landed comment is written or it merged elsewhere",
