@@ -7,8 +7,8 @@ description: Build a throwaway prototype to answer a design question. Use when t
 
 A prototype is throwaway code that answers one question, and the question decides its shape:
 
-- **Does this logic or state model feel right?** → [LOGIC.md](LOGIC.md): one shareable HTML file a non-developer can drive, with free-play buttons and tabbed guided walkthroughs that push the model through cases hard to reason about on paper.
-- **What should this look like?** → [UI.md](UI.md): several radically different variations on one route, switched by a `?variant=` URL param and a floating bottom bar.
+- **Does this logic or state model feel right?** → read [LOGIC.md](LOGIC.md).
+- **What should this look like?** → read [UI.md](UI.md).
 
 The two artifacts share nothing, so settle which question it is from the prompt, the surrounding code, or the user. If it stays ambiguous and the user is not around, pick by the code it serves (a backend module → logic, a page or component → UI) and state that assumption at the top of the prototype.
 

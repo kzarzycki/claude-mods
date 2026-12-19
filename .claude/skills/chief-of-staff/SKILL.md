@@ -482,11 +482,21 @@ buys nothing, but a lead missing from the board is one a successor never finds:
   state, since that is what the file saves; read one only when a lead's notice or the
   owner's question needs it.
 
+## Weekly audit and planning
+
+Spawn a dedicated interactive planning thread with `start --top-level --direct` (Adopted sessions). Keep its brief short: name the target repo(s), the project manager's board path, and this 3-step ritual:
+
+1. **Evidence-first "What's there now" audit.** Before proposing new work, inspect live GitHub PRs, issues, epics, project boards, and the PM's live board. Separate clearly: (a) truly finished and closed, (b) merged to the default branch waiting only on owner/hardware sign-off, and (c) started-but-unfinished or stalled PRs, orphaned claims, unclosed completed epics, and CI/test/board drift.
+2. **Interactive alignment via focused decision cards.** Post one crisp decision per Inbox card (`sys_ask_user_question`, never blocking tools), recommended option first, with clickable links (weekly focus waves, stalled-PR disposition, epic structure, key UX calls). For every repo-level bug or gap uncovered, check whether it reflects a generic cross-project process issue (such as silent test-mode bypasses, unenforced spec lint, or stalled PRs/unclosed epics) and escalate those to the coordinator/shared pack instead of patching one repo locally.
+3. **Ordered-wave plan reviewed before PM dispatch.** Assemble one plan separating standing rules, ordered execution waves (finish started work and stabilize first, then product themes), owner-only actions, and cross-project coordinator handoffs. Wait for explicit owner approval on the final plan, then relay it to the project PM for autonomous execution and to the coordinator for cross-project process improvements.
+
 ## Hygiene scan
 
 `scripts/factory.py` serves the Factory Dashboard, one self-updating page per setup: what needs the owner, every repo's epics and PRs with their stage and sessions, the backlog and what was completed recently. It reads `server`, `board` and the `dashboard.*` keys, and calls no model. Read `references/factory-dashboard.md` when setting it up.
 
-`scripts/hygiene.py` is the nightly scan, run as the account that owns the setup and reading `hygiene.repos`, the registries and the board through the values file. It reports the board when it is over 4 KB (never rewriting it, since the board is the owner's), archives a report older than 14 days that no registry or state file names (a live lead's report is never moved), names a `budget` or `parked` entry past its end date or with none, names each host of Omnigent's host registry whose installed package is behind the pack's latest release, and names a setup file that copies a pack sentence. It ends with the hosts and repos it did not reach, because a skipped one looks the same as a clean one. Read it when setting up or reading the nightly run; its header holds the options.
+`scripts/intake_dispatcher.py` is the stateless, forge-driven GitHub Intake & Event Dispatcher: it queries configured repositories directly from GitHub (never using `leads.registry` as source of truth) for unclaimed `kind:bug` issues, unclaimed `approved:spec` issues (skipping `epic` containers, `needs-owner`, open PRs and active `Session` claims), and open PRs carrying `loop:dequeued` or failing checks whose owning `Session` is idle, stopped or missing. It routes through a swappable Seam 2 runtime port (`status` / `send(..., delivery="queue_on_idle")` / `spawn`) with `(repo, item, state_hash)` cooldown deduplication, `--bootstrap` restart seeding and `--dry-run --json` inspection. Read it when configuring stateless repo intake or auditing dispatch decisions.
+
+`scripts/hygiene.py` is the nightly scan, run as the account that owns the setup and reading `hygiene.repos`, the registries and the board through the values file. It reports the board when it is over 4 KB (never rewriting it, since the board is the owner's), archives a report older than 14 days that no registry or state file names (a live lead's report is never moved), names a `budget` or `parked` entry past its end date or with none, names each host of Omnigent's host registry whose installed package is behind the pack's latest release, names a setup file that copies a pack sentence, and (with `--wip`) reports WIP-hygiene drift per repo (stalled draft PRs, orphaned claimed/started issues with no open PR or active lead, stale or closed `In progress` board items, and open epics whose sub-issues are 100% closed). It ends with the hosts and repos it did not reach, because a skipped one looks the same as a clean one. Read it when setting up or reading the nightly run; its header holds the options.
 
 ## Values file
 
@@ -546,3 +556,11 @@ its own) is the project's instructions'; without them, the bank of the repo you 
   children; Claude can switch them off for a single session
   (`--settings '{"env":{"HINDSIGHT_DISABLE_HOOKS":"1"}}'`), and Codex through Omnigent cannot
   yet.
+
+## Capability contracts and adapters
+
+Portable role capability contracts live in `contracts/cos.role.yaml` and `contracts/pm.role.yaml`,
+declaring allowed control-plane capabilities and hard prohibitions (`os.shell`, `fs.write_code`,
+`forge.merge_pr`, `forge.approve_pr`, `forge.push`, `orchestration.dispatch_worker`,
+`orchestration.dispatch_verifier`). Compile them into target-native enforcement configs with
+`scripts/render_adapter.py --contract <role.yaml> --target <omnigent|claude-code|agy|codex> [--out <dir>]`.

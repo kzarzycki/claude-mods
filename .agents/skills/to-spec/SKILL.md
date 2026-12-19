@@ -40,7 +40,7 @@ Required for a size M or L change, optional below. The decisions made: modules b
 
 ## Testing Decisions
 
-Required for a size M or L change, optional below. What makes a good test here (external behaviour, not implementation details), which modules get tested, and prior art for those tests in the codebase.
+Required for a size M or L change, optional below. What makes a good test here (external behaviour, not implementation details), which modules get tested, and prior art for those tests in the codebase. For high-leverage logic (parsers, serializers, state machines, policy/gate rules, math, sync/idempotency), list the plain-English invariants to cover with property tests, or note why example tests suffice.
 
 ## Acceptance
 

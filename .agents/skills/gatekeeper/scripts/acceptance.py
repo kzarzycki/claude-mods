@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = ["PyYAML==6.0.3"]
 # ///
-"""Acceptance checks (engineering-loop): run one spec's checks from its folder.
+"""Acceptance checks: run one spec's checks from its folder.
 
     uv run scripts/acceptance.py <issue>
     uv run scripts/acceptance.py --all

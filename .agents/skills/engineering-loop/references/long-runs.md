@@ -4,7 +4,7 @@
   once slow every one of them several times over and starve new sessions of the capacity
   to start. So the project's test part runs behind a host-wide slot that every worktree
   shares: the template's `scripts/gate-slot`, or, in a project without it, a lock on a file
-  of the same set, `${XDG_CACHE_HOME:-~/.cache}/engineering-loop/gate.<n>.lock`, around its heavy check (a lock
+  of the same set, `${XDG_CACHE_HOME:-~/.cache}/gatekeeper/gate.<n>.lock`, around its heavy check (a lock
   frees itself however the run exits). The host has `<N>` slots, `gate.1.lock` to `gate.<N>.lock`: `GATE_SLOTS`
   when it is a whole number from 1; else, where `.gatekeeper.yml`'s `checks.cost` states what one run of its heaviest gate costs (`cores`,
   `gb` and optional `reserve_gb`, by default a quarter of the host's total memory, at least
@@ -26,21 +26,28 @@
   own parent or hold two slots. A wrapper that waits in a plain blocking `flock` is woken by the kernel ahead of a
   polling gate, so a project that wants a land to go first takes its slot through `approvals.take_slot` (this repo's
   `tools/gate_slot.py`). Lint stays outside the slot.
-  Beside it runs a short lane, a lock on `${XDG_CACHE_HOME:-~/.cache}/engineering-loop/gate.short.lock`, which
+  Beside it runs a short lane, a lock on `${XDG_CACHE_HOME:-~/.cache}/gatekeeper/gate.short.lock`, which
   a job expected to finish within the policy's `short_seconds` (SKILL.md, Settings; default 120) takes instead of the
   heavy one, so a two-minute job waits only for another short job, never behind a long gate: at most one heavy
   and one short job load a host at once. A short-lane run past `short_seconds` prints one overrun line, so a job
   wrongly declared short shows in its log; `short_seconds: 0` turns the lane off. `mutate.py` measures rather
   than declares (its docstring).
-  The slot limits how many heavy steps run at once; the heavy wrapper limits what each takes. A host turns it on with
-  `heavy_wrapper: <prefix>` in the `host:` block of `~/.agents/loop.local.yml`, a command prefix
-  (`systemd-run --user --scope --quiet --slice=loop-heavy.slice -p CPUQuota=400% -p MemoryMax=6G --`), and every
-  heavy step then runs under it: each gate step of `local-ci` and `land`, the `pre_land` check, `mutate.py`'s
-  test runs, and any command run as `uv run <gatekeeper>/scripts/approvals.py heavy <cmd>` (which also takes a host
-  gate slot and holds it until the command's process group exits). Without the key every step runs as before; a
-  prefix that can't run (its command not on `PATH`, or `<prefix> true` failing) prints one line and runs the step
-  unwrapped, so the gate never fails for it, and a wrapped step carries `LOOP_HEAVY_WRAPPED=1`, so a heavy call under
-  it adds no scope of its own. Limits given on the scope cap each step alone; `systemctl --user set-property
+  A host whose heavy steps are throttled elsewhere replaces the slot with `heavy_wrapper` in the `host:` block of
+  `~/.agents/loop.local.yml`. `heavy_wrapper: none` (a pod or a VM of its own, where the platform caps CPU and memory)
+  runs every heavy step directly, with no slot and no slot folder. A command prefix
+  (`systemd-run --user --scope --quiet --slice=loop-heavy.slice -p CPUQuota=400% -p MemoryMax=6G --`, or the host's
+  own slot runner) runs every heavy step under it in the slot's place: each gate step of `local-ci` and `land`, the
+  `pre_land` check, `mutate.py`'s test runs, and any command run as `uv run <gatekeeper>/scripts/approvals.py heavy
+  <cmd>`, each in a call of its own (a lint step listed in `checks.steps` too), while lint run outside the gate
+  (`lint-changed`, pre-commit) stays unwrapped; the step carries `GATE_SLOTS=off`, so a `gate-slot` inside it takes
+  no slot either. Without the key every step takes the slot as before; a prefix whose
+  command is missing (no executable on `PATH`) prints one line and runs the step unwrapped under the normal host slot settings, so the gate
+  never fails for it: the host slot as without the key, or, under `GATE_SLOTS=off`, neither the wrapper nor a slot.
+  Otherwise the prefix decides and is never run to probe it:
+  its exit is the step's, so a busy wrapper (`flock -n <lock>` while another job holds it) or one that refuses never
+  lets the step run, and one that can't be started at all (an exec error) is refused, the step not run. A prefix
+  that can't be split as a command is refused naming the file. A wrapped step carries `LOOP_HEAVY_WRAPPED=1`, so a heavy call under it adds no scope of
+  its own. Limits given on the scope cap each step alone; `systemctl --user set-property
   loop-heavy.slice CPUQuota=… MemoryMax=…` caps all of them together. A database server's backend runs in the
   server's own cgroup, so wrapping its client caps only the client. The block's other keys (the `orchestration`
   capability, `max_load`, `min_available_mb`, `max_swap_used_mb`, `load_wait_seconds`), which admit or refuse a heavy

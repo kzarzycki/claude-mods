@@ -82,9 +82,11 @@ repos:
         stages: [commit-msg]
       # A push runs the changed tests and the branch's secret scan. Slower proofs stay
       # off the push: a push is reversible.
+      # git exports GIT_DIR and GIT_INDEX_FILE to a linked worktree's hooks; a test that runs `git init` in a
+      # temp dir would then act on this repo, so the tests start without them (#25).
       - id: test:changed
         name: test:changed
-        entry: mise run test:changed
+        entry: sh -c 'unset $(git rev-parse --local-env-vars); exec mise run test:changed'
         language: system
         pass_filenames: false
         always_run: true
@@ -96,19 +98,18 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-push]
-      # The engineering pack's push guards. unset clears the repo-local git variables so a linked worktree never
-      # leaks GIT_DIR or GIT_INDEX_FILE. In a repo with .gatekeeper.yml a missing guard fails the push and names
+      # The gatekeeper's push guards (stdlib Python 3.9+, clearing repo-local git env vars internally). In a repo with .gatekeeper.yml a missing guard fails the push and names
       # agent:sync, since a guard that exits 0 unseen guards nothing (#246); without .gatekeeper.yml it stays quiet.
       - id: push_merge_guard
         name: push_merge_guard
-        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/engineering-hooks/hooks/push_merge_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "push_merge_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
+        entry: bash -c 'f=.agents/skills/gatekeeper/scripts/push_merge_guard.py; [ -f "$f" ] || f=.claude/skills/gatekeeper/scripts/push_merge_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "push_merge_guard found no .agents/skills/gatekeeper/scripts/push_merge_guard.py (or .claude/skills/gatekeeper/scripts/push_merge_guard.py), so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
         language: system
         pass_filenames: false
         always_run: true
         stages: [pre-push]
       - id: hold_guard
         name: hold_guard
-        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/engineering-hooks/hooks/hold_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "hold_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
+        entry: bash -c 'f=.agents/skills/gatekeeper/scripts/hold_guard.py; [ -f "$f" ] || f=.claude/skills/gatekeeper/scripts/hold_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "hold_guard found no .agents/skills/gatekeeper/scripts/hold_guard.py (or .claude/skills/gatekeeper/scripts/hold_guard.py), so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
         language: system
         pass_filenames: false
         always_run: true

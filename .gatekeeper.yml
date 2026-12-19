@@ -13,8 +13,13 @@ checks:
 
 issue_lint:
   # how the gatekeeper holds an issue and its spec to the Issue & Spec Standard: off lints nothing, warn reports each
-  # finding and blocks nothing, enforce refuses to approve or build a spec with an error
-  mode: warn
+  # finding and blocks nothing, enforce refuses to approve or build a spec with an error. Existing repos adopting enforce
+  # can add `since: "YYYY-MM-DD"` (quoted so YAML keeps it a string) to grandfather older issues.
+  mode: enforce
+
+# verifier:
+#   cross_family: required   # hard team gate only; personal best-effort cross-family verification goes in ~/.agents/loop.yml,
+#   see https://github.com/kzarzycki/agent-skills/blob/main/docs/guides/cross-family.md
 
 # practice:
 #   the skill that fills a stage this project changes, one key each, such as
@@ -29,16 +34,27 @@ risk:
     - .agents/loop.yml
     - .gatekeeper.yml
 
-# bot:
-#   renovate:   # deps:renovate's routine group, run on your token: see .agents/loop.md § Approvals
-#     branch: renovate/
-#     paths:
-#       - uv.lock
-#       - package-lock.json
-#       - pyproject.toml
-#       - package.json
-#       - mise.toml
-#       - .github/workflows/*.yml
+bot:
+  # Bot lanes: a bot's PRs land under the paths and verifier mode set here, on your token (see .agents/loop.md § Approvals).
+  pack-bump:   # the pack's own bump PRs, which `apm.lock.yaml` pins to a release tag
+    branch: claude/ready-pack-bump-
+    verifier: tag-pin
+    paths:
+      - apm.yml
+      - apm.lock.yaml
+      - .agents/skills/**
+      - .claude/**
+  renovate:    # deps:renovate's routine group; third-party code, so its PRs keep the cross-family verifier
+    branch: renovate/
+    verifier: required
+    waive: [issue, evidence]
+    paths:
+      - uv.lock
+      - package-lock.json
+      - pyproject.toml
+      - package.json
+      - mise.toml
+      - .github/workflows/*.yml
 
 
 

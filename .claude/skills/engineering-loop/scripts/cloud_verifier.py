@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import hashlib
 import importlib.util
 import io
@@ -525,6 +526,27 @@ def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
 # gatekeeper.py's active_setup_script makes the same choice
 SETUP_SCRIPT = ".agents/scripts/cloud-setup.sh"
 LOOP_YML = ".agents/loop.yml"
+INCUBATING_SCRIPT_RE = re.compile(r"\(incubating\b|\bincubating:", re.IGNORECASE)
+
+
+def is_incubating_script(text: str) -> bool:
+    """True when the script's leading comment header marks it as an uncustomized incubating template."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#!"):
+            continue
+        if not line.startswith("#"):
+            return False
+        if INCUBATING_SCRIPT_RE.search(line):
+            return True
+    return False
+
+
+def script_diff(live: str, wanted: str, from_label: str, to_label: str) -> str:
+    """Unified diff between the live environment's init_script and the base branch's script."""
+    from_lines = [f"{line}\n" for line in live.rstrip("\n").splitlines()]
+    to_lines = [f"{line}\n" for line in wanted.rstrip("\n").splitlines()]
+    return "".join(difflib.unified_diff(from_lines, to_lines, fromfile=from_label, tofile=to_label))
 
 
 def base_ref(base: str | None = None) -> str | None:
@@ -542,10 +564,11 @@ def base_ref(base: str | None = None) -> str | None:
     return None
 
 
-def setup_script(script: str | None, base: str | None = None) -> tuple[str, str]:
+def setup_script(script: str | None, base: str | None = None) -> tuple[str | None, str | None]:
     """The setup script's path and its text on the base branch: --script, else the base's .agents/loop.yml
-    `cloud.setup_script`, else SETUP_SCRIPT. Only a checkout with no base branch at all reads the working file; a
-    script the base lacks is refused, never read from the working tree."""
+    `cloud.setup_script`, else SETUP_SCRIPT. Returns (None, None) when `cloud.setup_script` is explicitly set to
+    null or none (opted out) and no --script flag was given. Only a checkout with no base branch at all reads the
+    working file; a script the base lacks is refused, never read from the working tree."""
     ref = base_ref(base)
 
     def blob(path: str) -> str | None:
@@ -562,8 +585,11 @@ def setup_script(script: str | None, base: str | None = None) -> tuple[str, str]
         except config_module.ConfigError as e:
             raise Refused(str(e)) from None
         cloud = data.get("cloud") if isinstance(data, dict) else None
-        named = cloud.get("setup_script") if isinstance(cloud, dict) else None
-        script = named.strip() if isinstance(named, str) and named.strip() else None
+        if isinstance(cloud, dict) and "setup_script" in cloud:
+            named = cloud["setup_script"]
+            if named is None or (isinstance(named, str) and named.strip().lower() == "none"):
+                return None, None
+            script = named.strip() if isinstance(named, str) and named.strip() else None
     path = script or SETUP_SCRIPT
     if (text := blob(path)) is not None:
         return path, text
@@ -576,43 +602,82 @@ def same_script(a: str, b: str) -> bool:
     return a.rstrip("\n") == b.rstrip("\n")
 
 
-def env_sync(env: str | None, script: str | None, apply: bool, base: str | None = None) -> int:
-    """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied), 1 stale
-    (or an apply that did not read back), the Refused of a missing environment, login or script is exit 2.
+def env_sync(
+    env: str | None,
+    script: str | None,
+    apply: bool,
+    base: str | None = None,
+    diff: bool = False,
+    force: bool = False,
+) -> int:
+    """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied, or opted
+    out via `cloud.setup_script: null|none`), 1 stale (or an apply that did not read back), the Refused of a missing
+    environment, login, script or guarded apply is exit 2.
 
     The base is `base`, else origin's HEAD, origin/main or main (the working file only in a checkout with none of
     them). The script is `script`, else the base's .agents/loop.yml `cloud.setup_script`, else SETUP_SCRIPT; one the
-    base lacks is refused. `apply` posts the base's file as `init_script` with
-    every other config key as it was (as `store` does), reads it back and confirms. `land` runs this after a
-    landing whose diff touches the script and never fails the landing on it. Only trailing newlines are ignored."""
+    base lacks is refused. Without `--apply`, a stale environment prints a unified diff before the summary line (and
+    `--diff` requests the same dry-run diff explicitly, refused with `--apply`). An uncustomized incubating template
+    script prints the diff without suggesting `--apply`, and `--apply` refuses it unless `--force` is passed. `apply`
+    posts the base's file as `init_script` with every other config key as it was (as `store` does), reads it back and
+    confirms. `land` runs this after a landing whose diff touches the script and never fails the landing on it. Only
+    trailing newlines are ignored."""
+    if diff and apply:
+        raise Refused("--diff and --apply cannot be used together")
     path, wanted = setup_script(script, base)
+    if path is None or wanted is None:
+        if apply:
+            raise Refused(
+                f"cloud.setup_script is disabled in {LOOP_YML}; pass --script to override"
+            )
+        print(f"skipped: cloud.setup_script is disabled in {LOOP_YML}")
+        return 0
     env = env or configured_environment()
     headers = claude_headers()
     url = f"{environments_client().base()}/v1/environment_providers/{env}"
     current = post_json(url, None, headers)
     config = current["config"]
-    if same_script(config.get("init_script") or "", wanted):
+    live = config.get("init_script") or ""
+    if same_script(live, wanted):
         print(f"in sync: {current['name']} ({env}) runs {path} as the base branch has it")
         return 0
-    command = shlex.join(
-        [
-            "python3",
-            str(Path(__file__).resolve()),
-            "env-sync",
-            "--env",
-            env,
-            "--script",
-            path,
-            *(["--base", base] if base else []),
-            "--apply",
-        ]
-    )
+    incubating = is_incubating_script(wanted)
     if not apply:
+        ref_label = base_ref(base) or "working-tree"
+        rendered = script_diff(
+            live, wanted, f"live:{current['name']} ({env})", f"{ref_label}:{path}"
+        )
+        if rendered:
+            print(rendered, end="" if rendered.endswith("\n") else "\n")
+        if incubating:
+            print(
+                f"environment setup differs: {current['name']} ({env}) runs another {path} than the base branch's,"
+                f" and {path} is marked incubating; not suggesting --apply"
+                f" (customize {path} or set cloud.setup_script: null in {LOOP_YML} to opt out)"
+            )
+            return 1
+        command = shlex.join(
+            [
+                "python3",
+                str(Path(__file__).resolve()),
+                "env-sync",
+                "--env",
+                env,
+                "--script",
+                path,
+                *(["--base", base] if base else []),
+                "--apply",
+            ]
+        )
         print(
             f"environment setup is stale: {current['name']} ({env}) runs another {path} than the base branch's;"
             f" apply it with: {command}"
         )
         return 1
+    if incubating and not force:
+        raise Refused(
+            f"{path} is marked incubating; customize it first or pass --force to overwrite {current['name']} ({env})"
+        )
     post_json(
         url,
         {
@@ -1693,10 +1758,13 @@ def thread_checkout(rpc: Rpc, thread: str, env: str, pr: int, repo: str, sha: st
     run = shlex.quote(f"{{ {script}; }} >{log} 2>&1; echo $? >{own}.tmp && mv {own}.tmp {done}")
     # an earlier attempt is stopped first, and only while its pid still runs a checkout of this PR: a finished one's
     # pid may since belong to another process. If it won't stop, this one doesn't start, so two never write at once.
+    # It has stopped once no process of its group, or the pid itself, is left but a zombie: `kill -0` counts a zombie,
+    # and a VM whose PID 1 never reaps orphans (a claude-cloud VM's) keeps one for good (#4204).
     stop = (
         f'p=$(cat {pid} 2>/dev/null); if test -n "$p" && ps -o args= -p "$p" 2>/dev/null | grep -q "\\.{d}\\.checkout\\."; '
         f'then kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; i=0; '
-        f'while kill -0 -- -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; do i=$((i+1)); '
+        f"while ps -A -o pgid= -o pid= -o stat= 2>/dev/null | "
+        f"awk -v p=\"$p\" '($1==p||$2==p)&&$3!~/^Z/{{f=1}}END{{exit !f}}'; do i=$((i+1)); "
         f'test $i -gt {int(CHECKOUT_STOP * 10)} && {{ echo "an earlier checkout (pid $p) did not stop"; exit 1; }}; '
         f"sleep 0.1; done; fi; "
     )
@@ -2136,7 +2204,17 @@ def command(argv: list[str] | None) -> int:
         help="the base branch's ref to read the script from; default: origin's HEAD, else origin/main",
     )
     y.add_argument(
+        "--diff",
+        action="store_true",
+        help="print the unified diff between live and base scripts without applying (default without --apply)",
+    )
+    y.add_argument(
         "--apply", action="store_true", help="post the base branch's file, then read it back"
+    )
+    y.add_argument(
+        "--force",
+        action="store_true",
+        help="allow --apply even when the base branch's script is marked incubating",
     )
     v = sub.add_parser(
         "verify", help="run a Codex or Claude verifier pass on the PR and post its report (VM)"
@@ -2195,7 +2273,14 @@ def command(argv: list[str] | None) -> int:
         if args.command == "seed":
             return seed(args.env, args.min_days, args.host_min_days, args.host_refresh_days)
         if args.command == "env-sync":
-            return env_sync(args.env, args.script, args.apply, args.base)
+            return env_sync(
+                args.env,
+                args.script,
+                args.apply,
+                args.base,
+                diff=args.diff,
+                force=args.force,
+            )
         if args.command == "thread-exec":
             code, said = thread_exec(
                 Rpc(host_token()),

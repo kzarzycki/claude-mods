@@ -254,6 +254,8 @@ _REMOVED_GROUPS = {
     ".".join(n.split(".")[:i]) for n in REMOVED for i in range(1, n.count(".") + 1)
 } - _GROUPS
 _MANAGER_FIELDS = {"scope": "strs", "registry": "str", "board": "str"}
+_MANAGER_OPTIONAL = {"session": "str"}
+_MANAGER_ALL = {**_MANAGER_FIELDS, **_MANAGER_OPTIONAL}
 
 
 class _Loader(yaml.SafeLoader):
@@ -323,17 +325,20 @@ def _check_key(key: Key, v: Any, errors: list[tuple[str, str]]) -> None:
                 bad(at, "a mapping with scope, registry and board")
                 continue
             for f in m:
-                if f not in _MANAGER_FIELDS:
+                if f not in _MANAGER_ALL:
                     errors.append(
                         (
                             f"{at}.{f}",
-                            f"{at}.{f}: unknown key; a manager has {', '.join(_MANAGER_FIELDS)}",
+                            f"{at}.{f}: unknown key; a manager has {', '.join(_MANAGER_ALL)}",
                         )
                     )
             for f, kind in _MANAGER_FIELDS.items():
                 if f not in m:
                     errors.append((f"{at}.{f}", f"{at}.{f}: missing"))
                 elif (why := _check_kind(kind, m[f])) is not None:
+                    bad(f"{at}.{f}", why)
+            for f, kind in _MANAGER_OPTIONAL.items():
+                if f in m and (why := _check_kind(kind, m[f])) is not None:
                     bad(f"{at}.{f}", why)
         return
     if (why := _check_kind(key.kind, v)) is not None:

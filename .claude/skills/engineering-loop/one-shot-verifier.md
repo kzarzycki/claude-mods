@@ -26,7 +26,7 @@ are cited in the bundle. Cap shell output (`| head -200`). Mutation checks stay 
 one at a time, and `mutate.py` runs them.
 
 Checklist: try the edge inputs (empty, missing, malformed, duplicate, oversized) of any parser or settings loader the change
-touches; that is where earlier passes' misses cluster.
+touches; that is where earlier passes' misses cluster. Flag any `#if DEBUG`, test-flag, or `inMemory` branch in production code bypassing an acceptance-critical seam (auth, secret storage, entitlements, persistence) as P1 unless another automated test covers the real un-bypassed path under the shipped signing/entitlement profile.
 
 Report only what the change introduced, with provable impact, citing the AGENTS.md rule each finding breaks. Priority: P0 (blocks
 release), P1 (a major, as verifier.md's Major defines it, with its `breaks`, `path` and, from pass 2, `origin` lines), P2 (normal), P3 (low). Answer with one JSON block:

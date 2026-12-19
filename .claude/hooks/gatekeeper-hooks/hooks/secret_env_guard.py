@@ -36,15 +36,23 @@ import textwrap
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from heavy_run_guard import (
-    HEREDOC,
-    SEPARATORS,
-    SHELL_DEPTH,
-    SHELLS,
-    drop_heredocs,
-    shell_string,
-    strip_leading,
-)
+try:
+    from heavy_run_guard import (
+        HEREDOC,
+        SEPARATORS,
+        SHELL_DEPTH,
+        SHELLS,
+        drop_heredocs,
+        shell_string,
+        strip_leading,
+    )
+except (
+    ImportError
+) as missing:  # the shell parser is the gatekeeper skill's: fail open without it, saying so
+    if __name__ != "__main__":
+        raise
+    print(missing, file=sys.stderr)
+    sys.exit(0)
 
 # a name holds a secret when one of its `_`-parts is, or ends in, one of these words (so GH_TOKEN,
 # GITHUBTOKEN, CODEX_AUTH_JSON and AWS_SECRET_ACCESS_KEY do; TOKENIZER, AUTHOR and SSH_AUTH_SOCK do not)
