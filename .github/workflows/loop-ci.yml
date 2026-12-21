@@ -19,7 +19,8 @@ concurrency:
 
 jobs:
   # A PR or a push is narrowed when .gatekeeper.yml names a `checks.affected` command: the
-  # `affected` job then runs in place of the parts loop-checks.yml plans. The nightly and a queue entry keep the full parts.
+  # `affected` job then runs beside the parts loop-checks.yml plans
+  # (which keep every non-test part and run test:affected in place of the unit tests). The nightly and a queue entry keep the full parts.
   narrowed:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
@@ -42,7 +43,7 @@ jobs:
           MISE_TASK_RUN_AUTO_INSTALL: "false"
         run: mise run ci:narrowed
 
-  # The narrowed run, in place of the parts: the tests this change affects plus the project's cheap
+  # The narrowed run, beside the plan's parts (which also run test:affected, so these tests run twice until the owner decides): the tests this change affects plus the project's cheap
   # whole-repo checks. affected-tests runs the full `mise run check` itself for a base git can't resolve
   # (the all-zeros SHA of a new branch) and when .gatekeeper.yml has no `checks.affected`.
   affected:

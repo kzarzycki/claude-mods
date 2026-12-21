@@ -5,7 +5,39 @@
 # reads as another type (`no`, `on`, `1.10`).
 
 spec:
+<<<<<<< before updating
   auto: true
+=======
+  # specs approved by policy, with no owner record; any other waits for the owner
+  auto:
+    - bug
+    - follow-up
+    - sub-issue
+    # a spec labelled spec:paths whose PR stays inside these globs: docs and tests only. The matcher's `*` also crosses
+    # `/`, so a file-name glob such as `test_*.py` would approve production code under `test_service/`: tests are
+    # named by directory.
+    - paths:
+        - docs/**
+        - "*.md"
+        - tests/**
+        - test/**
+        - "*/tests/**"
+        - "*/test/**"
+        - "*.test.[jt]s"
+        - "*.test.[jt]sx"
+        - "*.spec.[jt]s"
+        - "*.spec.[jt]sx"
+
+loop:
+  # the default (or integration) branch keeps the full loop: a trail on every PR, and at most `cap` verifier rounds
+  required: true
+  cap: 3
+
+targets:
+  # a team's long-lived project branch: people merge their own PRs, and the loop does not hold them
+  "project/*":
+    loop: {required: false, spec_required: false}
+>>>>>>> after updating
 
 checks:
   # the merge check `local-ci` runs on a clean checkout of the head
@@ -13,32 +45,66 @@ checks:
 
 issue_lint:
   # how the gatekeeper holds an issue and its spec to the Issue & Spec Standard: off lints nothing, warn reports each
-  # finding and blocks nothing, enforce refuses to approve or build a spec with an error
-  mode: warn
+  # finding and blocks nothing, enforce refuses to approve or build a spec with an error. Existing repos adopting enforce
+  # can add `since: "YYYY-MM-DD"` (quoted so YAML keeps it a string) to grandfather older issues.
+  mode: enforce
+
+# verifier:
+#   cross_family: required   # hard team gate only; personal best-effort cross-family verification goes in ~/.agents/loop.yml,
+#   see https://github.com/kzarzycki/agent-skills/blob/main/docs/guides/cross-family.md
 
 # practice:
 #   the skill that fills a stage this project changes, one key each, such as
 #   spec: brainstorming; a stage left out runs its default
 
+levels:
+  # a person approves a high-risk spec, then the PR merges on its gates; critical (the defaults) asks a person's go on the head
+  high: {spec: approval, merge: gates}
+
 risk:
   verifier: true
+<<<<<<< before updating
+=======
+  # high: the project's own risk paths, which a person approves the spec for. Add its paths here; the pack pins
+  # (apm.yml, apm.lock.yaml) are in neither list, so a pin change outside a lane is an ordinary change.
+>>>>>>> after updating
   paths:
-    - .github/**
     - CODEOWNERS
+<<<<<<< before updating
     - .agents/loop.md
     - .agents/loop.yml
     - .gatekeeper.yml
+=======
+  # critical: a PR touching one also needs a person's go on its head. A `risk:critical` label (Renovate's core and
+  # security-sensitive tiers, renovate.json) rates a PR critical as well, but only on a pack that holds agent-skills#4674
+  # (the gatekeeper then reads the label); an older pack checks the paths alone.
+  critical_paths:
+    - .github/**
+    - .gatekeeper.yml
+    - .agents/loop.*
+>>>>>>> after updating
 
-# bot:
-#   renovate:   # deps:renovate's routine group, run on your token: see .agents/loop.md § Approvals
-#     branch: renovate/
-#     paths:
-#       - uv.lock
-#       - package-lock.json
-#       - pyproject.toml
-#       - package.json
-#       - mise.toml
-#       - .github/workflows/*.yml
+bot:
+  # Bot lanes: a bot's PRs land under the paths and verifier mode set here, on your token (see .agents/loop.md § Approvals).
+  pack-bump:   # the pack's own bump PRs, which `apm.lock.yaml` pins to a release tag; the verifier reviews each
+    branch: claude/ready-pack-bump-
+    verifier: required
+    paths:
+      - apm.yml
+      - apm.lock.yaml
+      - .agents/skills/**
+      - .claude/**
+  renovate:    # deps:renovate's routine group; third-party code, so its PRs keep the cross-family verifier
+    branch: renovate/
+    verifier: required
+    waive: [issue, evidence]
+    paths:
+      - uv.lock
+      - package-lock.json
+      - pyproject.toml
+      - package.json
+      - mise.toml
+      - .github/workflows/*.yml
 
 
 
