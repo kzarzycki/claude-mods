@@ -361,7 +361,7 @@ try {
     for (const guard of ["", "if (true) ", "if (false) ", "if (false) 0; else "])
       for (const gap of [" ", "\n", " /* a */ ", "/* a\nb */", " // a\n", " /* a */ /* b\n */ "])
         for (const value of ["", "ran.push(1)", "(ran.push(1), 'v')", "[ran.push(1)].length", "`${ran.push(1)}`", "/a/.test('a')", "-1"])
-          for (const end of ["; ran.push(2); return ran.length", "\nran.push(2); return 'end' + ran.length", "\nelse ran.push(3); return ran.length"])
+          for (const end of ["; ran.push(2); return ran.length", "\nran.push(2); return 'end' + ran.length", "\nelse ran.push(3); return ran.length", "; else ran.push(3); return ran.length"])
             layouts.push(`${start}${guard}return${gap}${value}${end}`, `${start}{ ${guard}return${gap}${value} } return 'after' + ran.length`);
   for (const code of new Set(layouts)) {
     const ran: number[] = [];
