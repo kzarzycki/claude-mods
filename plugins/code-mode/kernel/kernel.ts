@@ -399,8 +399,9 @@ g.judge = (question: object, state: unknown) => host("judge", { question, state 
 // What a script does through the globals above, Claude Code checks and shows; what it does with Bun's or
 // Node's own file, process and network calls, it can't. So those fail, naming the global to use, unless
 // the directAccess option is on.
-// ponytail: stops the habit, not code written to get around it (globalThis.Bun, process.getBuiltinModule) nor a library or local file that loads node:fs itself: Bun has no working hook
-// for a built-in module. Upgrade path: an operating system sandbox around the kernel.
+// ponytail: stops the habit, not code written to get around it (globalThis.Bun, process.getBuiltinModule),
+// nor a library or local file that loads node:fs itself: Bun has no working hook for a built-in module.
+// Upgrade path: an operating system sandbox around the kernel.
 
 const FILES = "file(path) to read, write and edit to change", PROCESSES = "$`…`", NETWORK = "tools.WebFetch, or curl in $`…`";
 const byName = (groups: [use: string, names: string][]) => new Map(groups.flatMap(([use, names]) => names.split(" ").map(n => [n, use] as const)));
