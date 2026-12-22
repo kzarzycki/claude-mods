@@ -471,13 +471,16 @@ try {
 
   mkdirSync(join(dir, "own")); // a new folder: Bun remembers the files of one it has already looked in
   writeFileSync(join(dir, "own", "local.mjs"), "export const seven = 7");
-  writeFileSync(join(dir, "own", "note.txt"), "a note");
+  writeFileSync(join(dir, "own", "note.json"), "{}"); // JSON, unless the import says text
   const still = await run([
-    "import { createHash } from 'node:crypto'", "import { seven } from './own/local.mjs'", "const note = (await import('./own/' + 'note.txt', { with: { type: 'text' } })).default", "const said = `import('fs'); require('net'); Bun.write`",
+    "import { createHash } from 'node:crypto'", "import { seven } from './own/local.mjs'", "const note = (await import('./own/' + 'note.json', { with: { type: 'text' } })).default", "const said = `import('fs'); require('net'); Bun.write`",
     "const own = { Bun: { write: () => 'mine' }, fetch: () => 'mine' }",
     "[createHash('md5').update('a').digest('hex').slice(0, 4), seven, note, said, own.Bun.write(), own.fetch(), new Bun.Glob('*.ts').match('a.ts'), Bun.YAML.parse('a: 1').a, typeof Bun.hash('a')].join(' ')",
   ].join("\n"));
-  check("modules that only compute, a local module and the names in a string still work", still.value === "0cc1 7 a note import('fs'); require('net'); Bun.write mine mine true 1 bigint", still);
+  check("modules that only compute, a local module and the names in a string still work", still.value === "0cc1 7 {} import('fs'); require('net'); Bun.write mine mine true 1 bigint", still);
+
+  const nearby = await post("/run", { code: "require('./local.mjs').seven", cwd: join(dir, "own") });
+  check("require finds a file in its script's folder", nearby.value === "7", nearby);
 
   const sock4 = join(tmpdir(), `code-mode-check-${process.pid}-direct.sock`);
   const k4 = await kernel(sock4, join(dir, "direct.ran"), "direct");
