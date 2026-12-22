@@ -485,9 +485,15 @@ function hideReturns(code: string): string {
 const REAL = `${MARK}_require`;
 const requires = new Bun.Transpiler({ loader: "js", deadCodeElimination: false, define: { require: REAL } });
 /** The modules a script names. The scan also reports calls of a script's own `require` (a parameter, a function),
- *  so it reads the script printed with those under another name: only the real one is renamed by `define`. */
-const modulesIn = (source: string) =>
-  printer.scanImports(requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require")).map(i => i.path);
+ *  so for those it reads the script printed with them under another name: only the real one is renamed by `define`.
+ *  Imports are read as written, since printing joins `'node:' + 'fs'`, which is refused when it runs. */
+const modulesIn = (source: string) => {
+  const printed = requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require");
+  return [
+    ...printer.scanImports(source).filter(i => i.kind !== "require-call"),
+    ...printer.scanImports(printed).filter(i => i.kind === "require-call"),
+  ].map(i => i.path);
+};
 const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
 
 const parseErrors = (err: any): any[] => err?.errors ?? [err];
