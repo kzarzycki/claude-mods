@@ -430,6 +430,18 @@ try {
   const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
   check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
 
+  for (const at of ["", "mods/"]) writeFileSync(join(dir, `${at}local.cjs`), `module.exports = '${at}local'`);
+  const message = (then: string) => `await new Promise(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); ${then}; done() }; port2.postMessage(1) });`;
+  await run("function fromHere() { return require('./local.cjs') }"); // no await, so its function isn't async
+  // Another script starts in another folder while the first one waits.
+  const holds = await post("/run", { code: `const seen = [require('./local.cjs')]; await agent('wait'); seen.push(require('./local.cjs')); ${message("seen.push(require('./local.cjs')); require = () => 'mine'")} seen.push(require()); seen.join()`, cwd: dir });
+  const other = await post("/run", { code: "const theirs = fromHere(); await agent('wait'); [theirs, require('./local.cjs')].join()", cwd: join(dir, "mods") });
+  const fromOwn = await post("/resume", { callId: holds.callId, ok: true, value: "", cell: holds.cell });
+  const beside = await post("/resume", { callId: other.callId, ok: true, value: "", cell: other.cell });
+  const next = await run("require('./local.cjs')");
+  check("require loads from the script's own folder, late and in a message callback", fromOwn.value === "local,local,local,mine", { holds, fromOwn });
+  check("a script's own require is not another script's", beside.value === "local,mods/local" && next.value === "local", { other, beside, next });
+
   // Two scripts at once share one scope, and each one's events reach only its own caller.
   const a1 = await post("/run", { code: "const sharedA = 'from-a'\nconst gotA = await agent('wait')\ngotA + ' ' + fromB", cwd: dir });
   const b1 = await run("const fromB = sharedA + '-seen-by-b'\nawait $`echo b-ran`.text() + fromB");
@@ -528,6 +540,8 @@ try {
   for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "require(`./${require('fs').x}`)", "f(require('path'), require('fs'))", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
   const url = await run("require('fs' in {} ? 'path' : 'url').URL === URL");
   check("a computed name isn't refused for a part of it", url.value === "true", url);
+  const late = await run("const unused = () => import(`node:${'fs'}`); let got = 'loaded'; try { await import('node:' + 'fs') } catch { got = 'fallback' } got");
+  check("a computed import is refused only when it runs, so a script can catch it", late.value === "fallback", late);
   const started = await run("typeof started");
   check("a script that names a refused module never starts", started.value === "undefined", started);
 

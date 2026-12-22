@@ -510,9 +510,15 @@ function hideReturns(code: string): string {
 const REAL = `${MARK}_require`;
 const requires = new Bun.Transpiler({ loader: "js", deadCodeElimination: false, define: { require: REAL } });
 /** The modules a script names. The scan also reports calls of a script's own `require` (a parameter, a function),
- *  so it reads the script printed with those under another name: only the real one is renamed by `define`. */
-const modulesIn = (source: string) =>
-  printer.scanImports(requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require")).map(i => i.path);
+ *  so for those it reads the script printed with them under another name: only the real one is renamed by `define`.
+ *  Imports are read as written, since printing joins `'node:' + 'fs'`, which is refused when it runs. */
+const modulesIn = (source: string) => {
+  const printed = requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require");
+  return [
+    ...printer.scanImports(source).filter(i => i.kind !== "require-call"),
+    ...printer.scanImports(printed).filter(i => i.kind === "require-call"),
+  ].map(i => i.path);
+};
 const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
 
 const parseErrors = (err: any): any[] => err?.errors ?? [err];
@@ -587,7 +593,9 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
   const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
-  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
+  // `require` is a parameter of the script's function, so its callbacks and late calls keep it when another script starts.
+  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END)
+    .replace(/^(\((?:async )?\()\) => \{$/m, "$1require) => {");
   // Before the script starts, so nothing is left half done.
   modulesIn(source).forEach(refuseModule);
   return async () => {
@@ -601,7 +609,7 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
       file.importModuleDynamically = async (id: string, _script: unknown, how = {}) => (refuseModule(id), load(id, { with: how }));
     }
     const run = runInThisContext(body.replace(/\(\);\s*$/, ""), file);
-    const out = await (typeof run === "function" ? run() : run);
+    const out = await (typeof run === "function" ? run(g.require) : run);
     return value !== undefined && out !== null && typeof out === "object" && Object.hasOwn(out, OUT) ? (silent ? undefined : out[OUT]) : out;
   };
 }
