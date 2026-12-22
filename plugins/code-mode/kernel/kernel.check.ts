@@ -145,8 +145,8 @@ try {
   const ur = unread.status === "done" ? JSON.parse(unread.value) : {};
   check("a saved $ output that can't be read back keeps the preview, truncated, not whole, with a note", ur.out === "preview of it" && ur.t === true && ur.w === false && String(ur.note).includes("could not be read back"), unread);
 
-  const quiet = await run("JSON.stringify(await $`echo QUIETOK`.text())");
-  check("a silent success stays an empty stdout, not Bash's status message", quiet.value === '""', quiet);
+  const silentOk = await run("JSON.stringify(await $`echo QUIETOK`.text())");
+  check("a silent success stays an empty stdout, not Bash's status message", silentOk.value === '""', silentOk);
 
   const em = await run("await $`echo EMPTYSTDOUT`.text()");
   check("an empty stdout falls back to the result text", em.value === "from text", em);
