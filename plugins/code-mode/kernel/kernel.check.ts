@@ -477,7 +477,16 @@ try {
     [`const load = 'node:' + 'fs'; require(load).writeFileSync('${out}', 'x')`, "node:fs", "file(path)"],
     ["const which = 'fs'; await import(`node:${which}`)", "node:fs", "file(path)"],
     [`require('child_process').execSync('touch ${out}')`, "child_process", "$`"],
-    [`import { spawnSync } from 'bun'\nspawnSync(['touch', '${out}'])`, "bun", "the global Bun"],
+    [`import { spawnSync } from 'bun'\nspawnSync(['touch', '${out}'])`, "bun", "$`…` for commands, file(path)"],
+    [`const { write: put } = require('bun'); await put('${out}', 'x')`, "bun", "$`…` for commands, file(path)"],
+    [`globalThis.started = 1; require('node:fs').writeFileSync('${out}', 'x')`, "node:fs", "file(path)"],
+    [`import { execSync } from 'node:child_process'\nexecSync('touch ${out}')`, "node:child_process", "$`"],
+    [`(await import('child_process')).execSync('touch ${out}')`, "child_process", "$`"],
+    [`((require) => require('path'))(x => x); require('fs').writeFileSync('${out}', 'x')`, "fs", "file(path)"],
+    ["await import('node:http')", "node:http", "tools.WebFetch"],
+    [`await Bun.spawn(['touch', '${out}']).exited`, "Bun.spawn", "$`"],
+    [`await new Bun.Image(Buffer.from('')).png().write('${out}')`, "Bun.Image", "file(path)"],
+    ["await Bun.connect({ hostname: 'localhost', port: 1, socket: {} })", "Bun.connect", "tools.WebFetch"],
     [`await Bun.write('${out}', 'x')`, "Bun.write", "file(path)"],
     [`const { spawnSync: sp } = Bun; sp(['touch', '${out}'])`, "Bun.spawnSync", "$`"],
     [`await Bun.$\`touch ${out}\``, "Bun.$", "$`"],
@@ -488,9 +497,11 @@ try {
   const kept = [];
   for (const [code, names, use] of refused) {
     const r = await run(code);
-    if (r.status !== "error" || !r.error.includes(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || r.error.includes("kernel.ts") || existsSync(out)) kept.push({ code, r });
+    if (r.status !== "error" || !r.error.startsWith(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || r.error.includes("kernel.ts") || existsSync(out)) kept.push({ code, r });
   }
   check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
+  const started = await run("typeof started");
+  check("a script that names a refused module never starts", started.value === "undefined", started);
 
   mkdirSync(join(dir, "own")); // a new folder: Bun remembers the files of one it has already looked in
   writeFileSync(join(dir, "own", "local.mjs"), "export const seven = 7");
@@ -504,6 +515,8 @@ try {
 
   const nearby = await post("/run", { code: "require('./local.mjs').seven", cwd: join(dir, "own") });
   check("require finds a file in its script's folder", nearby.value === "7", nearby);
+  const whole = await run("const stub = (require) => require('fs')\n[stub(x => x + '!'), require.resolve('./own/local.mjs').endsWith('/own/local.mjs'), '.js' in require.extensions].join()");
+  check("require keeps its properties, and a script's own `require` isn't refused", whole.value === "fs!,true,true", whole);
 
   const sock4 = join(tmpdir(), `code-mode-check-${process.pid}-direct.sock`);
   const k4 = await kernel(sock4, join(dir, "direct.ran"), "direct");

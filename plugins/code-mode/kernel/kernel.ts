@@ -410,16 +410,16 @@ const MODULES = byName([
   [PROCESSES, "child_process cluster worker_threads inspector inspector/promises bun:ffi"],
   [NETWORK, "net tls dgram dns dns/promises http https http2 undici ws"],
   ["require, which every script has", "module"],
-  ["the global Bun", "bun"],
+  [`${PROCESSES} for commands, file(path) and write for files, ${NETWORK} for the network, and the global Bun for the rest`, "bun"],
 ]);
 const BUN = byName([
-  [FILES, "file write mmap build Archive FileSystemRouter openInEditor"],
+  [FILES, "file write mmap build Archive Image FileSystemRouter openInEditor"],
   [PROCESSES, "$ spawn spawnSync Terminal WebView cron FFI secrets"],
   [NETWORK, "fetch connect listen serve udpSocket dns sql SQL postgres redis RedisClient s3 S3Client"],
 ]);
 function refusal(what: string, use: string): Error {
   const e = new Error(`${what} is off in scripts, since Claude Code can't check or show what it does. Use ${use}.`);
-  e.stack = String(e); // the lines below it would only name this kernel's own code
+  e.stack = e.message; // the stack would only name this kernel's own code
   return e;
 }
 
@@ -431,7 +431,7 @@ function refuseModule(id: unknown): void {
 /** Scripts are not modules, so require() is given them, resolving from the working directory. */
 function requireFrom(cwd: string) {
   const load = createRequire(join(cwd, "noop.js"));
-  return Object.assign((id: string) => (refuseModule(id), load(id)), { resolve: load.resolve, cache: load.cache });
+  return new Proxy(load, { apply: (_, __, [id]) => (refuseModule(id), load(id)) });
 }
 g.require = requireFrom(process.cwd()); // re-rooted at each script's cwd
 
@@ -557,7 +557,10 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
   const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
-  for (const { path } of printer.scanImports(source)) refuseModule(path); // before the script starts, so nothing is left half done
+  // Before the script starts, so nothing is left half done. The scan also reports a call of the script's own
+  // `require` (a parameter, say), so where the word stands for more than a call, require() refuses it when it runs.
+  const ownRequire = /\brequire\b(?!\s*[(.])/.test(source);
+  for (const { path, kind } of printer.scanImports(source)) if (kind !== "require-call" || !ownRequire) refuseModule(path);
   return async () => {
     for (const n of fresh) g[n] = undefined;
     // Run as a file in the script's folder, which is where its relative imports resolve from. The code is a
