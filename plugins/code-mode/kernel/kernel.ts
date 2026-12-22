@@ -435,11 +435,12 @@ function requireFrom(cwd: string) {
   const load = createRequire(join(cwd, "noop.js"));
   return new Proxy(load, { apply: (_, __, [id]) => (refuseModule(id), load(id)) });
 }
-const idle = requireFrom(process.cwd());
+/** The script that started last: some callbacks (a message port's) run outside any script, and use its `require`. */
+let latest: { require: unknown } = { require: requireFrom(process.cwd()) };
 Object.defineProperty(g, "require", {
   enumerable: true,
-  get: () => (current.getStore() ?? { require: idle }).require,
-  set(v) { const c = current.getStore(); if (c) c.require = v; },
+  get: () => (current.getStore() ?? latest).require,
+  set(v) { (current.getStore() ?? latest).require = v; },
 });
 
 if (!direct) {
@@ -638,6 +639,7 @@ function start(code: string, cwd: string): Cell {
   // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
   c.require = requireFrom(cwd);
+  latest = c;
   current.run(c, async () => {
     try {
       const value = await settle(await compile(code, cwd)());

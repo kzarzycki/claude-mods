@@ -403,8 +403,12 @@ try {
 
   mkdirSync(join(dir, "mods"), { recursive: true });
   writeFileSync(join(dir, "mods/near.mjs"), "export default 'near'; export const far = 'far'");
+  writeFileSync(join(dir, "mods/near.cjs"), "module.exports = 'near'");
   const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
   check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
+
+  const port = await post("/run", { code: "await new Promise(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); done(require('./near.cjs')) }; port2.postMessage(1) })", cwd: join(dir, "mods") });
+  check("require in a message callback loads from the script's folder", port.value === "near", port);
 
   // Another script starts in another folder while the first one waits.
   for (const at of ["", "mods/"]) writeFileSync(join(dir, `${at}local.cjs`), `module.exports = '${at}local'`);
