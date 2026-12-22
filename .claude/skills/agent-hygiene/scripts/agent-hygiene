@@ -21,6 +21,11 @@ Steps, each skipped when in use:
                 `omnigent/terminals/program_status.py` wrappers whose --bridge-dir no longer exists get SIGTERM, then SIGKILL
                 (the wrapper ignores SIGTERM) on their process group; launchd reaps the zombies. Logs ptys and zombies before
                 and after, and warns above 80% of the pty limit
+  supervisors   `omnigent-supervise-*` systemd user units that are not active, or restarted over 3 times in the last hour (a
+                `Restart=always` loop): named with their last journal line to the chief of staff, once per unit and state
+  temp          directories this user owns directly under /var/tmp and $TMPDIR (default /tmp) that no process has open and
+                nothing in changed for over 3 days (24 h for a test run's prefixed scratch, as agent-task-bin-), with
+                their size; a held-open or other user's one is kept and named; macOS's com.apple.* are skipped silently
   caches        each tool's own command (uv, pnpm, npm, go, pre-commit, brew, and docker's
                 build cache unused for 24 h)
   sessions      once a day, Omnigent sessions idle over a day, archived through omnigent-agents' finish_delivered
@@ -709,6 +714,77 @@ def environments(run, found, idle_days, procs):
                 run.say(f'removed env {env}: freed {(free() - before) / GB:.2f} GB')
 
 
+TEMP_IDLE_DAYS = 3  # a scratch directory nothing changed in for longer than this is a straggler
+TEST_IDLE_HOURS = 24  # ... and one a test run made (a known prefix below), after this many hours
+# what the account's own test runs and helpers leave under $TMPDIR (#3418); `tmp.` is a bare `mktemp -d` on macOS
+TEST_PREFIXES = (
+    'agent-task-bin-', 'project-template-test-', 'gate-slot-test-', 'agent-sync-home-', 'engineering-fixture-',
+    'code-mode-check-', 'playwright-artifacts-', 'cloud-verifier-', 'terraform-task-bin-', 'tmp.', 'TemporaryDirectory.',
+)
+OS_OWNED_PREFIX = 'com.apple.'  # macOS's own folders: protected, never ours to sweep, so not even named
+
+
+def temp_roots():
+    """The system temp folders swept: /var/tmp and $TMPDIR (default /tmp), each once."""
+    roots = []
+    for root in (Path('/var/tmp'), Path(os.environ.get('TMPDIR') or '/tmp')):
+        if root.is_dir() and (root := root.resolve()) not in roots:
+            roots.append(root)
+    return roots
+
+
+def tree_state(path):
+    """(newest mtime, bytes) of a directory and everything under it; symlinks are not followed."""
+    newest, size = path.lstat().st_mtime, 0
+    for here, dirs, files in os.walk(path):
+        for name in (*dirs, *files):
+            try:
+                info = os.lstat(os.path.join(here, name))
+            except OSError:
+                continue
+            newest = max(newest, info.st_mtime)
+            size += info.st_size
+    return newest, size
+
+
+def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=TEST_IDLE_HOURS):
+    """Directories this user owns directly under the temp folders that no process holds and nothing changed in for more
+    than idle_days (test_idle_hours for one named by a TEST_PREFIXES prefix): removed, each with its size. Kept and
+    named: one a process holds, another user's. com.apple.* folders are skipped without a word."""
+    now = time.time()
+    cutoff, test_cutoff = now - idle_days * 86400, now - test_idle_hours * 3600
+    for root in temp_roots() if roots is None else roots:
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if path.is_symlink() or not path.is_dir() or path.name.startswith(OS_OWNED_PREFIX):
+                continue  # files, links to elsewhere and the OS's own folders are not swept
+            if info.st_uid != os.getuid():
+                run.say(f'skip tmp {path}: owned by another user')
+                continue
+            newest, size = tree_state(path)
+            if why := in_use(path, procs):
+                run.say(f'skip tmp {path}: {why}')
+            elif newest > (test_cutoff if path.name.startswith(TEST_PREFIXES) else cutoff):
+                continue  # fresh: neither reported nor removed
+            elif run.dry:
+                run.say(f'would remove tmp {path}: {size / GB:.2f} GB')
+            else:
+                try:
+                    shutil.rmtree(path)
+                except OSError as error:
+                    run.failed = True
+                    run.say(f'FAIL tmp {path}: {error}')
+                    continue
+                run.say(f'removed tmp {path}: freed {size / GB:.2f} GB')
+
+
 # {server: token} for the servers named in argv that this account is logged in to.
 LOGINS = """import json, sys
 from omnigent.cli_auth import load_token, refresh_stored_token
@@ -916,6 +992,15 @@ def guarded_install(run, root, args, lock=None):
     return problem or None
 
 
+def default_branch(root):
+    """`origin/<default branch>`: the branch origin says its HEAD is now, else, when origin can't be reached or names
+    none, origin/HEAD as the clone recorded it; '' when neither answers. Origin first, since `git fetch` never moves
+    the recorded one, so a clone made while the default was another branch would pull that branch (#3197)."""
+    asked = re.search(r'^ref: refs/heads/(\S+)\tHEAD$', git(root, 'ls-remote', '--symref', 'origin', 'HEAD', timeout=60) or '',
+                      re.MULTILINE)
+    return f'origin/{asked[1]}' if asked else (git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or '').strip()
+
+
 def refresh(run, root, procs, problems):
     """Bring a drifting checkout up to its origin and install its skills from the committed lock, when that is safe; true
     when it changed something. Safe means a clean tree; a pull also needs the default branch, no local commits and no
@@ -923,7 +1008,7 @@ def refresh(run, root, procs, problems):
     its state. A failed install is added to problems."""
     if git(root, 'status', '--porcelain') != '':
         return False
-    default = (git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or '').strip()
+    default = default_branch(root)
     branch = default.split('/', 1)[-1]
     moved, serving = False, serves(root, procs)
     if serving:
@@ -1140,6 +1225,35 @@ def stale(run, dry_run=False):
             'old: pull that checkout and run `dotagents install`.')
 
 
+RESTARTS, LOOP_WINDOW = 3, 3600  # a supervisor unit restarted more than this, and entered its state within this many seconds, is looping
+
+
+def supervisors(run):
+    """[line] for each `omnigent-supervise-*` systemd user unit that is not active, or that restarted more than RESTARTS
+    times and started within LOOP_WINDOW seconds (`Restart=always` hides a unit that exits at once: its manager sees only
+    silence), each with its journal's last line. [] where systemctl is absent or no unit exists."""
+    names = [row.split()[0] for row in (sh(['systemctl', '--user', 'list-units', 'omnigent-supervise-*', '--all', '--plain',
+                                            '--no-legend', '--no-pager']) or '').splitlines() if row.split()]
+    shown = sh(['systemctl', '--user', 'show', '-p', 'Id,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic',
+                '--no-pager', *names]) if names else None
+    found = []
+    for block in (shown or '').split('\n\n'):
+        unit = dict(row.split('=', 1) for row in block.splitlines() if '=' in row)
+        try:
+            restarts, entered = int(unit.get('NRestarts') or 0), int(unit.get('ActiveEnterTimestampMonotonic') or 0)
+        except ValueError:
+            continue
+        name, state = unit.get('Id', ''), f'{unit.get("ActiveState")}/{unit.get("SubState")}'
+        recent = time.monotonic() * 1e6 - entered < LOOP_WINDOW * 1e6
+        if not name or (unit.get('ActiveState') == 'active' and not (restarts > RESTARTS and recent)):
+            continue
+        last = (sh(['journalctl', '--user', '-u', name, '-n', '1', '--no-pager', '-o', 'cat']) or '').strip() or 'no log line'
+        found.append(f'supervisor unit {name} is {state}, restarted {restarts} times; last log line: {last}')
+    for line in found:
+        run.say(f'LOOP: {line}')
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--dry-run', action='store_true')
@@ -1188,7 +1302,9 @@ def main():
             found = checkouts(args.dev.resolve())
             worktrees(run, found, args.dev.resolve(), procs, asks)
             environments(run, found, args.idle_days, procs)
+        temp_dirs(run, procs)
     drifted = drift(run, procs)
+    looping = supervisors(run)
     # Caches last: a pnpm node_modules is an APFS clone of the store, so removing one frees its
     # blocks only once `pnpm store prune` drops the store's copy.
     if procs is not None:
@@ -1223,6 +1339,18 @@ def main():
         asked = set()
     if old and old not in asked:  # told once per pair of copies
         parts.append(old)
+    # told once per unit and state, the restart count and log line aside (they change on every restart)
+    stable = lambda line: re.sub(r', restarted \d+ times; last log line:.*', '', line)
+    live = {stable(line) for line in looping}
+    pruned = {line for line in asked if not line.startswith('supervisor unit ') or stable(line) in live}
+    if pruned != asked:  # a unit that recovered is told again if it loops again
+        asked = pruned
+        if not args.dry_run:
+            asked_file.write_text(json.dumps(sorted(asked)))
+    asked_loops = {stable(line) for line in asked}
+    if news := [line for line in looping if stable(line) not in asked_loops]:
+        parts.append('Supervisor units that are not running or loop through restarts (their manager sees only silence; '
+                     '`systemctl --user status <unit>` and `journalctl --user -u <unit>`):\n' + '\n'.join(f'- {line}' for line in news[:ASK_MAX]))
     pending = [line for line in dict.fromkeys(drifted) if line not in asked]  # each finding told once
     sent = set()
     by_repo = {}  # a finding inside a repo goes to its manager; the chief of staff gets the rest, and any whose manager can't be told
@@ -1294,7 +1422,7 @@ def main():
         return 1
     if warning:  # a message with only questions leaves the warning's clock alone
         stamp.touch()
-    asked_file.write_text(json.dumps(sorted(asked | sent | set(fresh[:ASK_MAX]) | set(new_drift) | ({old} if old else set()))))
+    asked_file.write_text(json.dumps(sorted(asked | sent | set(fresh[:ASK_MAX]) | set(new_drift) | set(news[:ASK_MAX]) | ({old} if old else set()))))
     run.say(f'told the chief of staff (session {cos}): {"low disk, " if warning else ""}{len(fresh[:ASK_MAX])} questions, {len(new_drift)} drift findings')
     return code
 

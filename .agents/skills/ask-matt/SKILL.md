@@ -68,4 +68,4 @@ These are judgement calls; the value is asking them in order.
 
 ## Precondition
 
-**`docs/agents/issue-tracker.md`**: names the issue tracker's realization file the other skills follow (for GitHub, the `github-tracker` skill's `github.md`), plus the project's components. The project template writes it. Custom trackers work too.
+**`.gatekeeper.yml`**: `adapters.tracker` names the issue tracker whose realization file the other skills follow (GitHub by default: the `github-tracker` skill's `github.md`), and `tracker:` holds the project's components. The project template writes it. Custom trackers work too.

@@ -7,7 +7,9 @@
 # Arguments are cut to 400 characters; GitHub tokens, Authorization headers, secret and variable values and token-,
 # secret-, password-, key- or auth-named fields are masked; no env value but the OMNIGENT_* session ids is logged.
 # Log: $GH_QUOTA_LOG, else ${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/calls.log.
-# Real gh: $GH_QUOTA_REAL, else the first gh on PATH that is not this file.
+# Real gh: $GH_QUOTA_REAL, else the first gh on PATH that is not this file, another copy of it, or a version
+# manager's shim (mise, asdf, rtx): those fall back to the next gh on PATH, which is this shim, and loop.
+# A call that re-enters this shim at the same process id (a shim that execs) is not logged a second time.
 
 self=$0
 case $self in */*) ;; *) self=$(command -v -- "$0") ;; esac
@@ -21,6 +23,11 @@ if [ -z "$real" ]; then
 		[ -n "$dir" ] && [ -x "$dir/gh" ] && [ ! -d "$dir/gh" ] || continue
 		cand=$(cd "$dir" 2>/dev/null && pwd -P)/gh
 		[ "$cand" = "$here" ] && continue
+		# a version manager's shim directory, as spelled on PATH or after symlinks
+		case $dir/ in */mise/shims/* | */.asdf/shims/* | */asdf/shims/* | */.rtx/shims/* | */rtx/shims/*) continue ;; esac
+		case $cand in */mise/shims/gh | */.asdf/shims/gh | */asdf/shims/gh | */.rtx/shims/gh | */rtx/shims/gh) continue ;; esac
+		# a gh that is a link to the version manager's own binary
+		case $(readlink "$cand" 2>/dev/null) in */mise | */asdf | */rtx) continue ;; esac
 		# a second copy of the shim (another install) is skipped too
 		head -c 120 "$cand" 2>/dev/null | grep -q "gh-quota's logging shim" && continue
 		real=$dir/gh
@@ -33,7 +40,7 @@ if [ -z "$real" ]; then
 	exit 127
 fi
 
-{
+if [ "${GH_QUOTA_LOGGED:-}" != "$$" ]; then {
 	log=${GH_QUOTA_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gh-quota/calls.log}
 	mkdir -p "$(dirname "$log")" 2>/dev/null
 	now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -46,8 +53,9 @@ fi
 	grand=${parent%%[!0-9 ]*}
 	# a token in the parent command is masked before the cut, so a cut never leaves part of one
 	mask() { sed -E 's/([Tt][Oo][Kk][Ee][Nn]=)[^ ]+/\1***/g; s/[0-9a-f]{40}/***/g'; }
-	# and each path cut to its file name first, so a long interpreter path never cuts off the script's name
-	short() { sed -E 's#(^| )[^ ]*/([^ /]+)#\1\2#g'; }
+	# and each path cut to its file name first, so a long interpreter path never cuts off the script's name; macOS's
+	# framework Python re-execs itself as .../Python.app/Contents/MacOS/Python, logged as python3 as on Linux
+	short() { sed -E 's#(^| )[^ ]*/Python\.app/Contents/MacOS/Python( |$)#\1python3\2#g; s#(^| )[^ ]*/([^ /]+)#\1\2#g'; }
 	parent=$(printf '%s' "${parent#"$grand"}" | mask | short | cut -c1-200)
 	# a shell running gh says little: name the command that ran the shell too
 	case $parent in
@@ -89,6 +97,8 @@ fi
 	}
 	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$(clean "$host")" "$(clean "$session")" "$(clean "$PWD")" \
 		"$(clean "${parent:--}")" "$(clean "$args")" >>"$log"
-} 2>/dev/null
+} 2>/dev/null; fi
+GH_QUOTA_LOGGED=$$
+export GH_QUOTA_LOGGED
 
 exec "$real" "$@"

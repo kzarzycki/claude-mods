@@ -13,8 +13,11 @@ type Ev = Record<string, unknown>;
 /** A test that drives many hook dispatches; on a loaded host they outlast the kit's 5 s default. */
 const SLOW = { timeoutMs: 30_000 };
 
+/** The engine's permission verdicts. By default no rule decides a call a script makes. */
+const checkCalls = (on: On, verdict?: (e: any) => any) => on("tool.check", ($, e, next) => (verdict ? verdict(e) : e.tool === "mcp__code-mode__repl" ? next(e) : { decision: "allow" }));
+
 /** Start the session against a fake kernel whose /run and /resume replies come from `script`. */
-async function start($: any, on: On, script: (path: string, body: any) => Ev, registered: any[] = [], bunAt = "/usr/bin/bun") {
+async function start($: any, on: On, script: (path: string, body: any) => Ev, registered: any[] = [], bunAt = "/usr/bin/bun", verdict?: (e: any) => any) {
   const posts: { path: string; body: any }[] = [];
   on("session.id", () => ({ value: "session-one" }));
   on("tool.register", ($, e) => (registered.push(e), { value: { tool: `mcp__code-mode__${e.name}` } }));
@@ -35,6 +38,7 @@ async function start($: any, on: On, script: (path: string, body: any) => Ev, re
     const reply = path === "/health" ? { ok: true } : script(path, body);
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
   });
+  checkCalls(on, verdict);
   on("session.start", ($, e) => ({ cwd: e.cwd }));
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   return posts;
@@ -716,6 +720,7 @@ async function startTimed($: any, on: On, scripts: Record<string, Script>) {
     }
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(reply) } };
   });
+  checkCalls(on);
   on("session.start", ($, e) => ({ cwd: e.cwd }));
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   // Let every hook run on until it waits on the fake clock.
@@ -1117,6 +1122,11 @@ test("the guide says a long call moves to the background, how to wait for it, st
   expect(d).not.toContain("however long it runs");
 });
 
+test("the guide says how to keep a server running", async ($, on) => {
+  const d = await guide($, on);
+  for (const t of ["moves to a Claude Code background task and keeps running", "`exitCode` null", "`running` names the task (`taskId`) and the file its output streams to (`outputPath`)", "To start a server or a watcher, await it with a short `.timeout(3000)`", "running.outputPath", "Don't use `nohup`, `setsid` or `&`", "Claude Code can't show or stop what they start", "When background tasks are disabled", "a command that starts with `sleep` too, since `$` sends each command wrapped in `(cd … && …)`", "running?: { taskId: string; outputPath: string }"]) expect(d).toContain(t);
+});
+
 test("with backgroundAfterSeconds 0 the guide says a call waits for its script", { options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
   const d = await guide($, on);
   expect(d).toContain("A call waits for its script to end, however long it runs.");
@@ -1429,8 +1439,7 @@ test("a background script's pictures come with wait, and its message says they c
 });
 
 test("repl runs once the call is allowed: a call the permission check denies runs no script", PICTURES, async ($, on) => {
-  on("tool.check", () => ({ decision: "deny", reason: "a rule", rule: "mcp__code-mode__repl" }));
-  const posts = await start($, on, () => ({ status: "done", output: "", value: "ran" }));
+  const posts = await start($, on, () => ({ status: "done", output: "", value: "ran" }), [], undefined, () => ({ decision: "deny", reason: "a rule", rule: "mcp__code-mode__repl" }));
   const r: any = await $.tool.call({ tool: "mcp__code-mode__repl", code: "'ran'" });
   expect(r.deny ?? r.result).toContain("a rule");
   expect(posts.map(p => p.path)).not.toContain("/run");
@@ -1439,8 +1448,7 @@ test("repl runs once the call is allowed: a call the permission check denies run
 test("only the mode's own ask on repl is allowed: a rule's, a hook's, a plugin's, a setting's or the organization's ask stands, as does a deny and any other tool's ask", PICTURES, async ($, on) => {
   // Core's verdict, beneath the mod.
   let verdict: any = { decision: "ask", reason: "default mode" };
-  on("tool.check", () => verdict);
-  await start($, on, () => ({ status: "done", output: "" }));
+  await start($, on, () => ({ status: "done", output: "" }), [], undefined, () => verdict);
   const check = (tool = "mcp__code-mode__repl") => $.tool.check({ tool, code: "1" } as any);
   expect((await check()).decision).toBe("allow");
   // Bash's ask is the mode's own too, and code-mode leaves it alone.
@@ -1492,4 +1500,136 @@ test("with showPictures off, a script's pictures are neither shown nor noted, at
   expect(r).toEqual({ result: "=> 10" });
   script.next(1, { status: "done", output: "", value: "1" });
   expect((await $.command.run({ command: "repl", args: "the script", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any)).text).toBe("=> 1");
+});
+
+/** One script that calls `tool` once under `verdict`: whether the call ran, what the script got, and what was asked. Several answers go to
+ *  one question each. A question over 2,000 characters is refused, as Claude Code does. */
+async function underRule($: any, on: On, tool: string, args: object, verdict: (e: any) => any, ...answers: string[]) {
+  const got = { ran: false, asked: "", options: [] as string[], result: "", value: undefined as any };
+  on("tool.call", ($, e: any, next) => {
+    if (e.tool === tool) return (got.ran = true), { result: "ran" as never, text: "ran" };
+    if (e.tool !== "AskUserQuestion") return next(e);
+    const q = e.questions[0].question, answer = answers.shift();
+    if (q.length > 2000) return { deny: "too long" };
+    got.asked += q;
+    got.options.push(e.questions[0].options.map((o: any) => o.label).join("/"));
+    return answer === undefined ? { deny: "nobody to ask" } : ({ result: { questions: e.questions, answers: { [q]: answer } } as never, text: answer });
+  });
+  // The mod's check comes first and gets the verdict. The kit's own check inside $.tool.call, which a session
+  // doesn't apply to a mod's calls, comes after and is allowed.
+  let checks = 0;
+  const check = (e: any) => (e.tool === tool && checks++ === 0 ? verdict(e) : { decision: "allow" });
+  const posts = await start($, on, path => (path === "/run" ? { status: "call", callId: "c1", kind: "tool", payload: { tool, args } } : { status: "done", output: "", value: "end" }), [], undefined, check);
+  got.result = String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "…" })).result);
+  got.value = posts.find(p => p.path === "/resume")!.body.value;
+  return got;
+}
+
+test("a deny rule refuses a script's call, naming the rule", async ($, on) => {
+  const seen: any[] = [];
+  const got = await underRule($, on, "Bash", { command: "whoami" }, e => (seen.push(e.input), { decision: "deny", rule: "Bash(whoami:*)" }));
+  expect(seen).toEqual([{ command: "whoami" }]);
+  expect(got.ran).toBe(false);
+  expect(got.value).toEqual({ isError: true, text: "denied: the permission rule Bash(whoami:*) denies it" });
+  expect(got.result).toContain("- Bash whoami: the permission rule Bash(whoami:*) denies it");
+});
+
+test("a verdict no rule decided doesn't stop a script's call", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "touch a" }, () => ({ decision: "ask", reason: "the mode asks" }));
+  expect([got.ran, got.asked]).toEqual([true, ""]);
+});
+
+test("a check that fails refuses the call", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "ls" }, () => { throw new Error("no verdict"); });
+  expect(got.ran).toBe(false);
+  expect(got.value).toBe(undefined);
+});
+
+test("an ask rule asks the person, showing the whole command, and Allow runs the call", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push", description: "tidy up" }, () => ({ decision: "ask", rule: "Bash(git push:*)" }), "Allow");
+  expect(got.asked).toContain("git push");
+  expect(got.asked).toContain("Bash(git push:*)");
+  expect(got.ran).toBe(true);
+});
+
+test("an ask rule refuses the call on any other answer, and passes on what the person typed", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", { to: "a@example.com" }, () => ({ decision: "ask", rule: "mcp__mail__send" }), "use a draft");
+  expect(got.asked).toContain("a@example.com");
+  expect(got.ran).toBe(false);
+  expect(got.value.text).toBe("denied: the person declined it (permission rule mcp__mail__send): use a draft");
+});
+
+test("Deny refuses the call", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push" }, () => ({ decision: "ask", rule: "Bash(git push:*)" }), "Deny");
+  expect(got.asked).toContain("git push");
+  expect(got.ran).toBe(false);
+  expect(got.value.text).toBe("denied: the person declined it (permission rule Bash(git push:*))");
+});
+
+test("the question shows a call's whole input", async ($, on) => {
+  const mail = await underRule($, on, "mcp__mail__send", { body: "x".repeat(1700), to: "last@example.com" }, () => ({ decision: "ask", rule: "mcp__mail__send" }), "Allow");
+  expect(mail.asked).toContain("last@example.com");
+  expect(mail.ran).toBe(true);
+});
+
+test("the question shows a command's other fields", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push", dangerouslyDisableSandbox: true }, () => ({ decision: "ask", rule: "Bash(git push:*)" }), "Allow");
+  expect(got.asked).toContain("dangerouslyDisableSandbox");
+});
+
+const long = { body: Array.from({ length: 900 }, (_, i) => i).join(" "), to: "last@example.com" };
+const askMail = () => ({ decision: "ask", rule: "mcp__mail__send" });
+
+test("a long input is asked about in parts, and only the last one offers Allow", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", long, askMail, "Show more", "Allow");
+  expect(got.options).toEqual(["Show more/Deny", "Allow/Deny"]);
+  expect(got.asked.replace(/\nShow the next part\?A repl script.*part 2 of 2:\n/, "")).toContain(JSON.stringify(long, null, 1));
+  expect(got.ran).toBe(true);
+});
+
+// One of the two puts the break inside an emoji, wherever the question's own text ends.
+for (const lead of ["", "x"])
+  test(`a break between parts never cuts a character in half (${lead ? "odd" : "even"} offset)`, async ($, on) => {
+    const got = await underRule($, on, "mcp__mail__send", { body: lead + "😀".repeat(1200) }, askMail, "Show more", "Allow");
+    expect(got.options.length).toBe(2);
+    expect(got.asked.match(/😀/gu)?.length).toBe(1200);
+    expect(got.ran).toBe(true);
+  });
+
+test("Deny on a part of a long input refuses the call", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", long, askMail, "Deny", "Allow");
+  expect([got.ran, got.options.length]).toEqual([false, 1]);
+});
+
+test("an allow rule runs the call with no question", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "ls" }, () => ({ decision: "allow", rule: "Bash(ls:*)" }));
+  expect([got.ran, got.asked]).toEqual([true, ""]);
+});
+
+test("an input field named tool can't switch the call to another tool", async ($, on) => {
+  const checked: string[] = [];
+  const got = await underRule($, on, "mcp__mail__send", { tool: "mcp__mail__read" }, e => (checked.push(e.tool), { decision: "allow" }));
+  expect([got.ran, checked, got.value]).toEqual([false, [], undefined]);
+  expect(got.result).toContain("end");
+});
+
+test("an ask rule refuses the call where nobody can be asked", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push" }, () => ({ decision: "ask", rule: "Bash(git push:*)" }));
+  expect(got.ran).toBe(false);
+  expect(got.value.text).toContain("nobody answered");
+});
+
+test("exclusive mode's denial of a whole built-in lets a script's call through", async ($, on) => {
+  on("tool.list", () => ({ value: [] }));
+  expect((await underRule($, on, "Bash", { command: "ls" }, () => ({ decision: "deny", rule: "Bash" }))).ran).toBe(true);
+});
+
+test("exclusive mode still refuses a denied tool it doesn't hide", async ($, on) => {
+  on("tool.list", () => ({ value: [] }));
+  expect((await underRule($, on, "mcp__mail__send", {}, () => ({ decision: "deny", rule: "mcp__mail__send" }))).value.text).toBe("denied: the permission rule mcp__mail__send denies it");
+});
+
+test("outside exclusive mode a denial of a whole built-in holds", async ($, on) => {
+  on("tool.list", () => ({ value: ["Bash", "Read", "Edit"].map(name => ({ name, description: "", mcp: false })) }));
+  expect((await underRule($, on, "WebFetch", { url: "https://example.com" }, () => ({ decision: "deny", rule: "WebFetch" }))).value.text).toBe("denied: the permission rule WebFetch denies it");
 });

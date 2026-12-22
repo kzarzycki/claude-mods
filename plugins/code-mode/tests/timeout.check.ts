@@ -26,7 +26,7 @@ const engine = {
   session: { id: async () => `timeout-check-${process.pid}`, cwd: async () => process.cwd() },
   clock: { now: async () => (lag && (await sleep(lag)), Date.now()), sleep },
   ui: { log: () => {} },
-  tool: { register: async () => ({}), list: async () => [], call: async () => (await sleep(bashMs), { result: { stdout: "" }, text: "" }) },
+  tool: { check: async () => ({ decision: "allow" }), register: async () => ({}), list: async () => [], call: async () => (await sleep(bashMs), { result: { stdout: "" }, text: "" }) },
   command: { register: async () => ({}) },
   process: {
     spawn: ({ argv, cwd }: { argv: string[]; cwd?: string }) => {

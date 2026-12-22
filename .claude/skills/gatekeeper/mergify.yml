@@ -2,8 +2,8 @@
 #
 # The Mergify merge queue `land` hands PRs to when the policy sets `land.queue: mergify` (gatekeeper's policy.md). The
 # pack ships this file as gatekeeper/skills/gatekeeper/mergify.yml; a repo commits it as `.mergify.yml` rendered by
-# `approvals.py queue-config`, which sets the queue rule's `batch_size` and `batch_max_wait_time` from gatekeeper.md's
-# `land` block (`batch_size`, 1 for one PR per entry, and `batch_wait_seconds`) and leaves the rest as it is here.
+# `approvals.py queue-config`, which sets the queue rule's `batch_size` and `batch_max_wait_time` from .gatekeeper.yml's
+# `land` section (`batch_size`, 1 for one PR per entry, and `batch_wait_seconds`) and leaves the rest as it is here.
 #
 # `land` judges each PR (its proofs, the owner's go where high risk, the base's required checks green on its head),
 # then posts the `land` status on that head and adds `loop:queued`. Mergify takes a PR in only with both, tests each
@@ -29,14 +29,18 @@
 # reports, so Mergify would never queue the PR.
 #
 # Gate in the queue only, the setup for a repo with a merge queue and free CI minutes: the one gate run that proves a
-# PR is the queue's, on the tree that will merge, and a PR head runs none of it. Three changes from the above:
+# PR is the queue's, on the tree that will merge, and a PR head runs none of its tests. Four changes from the above
+# (queue-only-ci.yml is the CI it describes):
 # - the gate's job gets a job-level `if: startsWith(github.head_ref, 'mergify/merge-queue/')`, so it runs only on
 #   Mergify's draft PRs and a PR head shows it skipped;
 # - the base's ruleset drops the gate from its required checks, since a skipped required check never reports and
 #   Mergify would never queue the PR;
-# - the queue rule's `merge_conditions` becomes `[check-success = <gate>]`, so the gate is still what merges a batch.
+# - the queue rule's `merge_conditions` becomes `[check-success = <gate>]`, so the gate is still what merges a batch;
+# - a separate `lint` job with no job-level `if` runs lint and format checks on the PR's changed files on every push, no
+#   tests and no build, and is a required check of the base. Without it nothing checks a PR before the queue, and a
+#   lint failure there evicts it and costs a batch run (#2687). It costs about 1 minute of Actions time a push.
 # Its undo: add the gate back to the ruleset's required checks, drop the job-level `if`, and set `merge_conditions`
-# back to `[-conflict]` (see "Never in place" below).
+# back to `[-conflict]` (see "Never in place" below); the `lint` job stays.
 # Keep the step-level variant above in a repo that pays for CI minutes, or whose queue rejects PRs often: there a PR
 # head's run still catches what the queue would reject, before a queue run is spent on it. Either way a dequeue goes
 # back to the session that owns the PR: the supervisor reads Mergify's status comment on the PR and relays the failing
@@ -77,7 +81,7 @@ queue_rules:
     # many rounds that takes; only it leaves the queue. A number would dequeue a part still holding several PRs once
     # it ran out
     batch_max_failure_resolution_attempts: null
-    # a batch whose checks never report leaves the queue instead of holding it. Set from gatekeeper.md's
+    # a batch whose checks never report leaves the queue instead of holding it. Set from .gatekeeper.yml's
     # `timeouts.run` (`approvals.py queue-config` writes this file), never by hand: `land --wait` and the CI
     # jobs derive their limits from the same value, and `gatekeeper.py timeouts --check` fails on a file out of step
     checks_timeout: 1 hour
@@ -85,9 +89,32 @@ queue_rules:
       - base = main
       - -draft
       - label = loop:queued
+      - -label = loop:solo
       - -label = loop:hold
       - check-success = land
     # two-step CI, so the queue never checks a PR in place (Never in place, above): different from `queue_conditions`
+    merge_conditions:
+      - -conflict
+      - check-success = queue-run
+  # A PR whose test selection is the whole suite (`land` labels it `loop:solo`, whole_suite) is tested and merged in a
+  # batch of its own, so its slow run never holds a batch of quick PRs and a red one never sends them back. One queue,
+  # one ordering: it waits its turn like any entry, and nothing merges past it untested. Everything but the batch is
+  # the default rule's; `batch_size` and `batch_max_wait_time` here are not rendered from the policy, since a batch of
+  # one has nothing to wait for.
+  - name: solo
+    merge_method: squash
+    batch_size: 1
+    queue_branch_prefix: mergify/merge-queue/
+    max_checks_retries: 1
+    batch_max_failure_resolution_attempts: null
+    checks_timeout: 1 hour
+    queue_conditions:
+      - base = main
+      - -draft
+      - label = loop:queued
+      - label = loop:solo
+      - -label = loop:hold
+      - check-success = land
     merge_conditions:
       - -conflict
       - check-success = queue-run
@@ -98,11 +125,23 @@ pull_request_rules:
       - base = main
       - -draft
       - label = loop:queued
+      - -label = loop:solo
       - -label = loop:hold
       - check-success = land
     actions:
       queue:
         name: default
+  - name: queue what land handed over, alone
+    conditions:
+      - base = main
+      - -draft
+      - label = loop:queued
+      - label = loop:solo
+      - -label = loop:hold
+      - check-success = land
+    actions:
+      queue:
+        name: solo
 
 merge_queue:
   dequeued_label: loop:dequeued

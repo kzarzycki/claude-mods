@@ -322,7 +322,7 @@ def setup(
             found = ENVS.committed_script(root)
         if found is None:
             raise Refused(
-                f"{root} has no setup script committed ({ENVS.SETUP_SCRIPTS[0]}, or the definition's"
+                f"{root} has no setup script committed ({ENVS.SETUP_SCRIPT}, or the definition's"
                 " `setup_script`)"
             )
         script_path, script = found

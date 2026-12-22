@@ -1,0 +1,81 @@
+# The gatekeeper's policy, pure YAML: the gatekeeper skill's policy.md has every key. `mise run loop:approvals` and
+# `loop:land` read it from origin/<base>, never the working tree, so a PR can't loosen the gate it is judged by;
+# `lint:loop-config` checks it on commit, refusing a key or a value it doesn't know. .agents/loop.md says in words what
+# these settings do, and .agents/loop.yml holds the loop's operational config. Quote a value that starts with `*` or
+# reads as another type (`no`, `on`, `1.10`).
+
+spec:
+  auto: true
+
+checks:
+  # the merge check `local-ci` runs on a clean checkout of the head
+  gate: mise run check:all
+
+issue_lint:
+  # how the gatekeeper holds an issue and its spec to the Issue & Spec Standard: off lints nothing, warn reports each
+  # finding and blocks nothing, enforce refuses to approve or build a spec with an error
+  mode: warn
+
+# practice:
+#   the skill that fills a stage this project changes, one key each, such as
+#   spec: brainstorming; a stage left out runs its default
+
+risk:
+  verifier: true
+  paths:
+    - .github/**
+    - CODEOWNERS
+    - .agents/loop.md
+    - .agents/loop.yml
+    - .gatekeeper.yml
+
+# bot:
+#   renovate:   # deps:renovate's routine group, run on your token: see .agents/loop.md § Approvals
+#     branch: renovate/
+#     paths:
+#       - uv.lock
+#       - package-lock.json
+#       - pyproject.toml
+#       - package.json
+#       - mise.toml
+#       - .github/workflows/*.yml
+
+
+
+# The tracker's labels and board, which `mise run setup:github` (the labels), the issue forms and the loop's board
+# moves read.
+tracker:
+  components:
+    area:agent-hub: plugins/agent-hub, the subagent pane and /hub
+    area:auto-effort: plugins/auto-effort, effort picked per turn
+    area:compact-methods: plugins/compact-methods
+    area:decision-model: plugins/decision-model, the $.decision backend the deciding mods share
+    area:code-mode: plugins/code-mode, the repl tool and its Bun kernel
+    area:resume-on-stop: plugins/resume-on-stop
+    area:self-compact: plugins/self-compact, compaction at task boundaries
+    area:ttsr-rules: plugins/ttsr-rules, rules matched against the model's stream
+    area:e2e: e2e/, real sessions with the mods loaded
+    area:tooling: mise tasks, scripts/, git hooks, CI workflows, the marketplace manifest and agent configuration
+    area:docs: the README and the docs outside `docs/agents/`
+  board:
+    Intent: Intent
+    Needs owner: Needs owner
+    Ready: Ready
+    Build: Build
+    Verify: Verify
+    Sign-off: Sign-off
+    Done: Done
+
+# Converted from docs/agents/ (#252): the project's own settings the seed doesn't set.
+levels:
+  high:
+    spec: policy
+    merge: gates
+
+# Comments from the old policy block, kept as written:
+# the owner's standing approval (loop.md § Approvals)
+# the owner's standing approval covers merges (loop.md § Approvals)
+#   renovate:   # deps:renovate's routine group, run on your token: see loop.md § Approvals
+
+loop:
+  session_field_id: 50381584   # the `Session` issue field's REST id

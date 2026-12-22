@@ -1,0 +1,40 @@
+# An enhancement: a new capability, or a change to one.
+# The `component` dropdown lists .gatekeeper.yml's `tracker.components` as `area:` labels, sorted:
+# `mise run setup:github` keeps it in step (github-tracker's issue_forms.py --sync) when that list changes.
+name: Enhancement / Feature
+description: A new capability, or a change to an existing one.
+labels: ["kind:enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Who needs what, and why the project falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: What you would like to happen. A sketch is enough; the spec settles the details.
+    validations:
+      required: false
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Where the change lands, as its `area:` label.
+      options:
+        - area:agent-hub
+        - area:auto-effort
+        - area:code-mode
+        - area:compact-methods
+        - area:decision-model
+        - area:docs
+        - area:e2e
+        - area:resume-on-stop
+        - area:self-compact
+        - area:tooling
+        - area:ttsr-rules
+    validations:
+      required: true

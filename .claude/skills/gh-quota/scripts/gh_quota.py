@@ -47,13 +47,38 @@ def is_shim(path: Path) -> bool:
         return False
 
 
+def is_manager_shim(candidate: Path) -> bool:
+    """A gh in a version manager's shim folder, or a link to the manager's own binary (as scripts/gh skips)."""
+    if candidate.parent in manager_folders(str(candidate.parent)):
+        return True
+    return candidate.is_symlink() and Path(os.readlink(candidate)).name in ("mise", "asdf", "rtx")
+
+
 def real_ghs(path: str) -> list[Path]:
-    """Every gh on `path` that is not a copy of the shim, in PATH order."""
+    """Every gh on `path` that is not a copy of the shim or a version manager's shim, in PATH order."""
     found = []
     for folder in path.split(os.pathsep):
         candidate = Path(folder or ".") / "gh"
-        if candidate.is_file() and os.access(candidate, os.X_OK) and not is_shim(candidate):
+        if (
+            candidate.is_file()
+            and os.access(candidate, os.X_OK)
+            and not is_shim(candidate)
+            and not is_manager_shim(candidate)
+        ):
             found.append(candidate)
+    return found
+
+
+MANAGER_SHIMS = ("mise/shims", ".asdf/shims", "asdf/shims", ".rtx/shims", "rtx/shims")
+
+
+def manager_folders(path: str) -> list[Path]:
+    """Every folder on `path` that is a version manager's shim directory (mise, asdf, rtx)."""
+    found = []
+    for entry in path.split(os.pathsep):
+        text = (entry or ".").rstrip("/") + "/"
+        if any(f"/{name}/" in text or text.startswith(f"{name}/") for name in MANAGER_SHIMS):
+            found.append(Path(entry or "."))
     return found
 
 
@@ -87,6 +112,15 @@ def install(folder: Path, path: str) -> int:
         )
         return 1
     print(f"installed {target} ahead of {reals[0]}; log: {default_log()}")
+    entries = [Path(entry or ".").resolve() for entry in path.split(os.pathsep)]
+    mine = entries.index(folder.resolve())
+    for manager in manager_folders(path):
+        if manager.resolve() in entries and entries.index(manager.resolve()) < mine:
+            print(
+                f"warning: {manager} (a version manager's shims) is ahead of {folder} on PATH; its gh shim can run "
+                f"before this one and skip the log, or loop back into it: put {folder} ahead of it",
+                file=sys.stderr,
+            )
     return 0
 
 
