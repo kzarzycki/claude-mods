@@ -86,6 +86,37 @@ for (const decision of ["allow", "ask"]) {
   console.log(`${ok ? "ok  " : "FAIL"} a script stopped while its call's verdict is "${decision}": the call never runs`);
   if (!ok) (failed++, console.log("     ", JSON.stringify(ran)));
 }
+// The same with the person still deciding as the background threshold passes: an interrupt before it and a
+// cancel after it both stop the call; with neither, Allow runs it in the background.
+for (const [stop, runs] of [["an interrupt before the threshold", 0], ["a cancel of the background script", 0], ["nothing", 1]] as const) {
+  const controller = new AbortController();
+  let now = 0, ran = 0;
+  let allow!: (answer: string) => void;
+  const question = new Promise<string>(r => (allow = r));
+  const engine = {
+    clock: { now: async () => now, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    prompt: { submit: async () => ({}) },
+    ui: { ask: () => question, log: () => {} },
+    tool: { check: async () => ({ decision: "ask", rule: "Read" }), call: async () => (ran++, { result: "ok" }) },
+    http: { fetch: async (url: string) => {
+      if (url.endsWith("/sleep")) {
+        if (stop.startsWith("an interrupt")) controller.abort();
+        now = 31_000;
+      }
+      return { ok: true, text: JSON.stringify(url.endsWith("/run") ? toolCall : url.endsWith("/resume") ? done : { ok: true }) };
+    } },
+  };
+  const repl = hooks.get("repl")!;
+  const result = await repl(engine, { code: "x" }, { signal: controller.signal });
+  const job = /#(\d+)/.exec(String(result.result))?.[1];
+  if (stop.startsWith("a cancel")) await repl(engine, { cancel: Number(job) }, {});
+  allow("Allow");
+  await new Promise(r => setTimeout(r, 5));
+  const ok = ran === runs && (stop.startsWith("an interrupt") ? /interrupted/.test(String(result.result)) : job !== undefined);
+  console.log(`${ok ? "ok  " : "FAIL"} Allow after the threshold and ${stop}: the call runs ${runs} time(s)`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify({ ran, result })));
+}
 // An interrupted script lists what its calls did: the Edit ran, the Bash was still running at the stop.
 {
   const controller = new AbortController();

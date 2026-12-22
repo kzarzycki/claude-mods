@@ -424,27 +424,34 @@ async function ruling($: EngineInterface, tool: string, input: object): Promise<
     if (HIDDEN_WHEN_EXCLUSIVE.has(rule) && (await isExclusive($))) return;
     return `the permission rule ${rule} denies it`;
   }
-  const shown = tool === "Bash" ? String((input as { command?: unknown }).command) : JSON.stringify(input, null, 1);
-  const more = shown.length > SHOWN ? `\n… and ${shown.length - SHOWN} more characters` : "";
+  // The whole input, since Allow covers all of it. A command stands on its own lines; its other fields follow.
+  const { command, ...rest } = input as { command?: unknown };
+  const shown = tool === "Bash" ? `${command}\n${JSON.stringify(rest)}` : JSON.stringify(input, null, 1);
+  const question = `A repl script wants to call ${tool} (your rule ${rule} asks first):\n${shown}\nAllow it?`;
+  if (question.length > MAX_QUESTION) return `the permission rule ${rule} asks the person first, and the call's input is too long to show them: ${shown.length} characters, ${question.length - MAX_QUESTION} too many`;
   let answer: string;
   try {
-    answer = await $.ui.ask(`A repl script wants to call ${tool} (your rule ${rule} asks first):\n${shown.slice(0, SHOWN)}${more}\nAllow it?`, { options: ["Allow", "Deny"], header: "Permission" });
+    answer = await $.ui.ask(question, { options: ["Allow", "Deny"], header: "Permission" });
   } catch {
     return `the permission rule ${rule} asks the person first, and nobody answered`;
   }
   return answer === "Allow" ? undefined : `the person declined it (permission rule ${rule})${answer === "Deny" ? "" : `: ${answer}`}`;
 }
-/** How much of a call's input the ask-rule question shows. */
-const SHOWN = 2000;
+/** The longest question $.ui.ask takes, in characters; it rejects a longer one as if nobody had answered. */
+const MAX_QUESTION = 2000;
 
 /** Run one host call a script made. Throws to make the script's await reject. A refusal is answered as
  *  an error the script may catch, and recorded on `call`, so the result shows it either way. */
 async function hostCall($: EngineInterface, kind: string, p: any, run: Run, call: Call): Promise<unknown> {
   if (kind === "tool") {
     if (p.tool === TOOL_ID) throw new Error("a script can't call repl itself");
-    let refused = await ruling($, String(p.tool), p.args ?? {});
+    const tool = String(p.tool), args = { ...(p.args ?? {}) };
+    // $.tool.call takes the tool's name beside its input, so an input field of that name would run another tool
+    // than the one the rules were checked for.
+    if ("tool" in args) throw new Error(`${tool} can't be called with an input field named "tool"`);
+    let refused = await ruling($, tool, args);
     if (run.signal?.aborted || run.cancelled) refused = "the script was stopped before the call ran";
-    const r = refused === undefined ? await $.tool.call({ tool: String(p.tool), ...(p.args ?? {}) }) : { deny: refused };
+    const r = refused === undefined ? await $.tool.call({ tool, ...args }) : { deny: refused };
     if (r.deny !== undefined) {
       call.denied = r.deny;
       return { isError: true, text: `denied: ${r.deny}` };
@@ -557,7 +564,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
   };
   const due = async () => {
     const l = await left();
-    if (l === undefined || l > 0) return;
+    // An interrupt that already came stands: detaching would drop the signal and let the script run on.
+    if (l === undefined || l > 0 || run.signal?.aborted) return;
     // The call returns its receipt; from here on nothing interrupts the script but a cancel.
     run.detached = true;
     run.signal = undefined;
@@ -642,6 +650,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     }
     // Past the threshold, even when the answer landed in the same tick: the receipt doesn't wait for the next event.
     await due();
+    // Interrupted by then: the call returns now, whatever its host call still waits on (a question, say).
+    if (run.deadline !== undefined && run.signal?.aborted) throw new Error("interrupted");
     ev = await reply("/resume", { callId, ...(await answer), waitMs: await waitMs() });
   }
   // A script that ended while the interrupt was on its way still reports the interrupt, not its value.

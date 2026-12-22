@@ -19,7 +19,7 @@ The first set rebuilds features of [oh-my-pi](https://github.com/can1357/oh-my-p
 
 ## Install
 
-Built on Claude Code 2.1.288 and tested on 2.1.326. The mods use the in-process `$` hook API, so older versions won't load them. `code-mode` also needs `$.tool.check` for every tool call a script makes; it's in 2.1.352 and later, and earlier versions weren't checked. On 2.1.321 to 2.1.326, `claude plugin test` can't route one mod's call to another mod's noun, so the unit tests that need `$.decision` skip there and say so; `e2e/run.sh` runs them in real sessions.
+Built on Claude Code 2.1.288 and tested on 2.1.326, `code-mode` on 2.1.355. The mods use the in-process `$` hook API, so older versions won't load them. `code-mode` also needs `$.tool.check` for every tool call a script makes; it's in 2.1.352 and later, and earlier versions weren't checked. On 2.1.321 to 2.1.326, `claude plugin test` can't route one mod's call to another mod's noun, so the unit tests that need `$.decision` skip there and say so; `e2e/run.sh` runs them in real sessions.
 
 ### From GitHub (to use them)
 
@@ -130,7 +130,7 @@ Each item was observed in a run, not read from docs.
   - `$` output is what the Bash tool returns; there is no spill-file reading of large outputs.
   - Timers a script sets aren't cleared when it ends.
   - The context isn't sealed: `import`, Bun and `node:*` work, and that work goes around Claude Code's permissions. The prompt tells the model to use the globals.
-  - Permissions: a `repl` call asks no permission of its own, since it is answered at `tool.call`, ahead of the check (with `showPictures` off; the verifier ran `repl` in `default`, `acceptEdits`, `plan` and `dontAsk` modes under `claude -p` with no allow rule). The tool calls a script makes go through `$.tool.call`: hooks (PreToolUse, other mods' `tool.call` hooks) run on each, and the mod applies the person's `deny` and `ask` rules first (an `ask` rule opens a question, and refuses the call where nobody can answer, as under `claude -p`). The permission mode's own asks stop no script call. In exclusive mode a narrow rule on a hidden built-in (`Bash(whoami:*)`) doesn't hold, because the denial of all of Bash hides it from the mod; rules on other tools do. `file().exists()` is a `test -e` call of the Bash tool, so it passes through the same hooks.
+  - Permissions: a `repl` call asks no permission of its own, since it is answered at `tool.call`, ahead of the check (with `showPictures` off; the verifier ran `repl` in `default`, `acceptEdits`, `plan` and `dontAsk` modes under `claude -p` with no allow rule). The tool calls a script makes go through `$.tool.call`: hooks (PreToolUse, other mods' `tool.call` hooks) run on each, and the mod applies the person's `deny` and `ask` rules first (an `ask` rule opens a question that shows the call's whole input; it refuses the call where nobody can answer, as under `claude -p`, and where the question would pass the dialog's limit of 2,000 characters). The permission mode's own asks stop no script call. In exclusive mode a narrow rule on a hidden built-in (`Bash(whoami:*)`) doesn't hold, because the denial of all of Bash hides it from the mod; rules on other tools do. `file().exists()` is a `test -e` call of the Bash tool, so it passes through the same hooks.
 - **omp features left out of this MVP.** Snapcompact, omp's soft compaction, idle compaction, TTSR rules on streamed text (Claude Code can't take back text it has already shown), and multi-vendor models.
 
 ## Engineering loop

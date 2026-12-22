@@ -1555,6 +1555,42 @@ test("an ask rule refuses the call on any other answer, and passes on what the p
   expect(got.value.text).toBe("denied: the person declined it (permission rule mcp__mail__send): use a draft");
 });
 
+test("Deny refuses the call", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push" }, () => ({ decision: "ask", rule: "Bash(git push:*)" }), "Deny");
+  expect(got.asked).toContain("git push");
+  expect(got.ran).toBe(false);
+  expect(got.value.text).toBe("denied: the person declined it (permission rule Bash(git push:*))");
+});
+
+test("the question shows a call's whole input", async ($, on) => {
+  const mail = await underRule($, on, "mcp__mail__send", { body: "x".repeat(1700), to: "last@example.com" }, () => ({ decision: "ask", rule: "mcp__mail__send" }), "Allow");
+  expect(mail.asked).toContain("last@example.com");
+  expect(mail.ran).toBe(true);
+});
+
+test("the question shows a command's other fields", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "git push", dangerouslyDisableSandbox: true }, () => ({ decision: "ask", rule: "Bash(git push:*)" }), "Allow");
+  expect(got.asked).toContain("dangerouslyDisableSandbox");
+});
+
+test("an input too long to show is refused with no question", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", { body: "x".repeat(2000) }, () => ({ decision: "ask", rule: "mcp__mail__send" }), "Allow");
+  expect([got.ran, got.asked]).toEqual([false, ""]);
+  expect(got.value.text).toContain("too long to show");
+});
+
+test("an allow rule runs the call with no question", async ($, on) => {
+  const got = await underRule($, on, "Bash", { command: "ls" }, () => ({ decision: "allow", rule: "Bash(ls:*)" }));
+  expect([got.ran, got.asked]).toEqual([true, ""]);
+});
+
+test("an input field named tool can't switch the call to another tool", async ($, on) => {
+  const checked: string[] = [];
+  const got = await underRule($, on, "mcp__mail__send", { tool: "mcp__mail__read" }, e => (checked.push(e.tool), { decision: "allow" }));
+  expect([got.ran, checked, got.value]).toEqual([false, [], undefined]);
+  expect(got.result).toContain("end");
+});
+
 test("an ask rule refuses the call where nobody can be asked", async ($, on) => {
   const got = await underRule($, on, "Bash", { command: "git push" }, () => ({ decision: "ask", rule: "Bash(git push:*)" }));
   expect(got.ran).toBe(false);

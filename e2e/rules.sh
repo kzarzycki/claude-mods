@@ -40,8 +40,9 @@ fi
 # The first Enter answers a new checkout's import question. The person answers Allow only after 40 s: past
 # the ~10 s a tool.call hook may wait on an ordinary promise, and past the 30 s after which the script moves to the background.
 if want asked && model "the ask dialog"; then
-  claude_tty "$T/asked.log" 40 "" "Make exactly one repl call with this code, then stop: await \$\`touch $T/allowed\`; 'touched'" "" -- "${R[@]}" --allowedTools "mcp__code-mode__repl"
+  claude_tty "$T/asked.log" 40 "" "Make exactly one repl call with this code, then stop: await \$\`touch $T/allowed && : \${'x'.repeat(1400)} the-end\`; 'touched'" "" -- "${R[@]}" --allowedTools "mcp__code-mode__repl"
   expect "an ask rule opens the question, naming the rule" "$T/asked.log" 'your rule Bash\(touch:\*\) asks first'
+  expect "the question shows a long command to its end" "$T/asked.log" '^ *│ .*the-end *$'
   if [ -e "$T/allowed" ]; then pass "Allow runs the command"; else fail "Allow didn't run the command (see $T/asked.log)"; fi
 fi
 
