@@ -34,6 +34,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { constants, runInThisContext } from "node:vm";
 import { join, resolve } from "node:path";
 
 type Event =
@@ -399,53 +400,79 @@ const builtins = new Set(Object.keys(g));
 // Bun's REPL transform parses the script: its last expression's value comes back as { value }, and
 // its top-level declarations and static imports become globals, so the next script has them.
 
-const replMode = new Bun.Transpiler({ loader: "js", replMode: true } as any), printer = new Bun.Transpiler({ loader: "js" });
+const replMode = new Bun.Transpiler({ loader: "js", replMode: true } as any), printer = new Bun.Transpiler({ loader: "js", deadCodeElimination: false });
 // A Bun before 1.3.7 ignores replMode, and every script would answer nothing; one before 1.3.10 breaks static imports.
 const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transformSync('import "x";1'));
 
-/** The transform refuses a top-level `return` beside a top-level `await`, so on that path each `return`
- *  goes through it as a `throw` and comes back after. A bare one has a marker of its own. */
-const hideReturns = (code: string) =>
-  code.replace(/(?<![.\w$])return\b(?!\s*:)([ \t]*(?:[;}\n]|\/\/|$))?/g, (_m, bare?: string) => (bare === undefined ? "throw __ret =" : `throw __ret0${bare}`));
-const showReturns = (js: string) => js.replace(/throw __ret(?:0\b| =)/g, "return");
+/** In the names that stand in for a script's text while Bun works on it. Random, so no script contains
+ *  it, and putting the text back changes nothing else, strings included. */
+const MARK = `__repl_${crypto.randomUUID().replaceAll("-", "")}`;
+const BARE = `throw ${MARK}_bare`, WITH = `throw ${MARK}_with =`, OUT = `${MARK}_out`;
+const IMPORT = /^[ \t]*import\b(?!\s*[.(])[^;'"`]*(["'])[^"'\n]*\1(?:\s*with\s*\{[^}]*\})?[ \t]*;?/gm;
+
+/** The transform refuses a top-level `return` beside a top-level `await`, and leaves one without `await`
+ *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. As a
+ *  function's body the script prints with no comments and every `return` ended by its `;`; an import can't
+ *  stand in a function, so a name holds its place. */
+function hideReturns(code: string): string {
+  const imports: string[] = [];
+  const body = code.replace(IMPORT, m => `${MARK}_${imports.push(m) - 1}_;`);
+  const printed = printer.transformSync(`async function f(){${body}\n}`);
+  return printed.slice(printed.indexOf("{") + 1, printed.lastIndexOf("}"))
+    .replace(/(?<![.\w$])return(?=;| (?!=))/g, (_m, at: number, all: string) => (all[at + 6] === ";" ? BARE : WITH))
+    .replace(new RegExp(`${MARK}_(\\d+)_;`, "g"), (_m, n) => imports[n]!);
+}
+const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
+
+const parseErrors = (err: any): any[] => err?.errors ?? [err];
+const topReturn = (e: any) => /^Top-level return/.test(e?.message);
+/** What the parser refuses in this code; a top-level `return` shows only beside an `await`. */
+function refusals(code: string): any[] {
+  try {
+    printer.transformSync(code);
+    return [];
+  } catch (err) {
+    return parseErrors(err);
+  }
+}
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
 /** Without semicolons, a last expression that starts a line with [ or ( reads as an index into, or a call
- *  of, the line above (`const r = await f()⏎[r.a, r.b]`). No script means that, so it gets its `;`. */
+ *  of, the line above (`const r = await f()⏎[r.a, r.b]`). No script means that, so it gets its `;`, unless
+ *  the lines above don't stand on their own (`const xs =⏎[1, 2]`). */
 function splitTail(code: string): string {
-  for (const { index } of [...code.matchAll(/^[[(]/gm)].reverse()) {
+  for (const { index } of [...code.matchAll(/^[ \t]*[[(]/gm)].reverse()) {
     try {
-      new AsyncFunction(`return (${code.slice(index).trimEnd().replace(/;$/, "")}\n)`);
-      return `${code.slice(0, index)};${code.slice(index)}`;
+      new AsyncFunction(`return (${printer.transformSync(code.slice(index)).trimEnd().replace(/;$/, "")}\n)`);
     } catch {
-      // not an expression from this line on
+      continue; // not an expression from this line on
     }
+    if (refusals(code.slice(0, index)).every(topReturn)) return `${code.slice(0, index)};${code.slice(index)}`;
   }
   return code;
 }
 
-const parseErrors = (err: any): any[] => err?.errors ?? [err];
-
 function transform(code: string): { js: string; source: string } {
   if (!canCompile) throw new Error(`code-mode needs Bun 1.3.10 or newer to run scripts; this is ${Bun.version}`);
+  if (/\breturn\b/.test(code) && refusals(`await 0;${code}`).some(topReturn)) {
+    try {
+      const source = hideReturns(code);
+      return { js: replMode.transformSync(source), source };
+    } catch {
+      // the script's own errors, below
+    }
+  }
   try {
     return { js: replMode.transformSync(code), source: code };
   } catch (err) {
-    if (parseErrors(err).some(e => /^Top-level return/.test(e?.message))) {
-      const source = hideReturns(code);
-      try {
-        return { js: replMode.transformSync(source), source };
-      } catch {
-        // the script's own errors, below
-      }
-    }
-    const e = parseErrors(err).find(e => !/^Top-level return/.test(e?.message)) ?? parseErrors(err)[0];
+    const e = parseErrors(err).find(e => !topReturn(e)) ?? parseErrors(err)[0];
     throw new SyntaxError(e?.position ? `${e.message} (line ${e.position.line}: ${cut(e.position.lineText.trim(), 200)})` : String(e?.message ?? e));
   }
 }
 
-const VALUE = /\n  return \{\n    __proto__: null,\n    value: ([\s\S]*)\n  \};\n\}\)\(\);\s*$/;
+/** What the transform ends a script that has a value with, around the value. */
+const ANSWER = "\n  return {\n    __proto__: null,\n    value: ", END = "\n  };\n})();";
 const squash = (s: string) => s.replace(/\s/g, "");
 
 /** Whether a script's value is only what its last declaration or import bound: `const big = await …`
@@ -460,24 +487,23 @@ function declares(value: string, printed: string): boolean {
 function compile(code: string, cwd: string): () => Promise<unknown> {
   const { js, source } = transform(splitTail(code));
   const printed = printer.transformSync(source);
-  const [, value] = VALUE.exec(js) ?? [];
+  const at = js.trimEnd().endsWith(END) ? js.lastIndexOf(ANSWER) : -1;
+  const value = at < 0 ? undefined : js.slice(at + ANSWER.length, js.lastIndexOf(END));
   const silent = value !== undefined && declares(value, printed);
   // The transform turns `let x;` into a bare `var x;`, which would keep an earlier script's x.
   // ponytail: reads single-line `let` statements only; `let a = {⏎…⏎}, x;` keeps the old x.
   const hoisted = [...js.matchAll(/^var (.+);$/gm)].flatMap(m => m[1]!.split(", "));
   const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
-  const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets));
-  let body = showReturns(js);
-  // A relative import resolves from the script's folder, not the kernel's.
-  // ponytail: found by its text, so the same `import("./x")` inside a string is resolved too.
-  for (const { path } of printer.scanImports(source))
-    if (path.startsWith(".")) body = body.replaceAll(`import(${JSON.stringify(path)})`, () => `import(${JSON.stringify(resolve(cwd, path))})`);
+  const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
+  // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
+  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
   return async () => {
     for (const n of fresh) g[n] = undefined;
-    const out = await (0, eval)(body);
-    // The transform's own answer has no prototype; anything else is what a `return` gave.
-    const wrapped = out !== null && typeof out === "object" && Object.getPrototypeOf(out) === null && Object.keys(out).join() === "value";
-    return wrapped ? (silent ? undefined : out.value) : out;
+    // Run as a file in the script's folder, which is where its relative imports resolve from. The code is a
+    // function that it calls on its last line; called from here, an error's stack starts with the error.
+    const run = runInThisContext(body.replace(/\(\);\s*$/, ""), { filename: join(cwd, "repl.js"), importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+    const out = await (typeof run === "function" ? run() : run);
+    return value !== undefined && out !== null && typeof out === "object" && Object.hasOwn(out, OUT) ? (silent ? undefined : out[OUT]) : out;
   };
 }
 
