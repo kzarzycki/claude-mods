@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The person's deny and ask rules on the calls a repl script makes (spec #97). E2E_CASES="deny exclusive" runs
-# only those cases; every case but `asked` runs through /repl and makes no model call.
+# only those cases; every case but `asked` and `long` runs through /repl and makes no model call.
 source "$(dirname "$0")/lib.sh"
 T=$(cd "$(mktemp -d)" && pwd -P)
 mkdir "$T/closed"; echo hidden-text > "$T/closed/a.txt"; echo open-text > "$T/open.txt"
@@ -40,10 +40,18 @@ fi
 # The first Enter answers a new checkout's import question. The person answers Allow only after 40 s: past
 # the ~10 s a tool.call hook may wait on an ordinary promise, and past the 30 s after which the script moves to the background.
 if want asked && model "the ask dialog"; then
-  claude_tty "$T/asked.log" 40 "" "Make exactly one repl call with this code, then stop: await \$\`touch $T/allowed && : \${'x'.repeat(1400)} the-end\`; 'touched'" "" -- "${R[@]}" --allowedTools "mcp__code-mode__repl"
+  claude_tty "$T/asked.log" 40 "" "Make exactly one repl call with this code, then stop: await \$\`touch $T/allowed\`; 'touched'" "" -- "${R[@]}" --allowedTools "mcp__code-mode__repl"
   expect "an ask rule opens the question, naming the rule" "$T/asked.log" 'your rule Bash\(touch:\*\) asks first'
-  expect "the question shows a long command to its end" "$T/asked.log" '^ *│ .*the-end *$'
   if [ -e "$T/allowed" ]; then pass "Allow runs the command"; else fail "Allow didn't run the command (see $T/asked.log)"; fi
+fi
+
+# A command too long for one question (2,000 characters) is shown in parts: the first Enter after the prompt asks
+# for the next part, the second one allows the call.
+if want long && model "the ask dialog in parts"; then
+  claude_tty "$T/long.log" 20 "" "Make exactly one repl call with this code, then stop: await \$\`touch $T/long && : \${'x'.repeat(2500)} the-end\`; 'touched'" "" "" -- "${R[@]}" --allowedTools "mcp__code-mode__repl"
+  expect "a long command is shown in parts" "$T/long.log" 'part 1 of 2'
+  expect "the last part shows the command's end" "$T/long.log" '^ *│ .*the-end *$'
+  if [ -e "$T/long" ]; then pass "Allow on the last part runs it"; else fail "Allow on the last part didn't run it (see $T/long.log)"; fi
 fi
 
 if want exclusive; then

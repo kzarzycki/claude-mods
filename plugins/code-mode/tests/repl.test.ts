@@ -1502,13 +1502,17 @@ test("with showPictures off, a script's pictures are neither shown nor noted, at
   expect((await $.command.run({ command: "repl", args: "the script", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } } as any)).text).toBe("=> 1");
 });
 
-/** One script that calls `tool` once under `verdict`: whether the call ran, what the script got, and the question asked. */
-async function underRule($: any, on: On, tool: string, args: object, verdict: (e: any) => any, answer?: string) {
-  const got = { ran: false, asked: "", result: "", value: undefined as any };
+/** One script that calls `tool` once under `verdict`: whether the call ran, what the script got, and what was asked. Several answers go to
+ *  one question each. A question over 2,000 characters is refused, as Claude Code does. */
+async function underRule($: any, on: On, tool: string, args: object, verdict: (e: any) => any, ...answers: string[]) {
+  const got = { ran: false, asked: "", options: [] as string[], result: "", value: undefined as any };
   on("tool.call", ($, e: any, next) => {
     if (e.tool === tool) return (got.ran = true), { result: "ran" as never, text: "ran" };
     if (e.tool !== "AskUserQuestion") return next(e);
-    const q = (got.asked = e.questions[0].question);
+    const q = e.questions[0].question, answer = answers.shift();
+    if (q.length > 2000) return { deny: "too long" };
+    got.asked += q;
+    got.options.push(e.questions[0].options.map((o: any) => o.label).join("/"));
     return answer === undefined ? { deny: "nobody to ask" } : ({ result: { questions: e.questions, answers: { [q]: answer } } as never, text: answer });
   });
   // The mod's check comes first and gets the verdict. The kit's own check inside $.tool.call, which a session
@@ -1573,10 +1577,19 @@ test("the question shows a command's other fields", async ($, on) => {
   expect(got.asked).toContain("dangerouslyDisableSandbox");
 });
 
-test("an input too long to show is refused with no question", async ($, on) => {
-  const got = await underRule($, on, "mcp__mail__send", { body: "x".repeat(2000) }, () => ({ decision: "ask", rule: "mcp__mail__send" }), "Allow");
-  expect([got.ran, got.asked]).toEqual([false, ""]);
-  expect(got.value.text).toContain("too long to show");
+const long = { body: Array.from({ length: 900 }, (_, i) => i).join(" "), to: "last@example.com" };
+const askMail = () => ({ decision: "ask", rule: "mcp__mail__send" });
+
+test("a long input is asked about in parts, and only the last one offers Allow", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", long, askMail, "Show more", "Allow");
+  expect(got.options).toEqual(["Show more/Deny", "Allow/Deny"]);
+  expect(got.asked.replace(/\nShow the next part\?A repl script.*part 2 of 2:\n/, "")).toContain(JSON.stringify(long, null, 1));
+  expect(got.ran).toBe(true);
+});
+
+test("Deny on a part of a long input refuses the call", async ($, on) => {
+  const got = await underRule($, on, "mcp__mail__send", long, askMail, "Deny", "Allow");
+  expect([got.ran, got.options.length]).toEqual([false, 1]);
 });
 
 test("an allow rule runs the call with no question", async ($, on) => {

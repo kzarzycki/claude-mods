@@ -427,15 +427,20 @@ async function ruling($: EngineInterface, tool: string, input: object): Promise<
   // The whole input, since Allow covers all of it. A command stands on its own lines; its other fields follow.
   const { command, ...rest } = input as { command?: unknown };
   const shown = tool === "Bash" ? `${command}\n${JSON.stringify(rest)}` : JSON.stringify(input, null, 1);
-  const question = `A repl script wants to call ${tool} (your rule ${rule} asks first):\n${shown}\nAllow it?`;
-  if (question.length > MAX_QUESTION) return `the permission rule ${rule} asks the person first, and the call's input is too long to show them: ${shown.length} characters, ${question.length - MAX_QUESTION} too many`;
-  let answer: string;
-  try {
-    answer = await $.ui.ask(question, { options: ["Allow", "Deny"], header: "Permission" });
-  } catch {
-    return `the permission rule ${rule} asks the person first, and nobody answered`;
+  // An input too long for one question comes in parts, and only the last one offers Allow.
+  const head = `A repl script wants to call ${tool} (your rule ${rule} asks first)`;
+  const room = Math.max(1, MAX_QUESTION - head.length - 60);
+  const parts = Math.ceil(shown.length / room);
+  for (let i = 1; i <= parts; i++) {
+    const [go, ask] = i === parts ? ["Allow", "Allow it?"] : ["Show more", "Show the next part?"];
+    let answer: string;
+    try {
+      answer = await $.ui.ask(`${head}${parts > 1 ? `, part ${i} of ${parts}` : ""}:\n${shown.slice((i - 1) * room, i * room)}\n${ask}`, { options: [go, "Deny"], header: "Permission" });
+    } catch {
+      return `the permission rule ${rule} asks the person first, and nobody answered`;
+    }
+    if (answer !== go) return `the person declined it (permission rule ${rule})${answer === "Deny" ? "" : `: ${answer}`}`;
   }
-  return answer === "Allow" ? undefined : `the person declined it (permission rule ${rule})${answer === "Deny" ? "" : `: ${answer}`}`;
 }
 /** The longest question $.ui.ask takes, in characters; it rejects a longer one as if nobody had answered. */
 const MAX_QUESTION = 2000;
