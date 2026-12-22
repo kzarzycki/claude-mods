@@ -415,7 +415,7 @@ async function isExclusive($: EngineInterface): Promise<boolean> {
 /** Why the person's deny and ask rules refuse a script's call, or undefined when it may run. $.tool.call
  *  skips those rules (they bind the model's calls), so the verdict is asked for here. Only a verdict a rule
  *  decided counts: the permission mode's own asks don't stop a script. */
-async function ruling($: EngineInterface, tool: string, input: object, run: Run): Promise<string | undefined> {
+async function ruling($: EngineInterface, tool: string, input: object): Promise<string | undefined> {
   const { decision, rule } = await $.tool.check({ tool, input });
   if (rule === undefined || decision === "allow") return;
   if (decision === "deny") {
@@ -432,7 +432,6 @@ async function ruling($: EngineInterface, tool: string, input: object, run: Run)
   } catch {
     return `the permission rule ${rule} asks the person first, and nobody answered`;
   }
-  if (run.signal?.aborted || run.cancelled) return "the script was stopped while the person was asked";
   return answer === "Allow" ? undefined : `the person declined it (permission rule ${rule})${answer === "Deny" ? "" : `: ${answer}`}`;
 }
 /** How much of a call's input the ask-rule question shows. */
@@ -443,7 +442,8 @@ const SHOWN = 2000;
 async function hostCall($: EngineInterface, kind: string, p: any, run: Run, call: Call): Promise<unknown> {
   if (kind === "tool") {
     if (p.tool === TOOL_ID) throw new Error("a script can't call repl itself");
-    const refused = await ruling($, String(p.tool), p.args ?? {}, run);
+    let refused = await ruling($, String(p.tool), p.args ?? {});
+    if (run.signal?.aborted || run.cancelled) refused = "the script was stopped before the call ran";
     const r = refused === undefined ? await $.tool.call({ tool: String(p.tool), ...(p.args ?? {}) }) : { deny: refused };
     if (r.deny !== undefined) {
       call.denied = r.deny;

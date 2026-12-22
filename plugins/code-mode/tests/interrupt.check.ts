@@ -54,7 +54,7 @@ for (const [name, reply, sent, during = {}] of cases) {
   const engine = {
     clock: { now: async () => 0, sleep: async () => {} },
     session: { cwd: async () => (await Promise.resolve(), during.cwd?.(() => controller.abort()), "/repo") },
-    tool: { call: async () => (await Promise.resolve(), during.tool?.(() => controller.abort()), { result: "contents" }) },
+    tool: { check: async () => ({ decision: "allow" }), call: async () => (await Promise.resolve(), during.tool?.(() => controller.abort()), { result: "contents" }) },
     agent: { spawn: async () => (await Promise.resolve(), during.spawn?.(() => controller.abort()) ?? { agentId: "a0" }) },
     http: { fetch: async (url: string) => {
       const path = new URL(url).pathname;
@@ -67,6 +67,25 @@ for (const [name, reply, sent, during = {}] of cases) {
   console.log(`${ok ? "ok  " : "FAIL"} ${name}`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ requests, result })));
 }
+// A script stopped while its call waits on the permission rules: the call never runs, even after an Allow.
+for (const decision of ["allow", "ask"]) {
+  const controller = new AbortController();
+  const ran: string[] = [];
+  const engine = {
+    clock: { now: async () => 0, sleep: async () => {} },
+    session: { cwd: async () => "/repo" },
+    ui: { ask: async () => (controller.abort(), "Allow") },
+    tool: {
+      check: async () => (decision === "ask" || controller.abort(), { decision, rule: "Edit" }),
+      call: async (p: { tool: string }) => (ran.push(p.tool), { result: "ok" }),
+    },
+    http: { fetch: async (url: string) => ({ ok: true, text: JSON.stringify(url.endsWith("/run") ? toolCall : { ok: true }) }) },
+  };
+  await hooks.get("repl")!(engine, { code: "x" }, { signal: controller.signal });
+  const ok = ran.length === 0;
+  console.log(`${ok ? "ok  " : "FAIL"} a script stopped while its call's verdict is "${decision}": the call never runs`);
+  if (!ok) (failed++, console.log("     ", JSON.stringify(ran)));
+}
 // An interrupted script lists what its calls did: the Edit ran, the Bash was still running at the stop.
 {
   const controller = new AbortController();
@@ -75,7 +94,7 @@ for (const [name, reply, sent, during = {}] of cases) {
   const engine = {
     clock: { now: async () => 0, sleep: async () => {} },
     session: { cwd: async () => "/repo" },
-    tool: { call: async (p: { tool: string }) => (await Promise.resolve(), p.tool === "Bash" && controller.abort(), { result: "ok" }) },
+    tool: { check: async () => ({ decision: "allow" }), call: async (p: { tool: string }) => (await Promise.resolve(), p.tool === "Bash" && controller.abort(), { result: "ok" }) },
     http: { fetch: async (url: string, init: { body?: string }) => {
       const path = new URL(url).pathname;
       const callId = JSON.parse(init.body ?? "{}").callId;
