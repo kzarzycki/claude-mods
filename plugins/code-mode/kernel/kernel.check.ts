@@ -357,6 +357,7 @@ try {
   }
   // Every layout of a `return` ends a script as it ends a function: same value, same side effects.
   const layouts = [], differ = [];
+  let compared = 0;
   for (const start of ["", "await 0; ", "/* 中 don't */ await 0; "])
     for (const guard of ["", "if (true) ", "if (false) ", "if (false) 0; else "])
       for (const gap of [" ", "\n", " /* a */ ", "/* a\nb */", " // a\n", " /* a */ /* b\n */ "])
@@ -365,16 +366,18 @@ try {
             layouts.push(`${start}${guard}return${gap}${value}${end}`, `${start}{ ${guard}return${gap}${value} } return 'after' + ran.length`);
   for (const code of new Set(layouts)) {
     const ran: number[] = [];
-    let want;
+    let plain;
     try {
-      want = await new (async () => {}).constructor("ran", code)(ran);
+      plain = new (async () => {}).constructor("ran", code);
     } catch {
       continue; // an `else` with no `if`
     }
+    compared++;
+    const want = await plain(ran);
     const r = await run(`var ran = []; ${code}`), after = (await run("ran.join()")).value;
     if (r.status !== "done" || r.value !== (want === undefined ? undefined : String(want)) || after !== ran.join()) differ.push({ code, want, ran, r });
   }
-  check(`${new Set(layouts).size} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
+  check(`${compared} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
   // Another script moves the process's folder before the import runs.
   await run("var moved = Promise.withResolvers(), imported = Promise.withResolvers(); 0");
   const [mine] = await Promise.all([
