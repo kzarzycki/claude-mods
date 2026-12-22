@@ -14,8 +14,9 @@ import type { EngineInterface, Register } from "claude-code";
 // prompt.context hooks, but not tool.describe, and a description set there reaches the model whole
 // (the 4,096-character cap is on $.tool.register's description). Two modes:
 // - preferred: the other tools stay; the section says repl is the better way for most work.
-// - exclusive: the session denies the built-ins (`--disallowedTools Bash Read ...`) and repl is
-//   the one way; scripts still reach those tools (ruling, below, lets that denial through).
+// - exclusive: repl is the one way, and scripts still reach the built-ins the model doesn't have. Either
+//   the `mode` option asks for it and the mod hides them (tool.offer, below), or the session denies them
+//   (`--disallowedTools Bash Read ...`; ruling, below, lets that denial through).
 
 const TOOL = "repl";
 const TOOL_ID = "mcp__code-mode__repl";
@@ -23,7 +24,7 @@ const DESCRIPTION = "Run JavaScript in a persistent REPL: shell commands, file r
 
 /** The built-ins whose absence means the session runs repl as its one way to work. */
 const EXCLUSIVE_WHEN_MISSING = ["Bash", "Read", "Edit"];
-/** The built-ins exclusive mode hides from the model with a denial of the whole tool; its scripts still call them. */
+/** The built-ins exclusive mode hides from the model; its scripts still call them. */
 const HIDDEN_WHEN_EXCLUSIVE = new Set([...EXCLUSIVE_WHEN_MISSING, "Write", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch"]);
 /** The `mode` option, set at register. */
 let mode = "auto";
@@ -152,7 +153,7 @@ export const systemGuide = ([mode, after, limit, pictures]: string[]) => section
 export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0, showPictures = false): string {
   return `# Code Mode
 ${OPENER[mode]}
-The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations at the start of a line persist; indented ones stay in their script. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. \`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below. The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
+The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations persist, wherever they stand on a line; but one inside a function, or a \`const\`, \`let\` or \`class\` inside a block, stays there. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. \`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below. The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
 Scripts can run side by side (a subagent in another folder, say) and the process has one working directory, so a relative path in a raw Bun or Node call (\`fs\`, \`Bun.write\`, \`Bun.file\`) may land in another script's folder: pass absolute paths to those, or use \`file\`, \`write\`, \`edit\` and \`$\`, which resolve against your script's own folder.
 What a \`repl\` call costs: each call is a full model round-trip — the whole conversation is re-read before your script runs, and you wait for the reply — while the work inside a script (shell commands, file reads, searches, tool calls) is comparatively free, and runs concurrently when you fan it out with \`Promise.all\`. So the expensive thing is coming back to decide, not doing more in one go: gather what a decision could plausibly need in the script you are already writing, and come back for another call when the next step depends on what this one shows you. On the happy path keep going in the same script: write the next steps with in-script checks (if the tests pass, commit, push and open the PR), and stop and return on the first failure with what failed.
 What a script prints costs too: what it returns or logs joins the conversation every later call re-reads. About 150 lines of output cost as much as one more call, so search first and print ranges of long files (\`file(p).slice(offset, limit)\`), summarise data files and logs inside the script (counts, shapes, the odd rows), and after an edit return the failing tests and \`git diff --stat\` unless you mean to review the diff. This is about how much you print, not how much you check: run every check you would, and return what it found. Don't write a temp file just to feed a shell command: pipe the text through a heredoc in the \`$\` template (\`\` $\`git commit -F - <<'EOF' \`\`, the message on the lines after it, then \`\` EOF\` \`\` on a line of its own; splice a message held in a variable as \`\${{raw: msg}}\`, since a bare \`\${msg}\` arrives single-quoted), because generic temp paths get clobbered by parallel agents.
@@ -419,8 +420,8 @@ async function ruling($: EngineInterface, tool: string, input: object): Promise<
   const { decision, rule } = await $.tool.check({ tool, input });
   if (rule === undefined || decision === "allow") return;
   if (decision === "deny") {
-    // ponytail: the first matching rule is all the verdict names, so exclusive mode's denial of a whole
-    // built-in hides a narrower deny or ask rule on it. Hiding the built-ins at tool.offer would lift that.
+    // ponytail: the first matching rule is all the verdict names, so a session that hides the built-ins with
+    // a denial of the whole tool hides a narrower deny or ask rule on it. The `mode` option hides them without one.
     if (HIDDEN_WHEN_EXCLUSIVE.has(rule) && (await isExclusive($))) return;
     return `the permission rule ${rule} denies it`;
   }
@@ -902,6 +903,9 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "repl", description: "code-mode REPL: `/repl vars`, `/repl reset`, `/repl jobs`, `/repl stop N`, or `/repl <code>` to run a script yourself", argumentHint: "vars | reset | jobs | stop N | <code>" });
     return next(e);
   });
+
+  // With the option set, the model is offered none of the built-ins; $.tool.call still runs them for a script.
+  if (mode === "exclusive") on("tool.offer", async ($, e, next) => (HIDDEN_WHEN_EXCLUSIVE.has(e.tool) ? { isOffered: false } : next(e)));
 
   // The Code Mode guide as the tool's description.
   on("tool.describe", { tool: TOOL_ID }, async ($, e, next) => {

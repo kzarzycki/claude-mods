@@ -302,6 +302,107 @@ try {
   const semi3 = await run("for (let i = 0; i < 2; i++) {}");
   check("a value after ; on the last line is the value", semi.value === "got 2" && semi2.value === "3" && semi3.status === "done" && semi3.value === undefined, { semi, semi2, semi3 });
 
+  // Bun's REPL transform finds the value and the declarations wherever they stand on a line.
+  const one = await run("const loopXs = []; for (const i of [1, 2]) { loopXs.push(i); } loopXs.join('-')");
+  const two = await run("const sameA = 1; const sameB = 2; sameA + sameB");
+  const three = await run("  const indented = 3\n  indented + sameB");
+  const four = await run("[sameB, indented, loopXs.length].join()");
+  check("a value after } and declarations anywhere on a line are kept", one.value === "1-2" && two.value === "3" && three.value === "5" && four.value === "2,3,2", { one, two, three, four });
+
+  const quiet = [];
+  for (const code of ["const big = await 'big'", "let q1 = 1, q2 = 2", "const { length: qLen } = 'abc'", "class QuietK {}", "import quietFs from 'node:fs'", "import 'node:fs'", "const big2 = `a\n  b`"]) quiet.push(await run(code));
+  const loud = [];
+  for (const code of ["q1 = 5", "let q3; q3 = 6", "({ a: 1 })", "q1 === 5 ? (await 'yes').length : 'no'", "big2.length", "'text'", "[qLen, typeof QuietK, typeof quietFs.existsSync].join()"]) loud.push((await run(code)).value);
+  check("a script that ends in a declaration or import answers nothing, one that ends in an expression its value", quiet.every(r => r.status === "done" && r.value === undefined) && loud.join("|") === "5|6|a: 1|3|5|text|3,function,function", { quiet, loud });
+
+  // The compiler edits code only: a value's line above, a return's comment and the text in a string stay as written.
+  mkdirSync(join(dir, "near"));
+  writeFileSync(join(dir, "near", "n.mjs"), "export default 73");
+  const exact: [code: string, value: string | undefined][] = [
+    ["const init =\n[1, 2, 3]\nconst arrow = x =>\n(x + 1)\ninit.length + arrow(1)", "5"],
+    ["const late =\n[4, 5]", undefined],
+    ["late.length", "2"],
+    ["var kept = 7", undefined],
+    ["const page = `\nlet kept;\n`; var kept; kept", "7"],
+    ["const flat = [1, 2]\n  [flat.length, flat[0]].join()", "2,1"],
+    ["const nums = [1, 2]\n[nums.length, nums[0]].join(); // both", "2,1"],
+    ["await 0; if (true) return /*skip*/\nglobalThis.effect = 123", undefined],
+    ["typeof effect", "undefined"],
+    ["const past = 1; if (false) return; past", "1"],
+    ["await 0; return /*done*/;", undefined],
+    ["await 0; return { return() { return 1 } }.return()", "1"],
+    ["import { sep } from 'node:path'\nawait 0\nreturn `a\nimport x from 'y'\nreturn 5` + sep", "a\nimport x from 'y'\nreturn 5/"],
+    ["import { sep as s1 } from 'node:path'; import { basename } from 'node:path'; await 0; return basename('/abc') + s1", "abc/"],
+    ["const word = 'import'; import { sep as s2 } from 'node:path'; await 0; return word + s2", "import/"],
+    ["const é = 'żółć'; import { extname } from 'node:path'; await 0; return é + extname('a.b')", "żółć.b"],
+    ["// 从项目目录读取配置文件，检查路径和文件名，然后返回导入结果。\nimport { sep as s3 } from 'node:path'; await 0; return 'imported ' + s3", "imported /"],
+    ["import { 'sep' as s4 /* don't */ } from 'node:path'; await 0; return s4", "/"],
+    ["await 0; if (false) return\nelse return 'a' + 2 // return\n", "a2"],
+    ["await 0; if (false) return 1; return { return: 'r' }.return", "r"],
+    ["await 0; return\n(5); 6", undefined],
+    ["if (false) return 1; return {\n__proto__: null,\nvalue: 42 }", "value: 42"],
+    ["await 0; { return // nothing\n5 }", undefined],
+    ["const open = `\nvar open = '(';\nimport x from 'y'; return\n`; await 0; return open.length", "43"],
+    [`const codeText = "throw __ret = value; return;"; await 0; return codeText`, "throw __ret = value; return;"],
+    [`const spec = 'import("./near/n.mjs")'; [(await import("./near/n.mjs")).default, spec].join()`, `73,import("./near/n.mjs")`],
+    ["const which = 'n'; (await import(`./near/${which}.mjs`)).default", "73"],
+    ["const only = Object.assign(Object.create(null), { value: 5 }); return only", "value: 5"],
+    ["return { __proto__: null, value: 42 }", "value: 42"],
+  ];
+  const wrong = [];
+  for (const [code, value] of exact) {
+    const r = await run(code);
+    // A null-prototype object is shown whole, however it is laid out.
+    if (r.status !== "done" || (value?.startsWith("value: ") ? !/value"?: (5|42)\b/.test(r.value) : r.value !== value)) wrong.push({ code, r });
+  }
+  // Every layout of a `return` ends a script as it ends a function: same value, same side effects.
+  const layouts = [], differ = [];
+  for (const start of ["", "await 0; ", "/* 中 don't */ await 0; "])
+    for (const guard of ["", "if (true) ", "if (false) ", "if (false) 0; else "])
+      for (const gap of [" ", "\n", " /* a */ ", "/* a\nb */", " // a\n", " /* a */ /* b\n */ "])
+        for (const value of ["", "ran.push(1)", "(ran.push(1), 'v')", "[ran.push(1)].length", "`${ran.push(1)}`", "/a/.test('a')", "-1"])
+          for (const end of ["; ran.push(2); return ran.length", "\nran.push(2); return 'end' + ran.length", "\nelse ran.push(3); return ran.length", "; else ran.push(3); return ran.length"])
+            layouts.push(`${start}${guard}return${gap}${value}${end}`, `${start}{ ${guard}return${gap}${value} } return 'after' + ran.length`);
+  for (const code of new Set(layouts)) {
+    const ran: number[] = [];
+    let want;
+    try {
+      want = await new (async () => {}).constructor("ran", code)(ran);
+    } catch {
+      continue; // an `else` with no `if`
+    }
+    const r = await run(`var ran = []; ${code}`), after = (await run("ran.join()")).value;
+    if (r.status !== "done" || r.value !== (want === undefined ? undefined : String(want)) || after !== ran.join()) differ.push({ code, want, ran, r });
+  }
+  check(`${new Set(layouts).size} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
+  // Another script moves the process's folder before the import runs.
+  await run("var moved = Promise.withResolvers(), imported = Promise.withResolvers(); 0");
+  const [mine] = await Promise.all([
+    run("await moved.promise; try { return (await import('./near/n.mjs')).default } finally { imported.resolve() }"),
+    post("/run", { code: "moved.resolve(); await imported.promise", cwd: tmpdir() }),
+  ]);
+  check("a relative import resolves from its script's folder while another script runs elsewhere", mine.value === "73", mine);
+  const thrown = await run("const before = 1\nnotThere.x");
+  check("a script's error starts with the error", thrown.status === "error" && thrown.error.startsWith("ReferenceError: notThere"), thrown);
+  check("the compiler changes nothing in a script but what it has to", wrong.length === 0, wrong);
+
+  await run("let again = 'old', kept$ = 1; again");
+  const bare = await run("let again, kept$; if (false) again = 'new'; String(again) + String(kept$)");
+  const own = await run("var tally = 1; tally"), more = await run("var tally = tally + 1; tally");
+  check("`let x;` starts empty, `var x = x + 1` reads the earlier x", bare.value === "undefinedundefined" && own.value === "1" && more.value === "2", { bare, own, more });
+
+  const early = [];
+  for (const code of ["await 0; if (sameA) return 'r' + sameA; 5", "await 0\nif (!sameA) return;\nconst afterRet = [1].map(n => { return n + 1 })\nafterRet[0]", "await 0; if (sameA) return\n5", "await 0; const say = `return 1; return`; return say", "if (sameA) return { value: 3 }; 5"]) early.push((await run(code)).value);
+  check("a top-level return ends a script, beside a top-level await too", early.map(String).join("|") === "r1|2|undefined|return 1; return|value: 3" && (await run("afterRet.length")).value === "1", early);
+
+  const typo = await run("const okLine = 1\nawait okLine; const = 3");
+  check("a syntax error names its line", typo.status === "error" && /SyntaxError: .*\(line 2: await okLine; const = 3\)/.test(typo.error), typo);
+
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods/near.mjs"), "export default 'near'; export const far = 'far'");
+  const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
+  check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
+
   // Two scripts at once share one scope, and each one's events reach only its own caller.
   const a1 = await post("/run", { code: "const sharedA = 'from-a'\nconst gotA = await agent('wait')\ngotA + ' ' + fromB", cwd: dir });
   const b1 = await run("const fromB = sharedA + '-seen-by-b'\nawait $`echo b-ran`.text() + fromB");
@@ -376,6 +477,15 @@ try {
   const code3 = await Promise.race([k3.exited, Bun.sleep(3000).then(() => "still running")]);
   check("/stop exits the kernel and unlinks its socket", stop.ok === true && code3 === 0 && !existsSync(sock3), { stop, code3 });
   k3.kill();
+
+  // A Bun whose transpiler ignores replMode, as before 1.3.7, is refused by name.
+  const old = join(dir, "old-bun.ts"), sock5 = join(tmpdir(), `code-mode-check-${process.pid}-old.sock`);
+  writeFileSync(old, "Bun.Transpiler.prototype.transformSync = c => c");
+  const k5 = Bun.spawn([process.execPath, "--preload", old, join(import.meta.dir, "kernel.ts"), sock5, String(WAIT_MS)], { stdout: "pipe", stderr: "inherit" });
+  await k5.stdout.getReader().read();
+  const tooOld = await post("/run", { code: "1", cwd: dir }, sock5);
+  k5.kill();
+  check("a Bun without the REPL transform is refused, naming the version needed", tooOld.status === "error" && tooOld.error.includes("needs Bun 1.3.10 or newer"), tooOld);
 
   const vars = await get("/vars");
   check("/vars lists user globals", vars.vars.some((v: any) => v.name === "add") && !vars.vars.some((v: any) => v.name === "file"), vars);
