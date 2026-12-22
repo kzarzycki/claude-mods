@@ -395,138 +395,90 @@ g.require = createRequire(join(process.cwd(), "noop.js")); // re-rooted at each 
 
 const builtins = new Set(Object.keys(g));
 
-// ---- making top-level declarations survive the cell ----
-// ponytail: line-based rewrite of column-0 declarations, not a parser. Covers `const x =`, `let`,
-// `var`, destructuring, `function`, `class` and static imports at the start of a line; indented
-// declarations stay local to their cell. Upgrade path: a real parser (acorn) if models trip on it.
+// ---- compiling a script ----
+// Bun's REPL transform parses the script: its last expression's value comes back as { value }, and
+// its top-level declarations and static imports become globals, so the next script has them.
 
-/** Marks a line that starts inside a string, template or comment, so the column-0 rewrites below
- *  leave it alone (a template holding `class X` or `const y =` at a line start is text, not code). */
-const SHIELD = "\u0000";
-// ponytail: no regex literals (a quote inside /…/ throws the scan off until the next quote).
-function shield(code: string): string {
-  let out = "", mode = "", depth = 0;
-  const holes: number[] = []; // brace depth outside each open ${…} of a template
-  const take = (i: number) => (out += code[i]) && code[i] === "\n" && mode ? (out += SHIELD) : "";
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === "\n" && mode === "//") mode = "";
-    take(i);
-    if (ch === "\n" || mode === "//") continue;
-    if (mode === "/*") {
-      if (ch === "*" && code[i + 1] === "/") (mode = "", take(++i));
-    } else if (mode === "'" || mode === '"' || mode === "`") {
-      if (ch === "\\") take(++i);
-      else if (ch === mode) mode = "";
-      else if (mode === "`" && ch === "$" && code[i + 1] === "{") (holes.push(depth), (depth = 0), (mode = ""), take(++i));
-    } else if (ch === "'" || ch === '"' || ch === "`") mode = ch;
-    else if (ch === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) (mode = "/" + code[i + 1]), take(++i);
-    else if (ch === "{") depth++;
-    else if (ch === "}") depth === 0 && holes.length ? ((depth = holes.pop()!), (mode = "`")) : depth--;
-  }
-  return out;
-}
+const replMode = new Bun.Transpiler({ loader: "js", replMode: true } as any), printer = new Bun.Transpiler({ loader: "js" });
+// A Bun before 1.3.7 ignores replMode, and every script would answer nothing; one before 1.3.10 breaks static imports.
+const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transformSync('import "x";1'));
 
-function rewriteImports(code: string, cwd: string): string {
-  const spec = (s: string) => JSON.stringify(s.startsWith(".") ? resolve(cwd, s) : s);
-  return code
-    .replace(/^import\s+\*\s+as\s+([\w$]+)\s+from\s+['"]([^'"]+)['"];?/gm, (_m, ns, s) => `globalThis.${ns} = await import(${spec(s)});`)
-    .replace(/^import\s+\{([^}]*)\}\s+from\s+['"]([^'"]+)['"];?/gm, (_m, names: string, s) => {
-      const parts = names.split(",").map(p => p.trim()).filter(Boolean).map(p => {
-        const [from, to] = p.split(/\s+as\s+/);
-        return `globalThis.${(to ?? from).trim()} = __m.${from.trim()};`;
-      });
-      return `{ const __m = await import(${spec(s)}); ${parts.join(" ")} }`;
-    })
-    .replace(/^import\s+([\w$]+)\s+from\s+['"]([^'"]+)['"];?/gm, (_m, name, s) => `globalThis.${name} = (await import(${spec(s)})).default;`)
-    .replace(/^import\s+['"]([^'"]+)['"];?/gm, (_m, s) => `await import(${spec(s)});`);
-}
-
-/** Where the bracket opened at `i` closes, skipping strings; -1 when it doesn't. */
-function closing(s: string, i: number): number {
-  let depth = 0;
-  for (let j = i; j < s.length; j++) {
-    const ch = s[j];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      for (j++; j < s.length && s[j] !== ch; j++) if (s[j] === "\\") j++;
-    } else if (ch === "{" || ch === "[" || ch === "(") depth++;
-    else if (ch === "}" || ch === "]" || ch === ")") if (--depth === 0) return j;
-  }
-  return -1;
-}
-
-const scanner = new Bun.Transpiler({ loader: "js" });
-
-/** Rewrites top-level declarations so they land on globalThis; names lists what a destructuring binds. */
-function persist(code: string): { body: string; names: string[] } {
-  const names: string[] = [];
-  // `const {a, b: c} = …` becomes `var {a, b: c} = …` (one scope for the whole script), and the
-  // names it binds are copied to globalThis when the script ends. Bun's scanner reads the names off
-  // the pattern as the exports of `export const <pattern> = 0`.
-  const body = code.replace(/^(?:const|let|var)\s+(?=[{[])/gm, (m, at: number) => {
-    const open = at + m.length, end = closing(code, open);
-    if (end < 0) return m;
-    try {
-      names.push(...scanner.scan(`export const ${code.slice(open, end + 1)} = 0`).exports);
-    } catch {
-      return m;
-    }
-    return "var ";
-  });
-  return {
-    names,
-    body: body
-      .replace(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, "globalThis.$1 =")
-      .replace(/^(async\s+)?function(\s*\*)?\s+([A-Za-z_$][\w$]*)/gm, (_m, a = "", star = "", name) => `globalThis.${name} = ${a}function${star} ${name}`)
-      .replace(/^class\s+([A-Za-z_$][\w$]*)/gm, "globalThis.$1 = class $1"),
-  };
-}
+/** The transform refuses a top-level `return` beside a top-level `await`, so on that path each `return`
+ *  goes through it as a `throw` and comes back after. A bare one has a marker of its own. */
+const hideReturns = (code: string) =>
+  code.replace(/(?<![.\w$])return\b(?!\s*:)([ \t]*(?:[;}\n]|\/\/|$))?/g, (_m, bare?: string) => (bare === undefined ? "throw __ret =" : `throw __ret0${bare}`));
+const showReturns = (js: string) => js.replace(/throw __ret(?:0\b| =)/g, "return");
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
-/** The line split after its last top-level `;` when code follows, so `const r = f(); 'got ' + r`
- *  ends in an expression of its own. */
-function splitLast(line: string): string[] {
-  let depth = 0, at = -1;
-  for (let j = 0; j < line.length; j++) {
-    const ch = line[j]!;
-    if (ch === "'" || ch === '"' || ch === "`") {
-      for (j++; j < line.length && line[j] !== ch; j++) if (line[j] === "\\") j++;
-    } else if (ch === "/" && line[j + 1] === "/") break;
-    else if ("([{".includes(ch)) depth++;
-    else if (")]}".includes(ch)) depth--;
-    else if (ch === ";" && depth === 0 && line.slice(j + 1).replace(/\/\/.*$/, "").trim()) at = j;
+/** Without semicolons, a last expression that starts a line with [ or ( reads as an index into, or a call
+ *  of, the line above (`const r = await f()⏎[r.a, r.b]`). No script means that, so it gets its `;`. */
+function splitTail(code: string): string {
+  for (const { index } of [...code.matchAll(/^[[(]/gm)].reverse()) {
+    try {
+      new AsyncFunction(`return (${code.slice(index).trimEnd().replace(/;$/, "")}\n)`);
+      return `${code.slice(0, index)};${code.slice(index)}`;
+    } catch {
+      // not an expression from this line on
+    }
   }
-  return at < 0 ? [line] : [line.slice(0, at + 1), line.slice(at + 1)];
+  return code;
+}
+
+const parseErrors = (err: any): any[] => err?.errors ?? [err];
+
+function transform(code: string): { js: string; source: string } {
+  if (!canCompile) throw new Error(`code-mode needs Bun 1.3.10 or newer to run scripts; this is ${Bun.version}`);
+  try {
+    return { js: replMode.transformSync(code), source: code };
+  } catch (err) {
+    if (parseErrors(err).some(e => /^Top-level return/.test(e?.message))) {
+      const source = hideReturns(code);
+      try {
+        return { js: replMode.transformSync(source), source };
+      } catch {
+        // the script's own errors, below
+      }
+    }
+    const e = parseErrors(err).find(e => !/^Top-level return/.test(e?.message)) ?? parseErrors(err)[0];
+    throw new SyntaxError(e?.position ? `${e.message} (line ${e.position.line}: ${cut(e.position.lineText.trim(), 200)})` : String(e?.message ?? e));
+  }
+}
+
+const VALUE = /\n  return \{\n    __proto__: null,\n    value: ([\s\S]*)\n  \};\n\}\)\(\);\s*$/;
+const squash = (s: string) => s.replace(/\s/g, "");
+
+/** Whether a script's value is only what its last declaration or import bound: `const big = await …`
+ *  keeps a result out of the conversation, so it answers nothing. `printed` is the script without the
+ *  REPL transform, where a declaration still has its keyword. */
+function declares(value: string, printed: string): boolean {
+  const v = squash(value), all = squash(printed);
+  return all.endsWith(`${v};`) ? /(?:const|let|var|,)$/.test(all.slice(0, -v.length - 1)) : /^(?:[\w$]+=(?![=>])|\(?awaitimport\()/.test(v);
 }
 
 /** Compile a cell; a trailing expression becomes its value, like a notebook. */
-function compile(source: string, cwd: string): () => Promise<unknown> {
-  const shielded = persist(rewriteImports(shield(source), cwd));
-  const { names } = shielded, hasReturn = /^return\b/m.test(shielded.body);
-  const body = shielded.body.replaceAll(SHIELD, "");
-  const lines = body.trimEnd().split("\n");
-  lines.push(...splitLast(lines.pop()!));
-  // Bindings a destructuring made are copied out however the script ends (a var is hoisted, so
-  // one never reached copies as undefined only if it is not already a global).
-  const keep = names.length
-    ? (b: string) => `try {\n${b}\n} finally {\n${names.map(n => `if (${n} !== undefined || !(${JSON.stringify(n)} in globalThis)) globalThis.${n} = ${n};`).join("\n")}\n}`
-    : (b: string) => b;
-  // ponytail: finds the last statement by trying `return (…)` over growing tails (last 1, 2, 3…
-  // lines) and keeping the first that compiles. Upgrade path: a real parser (acorn).
-  if (!hasReturn) {
-    for (let k = 1; k <= lines.length; k++) {
-      const first = lines[lines.length - k].trim();
-      if (!first || /^(return|const|let|var|if|for|while|function|class|try|throw|\}|\/\/)/.test(first)) continue;
-      const tail = lines.slice(-k).join("\n").trimEnd().replace(/;$/, "");
-      try {
-        return new AsyncFunction(keep([...lines.slice(0, -k), `return (${tail}\n);`].join("\n")));
-      } catch {
-        // not an expression from this line on
-      }
-    }
-  }
-  return new AsyncFunction(keep(body));
+function compile(code: string, cwd: string): () => Promise<unknown> {
+  const { js, source } = transform(splitTail(code));
+  const printed = printer.transformSync(source);
+  const [, value] = VALUE.exec(js) ?? [];
+  const silent = value !== undefined && declares(value, printed);
+  // The transform turns `let x;` into a bare `var x;`, which would keep an earlier script's x.
+  // ponytail: reads single-line `let` statements only; `let a = {⏎…⏎}, x;` keeps the old x.
+  const hoisted = [...js.matchAll(/^var (.+);$/gm)].flatMap(m => m[1]!.split(", "));
+  const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
+  const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets));
+  let body = showReturns(js);
+  // A relative import resolves from the script's folder, not the kernel's.
+  // ponytail: found by its text, so the same `import("./x")` inside a string is resolved too.
+  for (const { path } of printer.scanImports(source))
+    if (path.startsWith(".")) body = body.replaceAll(`import(${JSON.stringify(path)})`, () => `import(${JSON.stringify(resolve(cwd, path))})`);
+  return async () => {
+    for (const n of fresh) g[n] = undefined;
+    const out = await (0, eval)(body);
+    // The transform's own answer has no prototype; anything else is what a `return` gave.
+    const wrapped = out !== null && typeof out === "object" && Object.getPrototypeOf(out) === null && Object.keys(out).join() === "value";
+    return wrapped ? (silent ? undefined : out.value) : out;
+  };
 }
 
 /** Keep the head and the tail, mark where the middle went. */

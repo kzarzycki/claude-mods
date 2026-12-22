@@ -302,6 +302,36 @@ try {
   const semi3 = await run("for (let i = 0; i < 2; i++) {}");
   check("a value after ; on the last line is the value", semi.value === "got 2" && semi2.value === "3" && semi3.status === "done" && semi3.value === undefined, { semi, semi2, semi3 });
 
+  // Bun's REPL transform finds the value and the declarations wherever they stand on a line.
+  const one = await run("const loopXs = []; for (const i of [1, 2]) { loopXs.push(i); } loopXs.join('-')");
+  const two = await run("const sameA = 1; const sameB = 2; sameA + sameB");
+  const three = await run("  const indented = 3\n  indented + sameB");
+  const four = await run("[sameB, indented, loopXs.length].join()");
+  check("a value after } and declarations anywhere on a line are kept", one.value === "1-2" && two.value === "3" && three.value === "5" && four.value === "2,3,2", { one, two, three, four });
+
+  const quiet = [];
+  for (const code of ["const big = await 'big'", "let q1 = 1, q2 = 2", "const { length: qLen } = 'abc'", "class QuietK {}", "import quietFs from 'node:fs'", "import 'node:fs'", "const big2 = `a\n  b`"]) quiet.push(await run(code));
+  const loud = [];
+  for (const code of ["q1 = 5", "let q3; q3 = 6", "({ a: 1 })", "q1 === 5 ? (await 'yes').length : 'no'", "big2.length", "'text'", "[qLen, typeof QuietK, typeof quietFs.existsSync].join()"]) loud.push((await run(code)).value);
+  check("a script that ends in a declaration or import answers nothing, one that ends in an expression its value", quiet.every(r => r.status === "done" && r.value === undefined) && loud.join("|") === "5|6|a: 1|3|5|text|3,function,function", { quiet, loud });
+
+  await run("let again = 'old', kept$ = 1; again");
+  const bare = await run("let again, kept$; if (false) again = 'new'; String(again) + String(kept$)");
+  const own = await run("var tally = 1; tally"), more = await run("var tally = tally + 1; tally");
+  check("`let x;` starts empty, `var x = x + 1` reads the earlier x", bare.value === "undefinedundefined" && own.value === "1" && more.value === "2", { bare, own, more });
+
+  const early = [];
+  for (const code of ["await 0; if (sameA) return 'r' + sameA; 5", "await 0\nif (!sameA) return;\nconst afterRet = [1].map(n => { return n + 1 })\nafterRet[0]", "await 0; if (sameA) return\n5", "await 0; const say = `return 1; return`; return say", "if (sameA) return { value: 3 }; 5"]) early.push((await run(code)).value);
+  check("a top-level return ends a script, beside a top-level await too", early.map(String).join("|") === "r1|2|undefined|return 1; return|value: 3" && (await run("afterRet.length")).value === "1", early);
+
+  const typo = await run("const okLine = 1\nawait okLine; const = 3");
+  check("a syntax error names its line", typo.status === "error" && /SyntaxError: .*\(line 2: await okLine; const = 3\)/.test(typo.error), typo);
+
+  mkdirSync(join(dir, "mods"), { recursive: true });
+  writeFileSync(join(dir, "mods/near.mjs"), "export default 'near'; export const far = 'far'");
+  const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
+  check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
+
   // Two scripts at once share one scope, and each one's events reach only its own caller.
   const a1 = await post("/run", { code: "const sharedA = 'from-a'\nconst gotA = await agent('wait')\ngotA + ' ' + fromB", cwd: dir });
   const b1 = await run("const fromB = sharedA + '-seen-by-b'\nawait $`echo b-ran`.text() + fromB");
