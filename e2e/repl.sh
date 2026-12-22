@@ -34,6 +34,8 @@ HOOK
   expect "\$ runs through the Bash tool" "$T/tool.jsonl" 'shell: via-bash'
   expect "grep's exit 1 is an answer" "$T/tool.jsonl" 'grep: answer'
   expect "a Read the hook blocks reaches the script as an error" "$T/tool.jsonl" 'blocked: refused'
+  # The script caught that refusal, so the result carries it (#57).
+  expect "a refusal the script caught still shows in the result" "$T/tool.jsonl" 'refused while this script ran:\\n- Read [^ ]*hk/blocked.txt: [^"]*blocked by the e2e hook'
   touch "$T/hook.log"
   expect "the hook sees the script's Read" "$T/hook.log" '"tool":"Read".*hk/a.txt'
   expect "the hook sees exists() as a Bash call" "$T/hook.log" '"tool":"Bash".*test -e.*hk/none.txt'
@@ -120,6 +122,82 @@ const r = await agent('Call the repl tool with the code handoffWord and reply wi
   expect "the subagent calls the repl tool" "$T/shared.jsonl" '"name":"mcp__code-mode__repl"'
   expect "a subagent's repl sees the parent's variables" "$T/shared.jsonl" 'code-mode: => .*subSaw: true'
   expect "the parent sees what the subagent's repl made" "$T/shared.jsonl" 'code-mode: => .*parentSees: 42'
+fi
+
+# Background scripts (spec #53): a call still running at 30 s returns a receipt, and the script's result
+# reaches the session later as a message, with no further call; a second one is stopped with cancel.
+# stdin stays open (stream-json input) so the session lives on after its first turn, as an interactive
+# one does. The mods whose prompt.submit hooks key on a plugin's prompt are loaded too: none may drop
+# or rewrite the result message.
+if want background && model "background scripts"; then
+  bg="Use the repl tool, one call per step, and nothing else.
+Step 1: call repl with the code: await \$\`sleep 40\`; 'bg-done-' + (6 * 7)
+Step 2: call repl with the code: await sleep(600000); 'never'
+Step 3: call repl with { cancel: N }, where N is the number step 2's receipt names.
+Then reply with only the word WAITING. Each time a background result arrives later, reply with only the value or error it shows."
+  msg=$(jq -cn --arg t "$bg" '{type: "user", message: {role: "user", content: $t}}')
+  { printf '%s\n' "$msg"; sleep "${E2E_BG_HOLD:-150}"; } | env -u CLAUDE_CODE_CHILD_SESSION timeout "${E2E_TIMEOUT:-300}" claude -p --input-format stream-json --output-format stream-json --verbose ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+    "${E[@]}" --plugin-dir "$PLUGINS/decision-model" --plugin-dir "$PLUGINS/auto-effort" --plugin-dir "$PLUGINS/resume-on-stop" --plugin-dir "$PLUGINS/self-compact" \
+    --allowedTools "mcp__code-mode__repl" > "$T/bg.jsonl" 2> "$T/bg.jsonl.err"
+  expect "a call still running at 30 s returns a receipt" "$T/bg.jsonl" '#1 is still running after 30 s'
+  expect "cancel stops the second script" "$T/bg.jsonl" '#2 cancelled; its result arrives as a message'
+  # The plugin's messages are the session's user prompts, which stream-json doesn't echo: read the
+  # transcript. Each must arrive whole, from code-mode, past the other mods' prompt.submit hooks.
+  sid=$(jq -r 'select(.type == "system" and .subtype == "init") | .session_id' "$T/bg.jsonl" 2>/dev/null | head -1)
+  tr=$(transcript "$sid")
+  prompts=$(jq -r 'select(.type == "user" and .origin.kind == "plugin" and .origin.name == "code-mode") | .message.content | if type == "string" then . else (.[]? | select(.type == "text") | .text) end' "${tr:-/dev/null}" 2>/dev/null)
+  if grep -Eqz '#1 finished \(a repl script in the background\):[[:space:]]=> bg-done-42' <<< "$prompts"; then pass "the first script's result arrives as a message, with no further call"
+  else fail "no #1 result message from code-mode in ${tr:-the transcript of $T/bg.jsonl}"; fi
+  if grep -Eqz '#2 cancelled \(a repl script in the background\):[[:space:]]Error: cancelled' <<< "$prompts"; then pass "the cancelled script's message says cancelled"
+  else fail "no #2 cancelled message from code-mode in ${tr:-the transcript of $T/bg.jsonl}"; fi
+  expect "the model reads the late result" "$T/bg.jsonl" '"result":"[^"]*bg-done-42'
+fi
+
+# Script timeouts (spec #54): a script past its own running time is cancelled with an error that names
+# the limit, and the 8 s it spends inside a Bash call doesn't count, so a 5 s limit isn't cut by it.
+if want timeout && model "script timeout"; then
+  claude_run "$T/timeout.jsonl" "Use the repl tool, one call per step, and nothing else.
+Step 1: call repl with timeout 5 and the code: await new Promise(() => {})
+Step 2: call repl with timeout 5 and the code: await \$\`sleep 8\`; await new Promise(() => {})
+Then reply with only the word DONE." "${E[@]}" --allowedTools "mcp__code-mode__repl"
+  expect "the model passes timeout" "$T/timeout.jsonl" '"timeout":5[,}]'
+  expect "a script past its timeout ends with an error naming the limit" "$T/timeout.jsonl" 'Error: the script ran longer than 5 s \(time in tool calls not counted\)'
+  expect "a Bash call longer than the limit runs to its end" "$T/timeout.jsonl" 'not counted\)\\nTool calls at the stop:\\n- Bash sleep 8: finished'
+fi
+
+# Pictures (spec #56): with showPictures on, a picture a script reads reaches the model with the call's
+# result. The picture (e2e/fixtures/picture.png) shows the words "OTTER 715" in purple on yellow; the prompt
+# doesn't say so, and exclusive mode leaves the model no Read of its own, so naming them means it saw the
+# picture. repl then goes through the permission check, so it needs its allow rule; the other cases run
+# with the setting off, as by default.
+if want picture && model "pictures"; then
+  mkdir -p "$T/pic"; cp "$ROOT/e2e/fixtures/picture.png" "$T/pic/picture.png"
+  claude_run "$T/pic.jsonl" "Make one repl call whose script is: await tools.Read({ file_path: '$T/pic/picture.png' }); 'read'
+Then reply in one line with the words and the number the picture shows, and its background colour." \
+    --plugin-dir "$PLUGINS/code-mode" --settings "{$OFF,\"pluginConfigs\":{\"code-mode@inline\":{\"options\":{\"showPictures\":true}}}}" \
+    --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
+  blocks=$(jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | .content | if type == "array" then map(.type) else "text" end' "$T/pic.jsonl" 2>/dev/null | tr '\n' ' ')
+  if [[ "$blocks" == *'["text","image"]'* ]]; then pass "the repl result carries the picture after its text"; else fail "no image block in the repl result ($blocks) in $T/pic.jsonl"; fi
+  jq -r 'select(.type == "result") | .result' "$T/pic.jsonl" > "$T/pic.answer" 2>/dev/null
+  expect "the model reads the picture a script read" "$T/pic.answer" 'OTTER.{0,3}715'
+fi
+
+# Background commands (spec #58): a $ command past its timeout moves to a Claude Code background task and
+# resolves with exitCode null and running; its output file fills as it runs. With background tasks
+# disabled it is stopped at its timeout and throws exit 143. A bare `sleep` is moved too, since $ sends
+# every command wrapped in (cd … && …).
+if want running; then
+  run="/repl const srv = await \$\`echo up-58; sleep 8; echo late-58\`.timeout(3000)
+const sl = await \$\`sleep 6\`.timeout(2000).nothrow()
+({ exit: String(srv.exitCode), task: srv.running?.taskId, log: (await file(srv.running.outputPath).text()).trim(), out: srv.output.includes('running in the background as'), sleepExit: String(sl.exitCode), sleepRunning: !!sl.running })"
+  claude_run "$T/running.jsonl" "$run" "${E[@]}"
+  expect "a command past its timeout resolves with exitCode null" "$T/running.jsonl" 'code-mode: => .*exit: null'
+  expect "running names the background task" "$T/running.jsonl" 'task: b[a-z0-9]+'
+  expect "running.outputPath holds the output so far" "$T/running.jsonl" 'log: up-58'
+  expect "the output says the command runs in the background" "$T/running.jsonl" 'out: true'
+  expect "a bare sleep through \$ moves too" "$T/running.jsonl" 'sleepExit: null.*sleepRunning: true'
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 claude_run "$T/stopped.jsonl" "/repl await \$\`echo up-58; sleep 8\`.timeout(3000)" "${E[@]}"
+  expect "with background tasks disabled it is stopped and throws exit 143" "$T/stopped.jsonl" 'ShellError: exit 143'
 fi
 
 # Long scripts: a script past the host's ~30 s fetch limit still finishes.

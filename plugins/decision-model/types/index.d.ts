@@ -30,7 +30,7 @@ export type DecisionResult = {
 };
 
 export type Decision = {
-  ask: (request: DecisionRequest) => Promise<DecisionResult>;
+  decide: (request: DecisionRequest) => Promise<DecisionResult>;
 };
 
 declare module "claude-code" {

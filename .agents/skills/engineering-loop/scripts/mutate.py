@@ -20,8 +20,7 @@ nothing after the head run is refused. A test command that did not run says noth
 127 (not found) or 5 (pytest collected no tests; any command's 5 is read so, since it is rare as a real failure) on the
 head run is refused (exit 2, naming the exit and the command), since a wrong `--test` would otherwise prove every patch;
 on a patch's run, which a patch can break (a collection error, a deleted script), it is `inconclusive: test command did
-not run`. Without `--built` and the reserved code the log and exit codes are as before.
-
+not run`.
 It refuses a tracked change or an untracked file that isn't ignored, the check `approvals.py local-ci` makes, so
 patches under a gitignored `tmp/loop/` don't count, and it refuses any patch that doesn't apply before running a test,
 and a head run (below) that leaves a change, which the first patch's restore would take for its own.
@@ -29,7 +28,7 @@ On SIGINT or SIGTERM it stops the test command, undoes the applied patch and the
 leaves no mutation in the tree. The test command runs with PYTHONDONTWRITEBYTECODE=1, since a .pyc written in the
 same second as its source would hide the next same-sized patch of that file.
 
-Each test run takes a host gate slot (SKILL.md, One heavy gate per host slot): the heavy slot, an exclusive flock on
+Each test run takes a host gate slot (references/long-runs.md, One heavy gate per host slot): the heavy slot, an exclusive flock on
 `${XDG_CACHE_HOME:-~/.cache}/engineering-loop/gate.<n>.lock` (the first free one of the host's slots, approvals.py's `heavy --plan`, as a project's gate takes), or the short lane,
 `gate.short.lock` beside it, which waits only for another short job; under `GATE_SLOTS=off` neither, and no lock. Before any patch, the test command runs once on
 the unmutated head in the short lane, timed: when it passes within the policy's `short_seconds` (default 120), every
@@ -50,7 +49,7 @@ run, so a stopped run keeps what it finished. Each log line is also printed to s
 `wait-for --stall` watches) advances with it. Exit 0 when every patch was killed, 1 when one survived (the log names it),
 else 3 when one was inconclusive, 2 when it refuses, a patch doesn't apply, or the tree can't be restored (stderr names the paths). The log goes outside the
 checkout or to an ignored path, never a tracked file or a patch, since writing it would destroy that file. Standard
-library and git, and approvals.py, beside it, to read the policy and run each test command under the host's heavy wrapper (so PyYAML).
+library and git, and the gatekeeper skill's approvals.py, to read the policy and run each test command under the host's heavy wrapper (so PyYAML).
 """
 
 from __future__ import annotations
@@ -112,7 +111,7 @@ def on_signal(signum: int, _frame: object) -> None:
     raise Interrupted(signum)
 
 
-# the host's gate slots (SKILL.md, One heavy gate per host slot): the heavy ones, which approvals.py's take_slot picks
+# the host's gate slots (references/long-runs.md, One heavy gate per host slot): the heavy ones, which approvals.py's take_slot picks
 # from, and the short lane
 SHORT = "gate.short.lock"
 # the policy's `short_seconds` when it sets none
@@ -128,9 +127,14 @@ def slot_path(name: str = SHORT) -> str:
     return approvals().slot_file(name)
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _installed import installed
+
+
 def approvals() -> Any:
-    """approvals.py beside this script, which holds the policy's reader and the heavy-step runner."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    """The gatekeeper skill's approvals.py, found by the host's install layout, which holds the policy's reader and the
+    heavy-step runner."""
+    sys.path.insert(0, str(installed("gatekeeper")))
     import approvals as loaded
 
     return loaded

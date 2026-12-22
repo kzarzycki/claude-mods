@@ -1,7 +1,7 @@
 // Self-check for the kernel, outside Claude Code: `bun plugins/code-mode/kernel/kernel.check.ts`.
 // Plays the mod's part: runs scripts over the socket and answers host calls with a fake host whose
 // Bash, Read, Edit and Write answer in the shapes Claude Code's tools give $.tool.call.
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -22,8 +22,30 @@ async function kernel(path: string, marker: string) {
 const get = (path: string) => fetch(`http://localhost${path}`, { unix: sock } as any).then(r => r.json() as Promise<any>);
 
 /** Claude Code's tools, as $.tool.call answers them (probed shapes). */
+const bashDescriptions: string[] = [];
 function fakeTool(tool: string, a: any): unknown {
+  if (tool === "Bash" && /bg-(error|only-path|only-task|empty-task|empty-path|number-task|object-path)/.test(a.command)) {
+    // Partial or failed answers that carry background fields: none of them is a moved command.
+    const kind = /bg-(\S+)/.exec(a.command)![1];
+    const path = join(dir, "tasks", "bk2.output");
+    if (kind === "error") return { text: "Exit code 143\nCommand timed out after 3s", result: { stdout: "", stderr: "", backgroundTaskId: "bk2", backgroundOutputPath: path }, isError: true };
+    const bg = {
+      "only-path": { backgroundOutputPath: path },
+      "only-task": { backgroundTaskId: "bk2" },
+      "empty-task": { backgroundTaskId: "", backgroundOutputPath: path },
+      "empty-path": { backgroundTaskId: "bk2", backgroundOutputPath: "" },
+      "number-task": { backgroundTaskId: 7, backgroundOutputPath: path },
+      "object-path": { backgroundTaskId: "bk2", backgroundOutputPath: { path } },
+    }[kind];
+    return { text: "hi", result: { stdout: "hi", stderr: "", ...bg }, isError: false };
+  }
   if (tool === "Bash") {
+    bashDescriptions.push(a.description);
+    // A command past its timeout, as Claude Code answers when it moves one to the background (probed, #58).
+    if (a.timeout && a.command.includes("serve-forever")) {
+      const path = join(dir, "tasks", "bk1.output");
+      return { text: `started\nCommand did not complete within its ${a.timeout / 1000}s timeout and was moved to the background (ID: bk1). Output is being written to: ${path}.`, result: { stdout: "started", stderr: "", interrupted: false, isImage: false, noOutputExpected: false, backgroundTaskId: "bk1", backgroundOutputPath: path, timedOutAfterMs: a.timeout }, isError: false };
+    }
     const r = Bun.spawnSync(["bash", "-c", `${a.command} 2>&1`]);
     const out = r.stdout.toString();
     return r.exitCode === 0
@@ -105,6 +127,11 @@ try {
   const s1 = await run("const name = \"it's here\"\nawait $`echo ${name} ${['a b', 'c']}`.text()");
   check("$ quotes each value as one argument, arrays one per item", s1.value === "it's here a b c\n" && s1.calls[0] === "tool:Bash", s1);
 
+  // The call's description is the command's first line, for the mod's call list; a leading newline must not empty it.
+  bashDescriptions.length = 0;
+  await run("await $`\n  echo first\n  echo second`.text()");
+  check("a $ call's description is its command's first line, trimmed", bashDescriptions[0] === "echo first", bashDescriptions);
+
   const s2 = await run("await $`exit 3`");
   check("a non-zero exit throws ShellError", s2.status === "error" && s2.error.includes("ShellError: exit 3"), s2);
 
@@ -122,6 +149,23 @@ try {
 
   const s7 = await run("({status: $`echo one`, other: $`echo two`.text()})");
   check("promises in a returned object are awaited, keys rendered one by one", s7.value === "status: one\nother:\ntwo\n" || s7.value === "status:\none\n\nother:\ntwo\n", s7);
+
+  const s8 = await run("const srv = await $`serve-forever`.timeout(3000)\nJSON.stringify({ exitCode: srv.exitCode, running: srv.running, stdout: srv.stdout, output: srv.output, json: JSON.parse(JSON.stringify(srv)) })");
+  const bg = s8.status === "done" ? JSON.parse(s8.value) : {}, bgPath = join(dir, "tasks", "bk1.output");
+  check("a command moved to the background resolves with running", bg.exitCode === null && bg.running?.taskId === "bk1" && bg.running.outputPath === bgPath && bg.stdout === "started"
+    && bg.output === `started\n[running in the background as bk1; its output streams to ${bgPath}]` && bg.json.exitCode === null && bg.json.running?.outputPath === bgPath, s8);
+
+  const s10 = await run("await $`bg-error`.timeout(3000)");
+  const s11 = await run("const er = await $`bg-error`.timeout(3000).nothrow()\nJSON.stringify({ exitCode: er.exitCode, running: er.running ?? null })");
+  check("a Bash error that carries background fields throws ShellError, and nothrow() gives its exit code and no running", s10.status === "error" && s10.error.includes("ShellError: exit 143") && s11.value === '{"exitCode":143,"running":null}', { s10, s11 });
+
+  for (const kind of ["only-path", "only-task", "empty-task", "empty-path", "number-task", "object-path"]) {
+    const p = await run(`const pa = await $\`bg-${kind}\`.timeout(3000)\nJSON.stringify({ exitCode: pa.exitCode, running: pa.running ?? null, output: pa.output })`);
+    check(`an answer with ${kind.replace("-", " ")} reads as a command that ended`, p.value === '{"exitCode":0,"running":null,"output":"hi"}', p);
+  }
+
+  const s9 = await run("(await $`echo done`.timeout(3000)).running ?? 'none'");
+  check("a command that ends in time has no running", s9.value === "none", s9);
 
   // files through Read, Edit and Write
   const f1 = await run("await write('sub/a.txt', 'alpha\\nbeta\\nalpha\\n')\nawait file('sub/a.txt').text()", () => null);
@@ -152,6 +196,28 @@ try {
   // long scripts: the kernel answers "wait" and the mod asks again
   const w = await run("await sleep(1000)\n'slept'");
   check("a long script sends wait events and still finishes", w.value === "slept" && w.waits >= 2, w);
+
+  // The mod times its background threshold inside requests to the kernel: /run and /next answer "wait"
+  // after the waitMs they are given (never later than WAIT_MS), and /sleep answers after its ms.
+  const timed = async (path: string, body: object) => {
+    const t0 = Date.now();
+    const r = await post(path, body);
+    return { r, ms: Date.now() - t0 };
+  };
+  const nw1 = await timed("/run", { code: "await sleep(5000)\n'late'", cwd: dir, waitMs: 50 });
+  const nw2 = await timed("/next", { cell: nw1.r.cell, waitMs: 80 });
+  const nw3 = await timed("/next", { cell: nw1.r.cell, waitMs: 60_000 });
+  const sl = await timed("/sleep", { ms: 120 });
+  await post("/cancel", { cell: nw1.r.cell });
+  // /resume too: a script that waits in the kernel after a host call answers "wait" at the waitMs.
+  const rw0 = await post("/run", { code: "await tools.Read({})\nawait sleep(5000)\n'late'", cwd: dir });
+  const rw = await timed("/resume", { callId: rw0.callId, ok: true, value: {}, cell: rw0.cell, waitMs: 50 });
+  await post("/cancel", { cell: rw0.cell });
+  check("next and resume wait waitMs; sleep waits ms",
+    nw1.r.status === "wait" && nw1.ms >= 45 && nw1.ms < WAIT_MS && nw2.r.status === "wait" && nw2.ms >= 75 && nw2.ms < WAIT_MS
+      && nw3.r.status === "wait" && nw3.ms < WAIT_MS * 2 && sl.r.ok === true && sl.ms >= 115 && sl.ms < WAIT_MS
+      && rw0.status === "call" && rw.r.status === "wait" && rw.ms >= 45 && rw.ms < WAIT_MS,
+    { nw1, nw2, nw3, sl, rw0, rw });
 
   const big = await run("'x'.repeat(30000) + 'END'");
   check("a long value keeps head and tail", big.value.length < 21000 && big.value.endsWith("END") && big.value.includes("cut from the middle"), big.value.length);
@@ -188,6 +254,20 @@ try {
   ev = await post("/next", {});
   for (let n = 0; ev.status === "wait" && n < 3; n++) ev = await post("/next", {});
   check("an event after a wait reaches the next /next", parked.status === "wait" && ev.value === "got it", { parked, ev });
+
+  // An out-of-band answer wakes its script's waiting /next with "wait", so the mod sets the next wait
+  // afresh (a timed script's own clock runs again once its subagent hands back); with no /next
+  // waiting, the wake stays queued for the next one. Both scripts then wait forever, so only the wake ends the /next.
+  const woken = await post("/run", { code: "await agent('y'); await new Promise(() => {})", cwd: dir });
+  const wokenAt = Date.now(), asleep = post("/next", { cell: woken.cell, waitMs: 60_000 });
+  await Bun.sleep(20);
+  await post("/answer", { callId: woken.callId, ok: true, value: "y" });
+  const wake = await asleep, wakeMs = Date.now() - wokenAt;
+  const unwatched = await post("/run", { code: "await agent('z'); await new Promise(() => {})", cwd: dir });
+  await post("/answer", { callId: unwatched.callId, ok: true, value: "z" });
+  const askedAt = Date.now(), queued = await post("/next", { cell: unwatched.cell, waitMs: 60_000 }), queuedMs = Date.now() - askedAt;
+  for (const c of [woken, unwatched]) await post("/cancel", { cell: c.cell });
+  check("an answer wakes its script's waiting /next, or leaves the wake for the next one", woken.kind === "agent" && wake.status === "wait" && wakeMs < WAIT_MS / 2 && queued.status === "wait" && queuedMs < WAIT_MS / 2, { wake, wakeMs, queued, queuedMs });
 
   // what a model writes first: Node idioms (the trial session's failures)
   const r1 = await run("const { execSync } = require('child_process')\nexecSync('echo hi').toString()");
@@ -275,6 +355,14 @@ try {
   k2.kill();
   check("an answer from before a restart is dropped, not given to a new script", oldCall.callId !== newCall.callId && !!stale.dropped && String(fresh.value).includes("fresh"), { oldCall, newCall, stale, fresh });
   check("a restarted kernel says its variables are gone, once", !fresh1.output.includes("[repl]") && !fresh2.output.includes("[repl]") && again.output.includes("started fresh"), { fresh1, again });
+
+  // /stop ends a kernel for good: the process exits and its socket is gone.
+  const sock3 = join(tmpdir(), `code-mode-check-${process.pid}-stop.sock`);
+  const k3 = await kernel(sock3, join(dir, "stop.ran"));
+  const stop = await post("/stop", {}, sock3);
+  const code3 = await Promise.race([k3.exited, Bun.sleep(3000).then(() => "still running")]);
+  check("/stop exits the kernel and unlinks its socket", stop.ok === true && code3 === 0 && !existsSync(sock3), { stop, code3 });
+  k3.kill();
 
   const vars = await get("/vars");
   check("/vars lists user globals", vars.vars.some((v: any) => v.name === "add") && !vars.vars.some((v: any) => v.name === "file"), vars);

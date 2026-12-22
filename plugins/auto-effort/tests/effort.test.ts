@@ -7,9 +7,9 @@ const fakeDecision = {
   name: "decision-model",
   register: (on: any) => {
     on("command.run", { command: "decision-probe" }, async ($: any) => {
-      try { await $.decision.ask({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+      try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
     });
-    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({ ...(await next(e)), decision: { ask: async () => ({ backend: "claude", model: "fake", answers: { effort: { type: "choice", choice: "xhigh", probabilities: { xhigh: 1 }, confidence: 1 } } }) } }));
+    on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({ ...(await next(e)), decision: { decide: async () => ({ backend: "claude", model: "fake", answers: { effort: { type: "choice", choice: "xhigh", probabilities: { xhigh: 1 }, confidence: 1 } } }) } }));
   },
 };
 
@@ -41,4 +41,11 @@ test("the decided level is the effort of every main-thread step of that turn", {
   for (const index of [0, 1]) for await (const _ of $.turn.step({ turnId: "t1", index, model: "opus", messageCount: 1 })) {}
   for await (const _ of $.turn.step({ turnId: "t2", index: 0, model: "opus", messageCount: 1 })) {}
   expect(efforts).toEqual(["xhigh", "xhigh", undefined]);
+});
+
+test("/effort-rate rates a prompt through $.decision without running it", { plugins: [fakeDecision] }, async ($, on) => {
+  on("command.register", ($, e) => ({ value: { command: e.name } }));
+  if (!(await routesNouns($))) return;
+  const out = await $.command.run({ command: "effort-rate", args: "why does the cache go stale under load?", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 80 } });
+  expect(out.text).toBe('effort: {"type":"choice","choice":"xhigh","probabilities":{"xhigh":1},"confidence":1} via claude/fake');
 });

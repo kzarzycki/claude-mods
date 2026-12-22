@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from "claude-code";
 import type { DecisionRequest, DecisionResult } from "../types";
 import { parseReply, renderPrompt } from "./text-judge";
 
-// decision-model: a decision model other mods ask through $.decision.ask. The request and answer are
+// decision-model: a decision model other mods ask through $.decision.decide. The request and answer are
 // System One's shape (state + typed questions), so any endpoint that speaks it is a backend; Jev is
 // the default model. Without a key a Claude model answers the same questions as text. The places
 // that use it are their own mods (auto-effort, resume-on-stop, ttsr-rules).
@@ -90,13 +90,14 @@ export const register: Register = (on, options) => {
   };
 
   // $.decision for every plugin. Its method is the implementation: the engine routes another plugin's
-  // $.decision.ask to it (as `interface.call`), and other plugins' `decision.ask` hooks wrap it.
+  // $.decision.decide to it (as `interface.call`), and other plugins' `decision.decide` hooks wrap it.
+  // Not `ask`: from Claude Code 2.1.333 `decision.ask` is an engine event, and the engine skips a hook adding it.
   on("engine.create", async ($, e, next) => {
     const beneath = await next(e);
     return {
       ...beneath,
       decision: {
-        ask: (request: DecisionRequest) => ask({
+        decide: (request: DecisionRequest) => ask({
           key: () => keyOf(cfg, () => beneath.env.get("OPENROUTER_API_KEY"), () => beneath.env.get("TYPESAFE_API_KEY")),
           fetch: (url, init) => beneath.http.fetch(url, init),
           complete: input => beneath.model.complete(input),

@@ -38,10 +38,28 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the skill's scripts
-_OA = Path(__file__).resolve().parents[2] / "orchestrating-agents" / "scripts" / "omnigent_agent.py"
+
+
+def _resolver() -> ModuleType:
+    """This folder's `_installed.py`, the one lookup of a skill another package ships, loaded by path under a name of
+    this module's: this script is imported from anywhere, and another skill's copy may already be loaded."""
+    name = f"{__name__}_installed"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().with_name("_installed.py")
+        )
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+_OA = _resolver().installed("omnigent-agents") / "omnigent_agent.py"
 _spec = importlib.util.spec_from_file_location("omnigent_agent", _OA)
 OA = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(OA)

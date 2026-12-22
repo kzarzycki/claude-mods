@@ -22,10 +22,10 @@ test("a consumer plugin gets typed answers from $.decision with the Claude text 
       name: "consumer",
       register: on => {
         on("command.run", { command: "decision-probe" }, async ($: any) => {
-          try { await $.decision.ask({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+          try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
         });
         on("command.run", { command: "probe" }, async $ => {
-          const r = await $.decision.ask({
+          const r = await $.decision.decide({
             purpose: "probe",
             state: "rename foo to bar in one file",
             questions: {

@@ -34,12 +34,12 @@ const fakeDecision = {
   name: "decision-model",
   register: (on: any) => {
     on("command.run", { command: "decision-probe" }, async ($: any) => {
-      try { await $.decision.ask({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
+      try { await $.decision.decide({ state: "", questions: {} }); return { text: "routed" }; } catch (err) { return { text: String(err) }; }
     });
     on("engine.create", async ($: unknown, e: unknown, next: (e: unknown) => Promise<object>) => ({
       ...(await next(e)),
       decision: {
-        ask: async (e: { state: unknown; questions: Record<string, unknown> }) => {
+        decide: async (e: { state: unknown; questions: Record<string, unknown> }) => {
           const noul = JSON.stringify(e.state).includes("tests pass") ? 0.9 : 0;
           return { backend: "claude", model: "fake", answers: Object.fromEntries(Object.keys(e.questions).map(id => [id, { type: "noul", noul }])) };
         },
