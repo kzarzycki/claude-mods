@@ -504,6 +504,8 @@ try {
   for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "require(`./${require('fs').x}`)", "f(require('path'), require('fs'))", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
   const url = await run("require('fs' in {} ? 'path' : 'url').URL === URL");
   check("a computed name isn't refused for a part of it", url.value === "true", url);
+  const late = await run("const unused = () => import(`node:${'fs'}`); let got = 'loaded'; try { await import('node:' + 'fs') } catch { got = 'fallback' } got");
+  check("a computed import is refused only when it runs, so a script can catch it", late.value === "fallback", late);
   const started = await run("typeof started");
   check("a script that names a refused module never starts", started.value === "undefined", started);
 
