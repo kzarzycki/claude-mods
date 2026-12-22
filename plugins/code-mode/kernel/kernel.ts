@@ -64,8 +64,6 @@ class Cell {
   ended = false;
   /** The script's last event (done or error) is queued; nothing after it is. */
   final = false;
-  /** The script's `require`: it loads from the script's folder, however late it's called. */
-  require: unknown;
   constructor(public id: string, public cwd: string) {}
   push(e: Event) {
     if (this.final) return;
@@ -435,13 +433,7 @@ function requireFrom(cwd: string) {
   const load = createRequire(join(cwd, "noop.js"));
   return new Proxy(load, { apply: (_, __, [id]) => (refuseModule(id), load(id)) });
 }
-/** The script that started last: some callbacks (a message port's) run outside any script, and use its `require`. */
-let latest: { require: unknown } = { require: requireFrom(process.cwd()) };
-Object.defineProperty(g, "require", {
-  enumerable: true,
-  get: () => (current.getStore() ?? latest).require,
-  set(v) { (current.getStore() ?? latest).require = v; },
-});
+g.require = requireFrom(process.cwd()); // re-rooted at each script's cwd
 
 if (!direct) {
   // Bun's own object can't be changed or replaced, so the compiler points a script's `Bun` here.
@@ -576,7 +568,9 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
   const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
-  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
+  // `require` is a parameter of the script's function, so its callbacks and late calls keep it when another script starts.
+  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END)
+    .replace(/^(\((?:async )?\()\) => \{$/m, "$1require) => {");
   // Before the script starts, so nothing is left half done.
   modulesIn(source).forEach(refuseModule);
   return async () => {
@@ -590,7 +584,7 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
       file.importModuleDynamically = async (id: string, _script: unknown, how = {}) => (refuseModule(id), load(id, { with: how }));
     }
     const run = runInThisContext(body.replace(/\(\);\s*$/, ""), file);
-    const out = await (typeof run === "function" ? run() : run);
+    const out = await (typeof run === "function" ? run(g.require) : run);
     return value !== undefined && out !== null && typeof out === "object" && Object.hasOwn(out, OUT) ? (silent ? undefined : out[OUT]) : out;
   };
 }
@@ -638,8 +632,7 @@ function start(code: string, cwd: string): Cell {
   // model to pass absolute paths to raw Bun/Node calls. Upgrade path: warn on overlap, or route
   // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
-  c.require = requireFrom(cwd);
-  latest = c;
+  g.require = requireFrom(cwd);
   current.run(c, async () => {
     try {
       const value = await settle(await compile(code, cwd)());

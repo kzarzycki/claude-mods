@@ -403,20 +403,19 @@ try {
 
   mkdirSync(join(dir, "mods"), { recursive: true });
   writeFileSync(join(dir, "mods/near.mjs"), "export default 'near'; export const far = 'far'");
-  writeFileSync(join(dir, "mods/near.cjs"), "module.exports = 'near'");
   const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
   check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
 
-  const port = await post("/run", { code: "await new Promise(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); done(require('./near.cjs')) }; port2.postMessage(1) })", cwd: join(dir, "mods") });
-  check("require in a message callback loads from the script's folder", port.value === "near", port);
-
-  // Another script starts in another folder while the first one waits.
   for (const at of ["", "mods/"]) writeFileSync(join(dir, `${at}local.cjs`), `module.exports = '${at}local'`);
-  const holds = await post("/run", { code: "const before = require('./local.cjs'); await agent('wait'); [before, require('./local.cjs')].join()", cwd: dir });
-  const other = await post("/run", { code: "const mine = require('./local.cjs'); require = () => ' its own'; mine + require()", cwd: join(dir, "mods") });
+  const message = (then: string) => `await new Promise(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); ${then}; done() }; port2.postMessage(1) });`;
+  // Another script starts in another folder while the first one waits.
+  const holds = await post("/run", { code: `const seen = [require('./local.cjs')]; globalThis.fromHere = () => require('./local.cjs'); await agent('wait'); seen.push(require('./local.cjs')); ${message("seen.push(require('./local.cjs')); require = () => 'mine'")} seen.push(require()); seen.join()`, cwd: dir });
+  const other = await post("/run", { code: "const theirs = fromHere(); await agent('wait'); [theirs, require('./local.cjs')].join()", cwd: join(dir, "mods") });
   const fromOwn = await post("/resume", { callId: holds.callId, ok: true, value: "", cell: holds.cell });
+  const beside = await post("/resume", { callId: other.callId, ok: true, value: "", cell: other.cell });
   const next = await run("require('./local.cjs')");
-  check("a late require loads from its own script's folder", fromOwn.value === "local,local" && other.value === "mods/local its own" && next.value === "local", { holds, other, fromOwn, next });
+  check("require loads from the script's own folder, late and in a message callback", fromOwn.value === "local,local,local,mine", { holds, fromOwn });
+  check("a script's own require is not another script's", beside.value === "local,mods/local" && next.value === "local", { other, beside, next });
 
   // Two scripts at once share one scope, and each one's events reach only its own caller.
   const a1 = await post("/run", { code: "const sharedA = 'from-a'\nconst gotA = await agent('wait')\ngotA + ' ' + fromB", cwd: dir });
