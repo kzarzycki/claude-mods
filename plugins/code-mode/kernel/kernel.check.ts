@@ -315,6 +315,42 @@ try {
   for (const code of ["q1 = 5", "let q3; q3 = 6", "({ a: 1 })", "q1 === 5 ? (await 'yes').length : 'no'", "big2.length", "'text'", "[qLen, typeof QuietK, typeof quietOs.tmpdir].join()"]) loud.push((await run(code)).value);
   check("a script that ends in a declaration or import answers nothing, one that ends in an expression its value", quiet.every(r => r.status === "done" && r.value === undefined) && loud.join("|") === "5|6|a: 1|3|5|text|3,function,function", { quiet, loud });
 
+  // The compiler edits code only: a value's line above, a return's comment and the text in a string stay as written.
+  mkdirSync(join(dir, "near"));
+  writeFileSync(join(dir, "near", "n.mjs"), "export default 73");
+  const exact: [code: string, value: string | undefined][] = [
+    ["const init =\n[1, 2, 3]\nconst arrow = x =>\n(x + 1)\ninit.length + arrow(1)", "5"],
+    ["const late =\n[4, 5]", undefined],
+    ["late.length", "2"],
+    ["var kept = 7", undefined],
+    ["const page = `\nlet kept;\n`; var kept; kept", "7"],
+    ["const flat = [1, 2]\n  [flat.length, flat[0]].join()", "2,1"],
+    ["const nums = [1, 2]\n[nums.length, nums[0]].join(); // both", "2,1"],
+    ["await 0; if (true) return /*skip*/\nglobalThis.effect = 123", undefined],
+    ["typeof effect", "undefined"],
+    ["const past = 1; if (false) return; past", "1"],
+    ["await 0; return /*done*/;", undefined],
+    ["await 0; return { return() { return 1 } }.return()", "1"],
+    ["import { sep } from 'node:path'\nawait 0\nreturn `a\nimport x from 'y'\nreturn 5` + sep", "a\nimport x from 'y'\nreturn 5/"],
+    [`const codeText = "throw __ret = value; return;"; await 0; return codeText`, "throw __ret = value; return;"],
+    [`const spec = 'import("./near/n.mjs")'; [(await import("./near/n.mjs")).default, spec].join()`, `73,import("./near/n.mjs")`],
+    ["const which = 'n'; (await import(`./near/${which}.mjs`)).default", "73"],
+    ["const only = Object.assign(Object.create(null), { value: 5 }); return only", "value: 5"],
+    ["return { __proto__: null, value: 42 }", "value: 42"],
+  ];
+  const wrong = [];
+  for (const [code, value] of exact) {
+    const r = await run(code);
+    // A null-prototype object is shown whole, however it is laid out.
+    if (r.status !== "done" || (value?.startsWith("value: ") ? !/value"?: (5|42)\b/.test(r.value) : r.value !== value)) wrong.push({ code, r });
+  }
+  // Another script moves the process's folder before the import runs.
+  const [mine] = await Promise.all([run("await sleep(100); (await import('./near/n.mjs')).default"), post("/run", { code: "await sleep(200)", cwd: tmpdir() })]);
+  check("a relative import resolves from its script's folder while another script runs elsewhere", mine.value === "73", mine);
+  const thrown = await run("const before = 1\nnotThere.x");
+  check("a script's error starts with the error", thrown.status === "error" && thrown.error.startsWith("ReferenceError: notThere"), thrown);
+  check("the compiler changes nothing in a script but what it has to", wrong.length === 0, wrong);
+
   await run("let again = 'old', kept$ = 1; again");
   const bare = await run("let again, kept$; if (false) again = 'new'; String(again) + String(kept$)");
   const own = await run("var tally = 1; tally"), more = await run("var tally = tally + 1; tally");
@@ -401,6 +437,7 @@ try {
     [`import 'fs/promises'`, "fs/promises", "file(path)"],
     [`await write('${out}', 'x'); const f = await import('node:fs'); 1`, "node:fs", "file(path)"],
     [`const load = 'node:' + 'fs'; require(load).writeFileSync('${out}', 'x')`, "node:fs", "file(path)"],
+    ["const which = 'fs'; await import(`node:${which}`)", "node:fs", "file(path)"],
     [`require('child_process').execSync('touch ${out}')`, "child_process", "$`"],
     [`import { spawnSync } from 'bun'\nspawnSync(['touch', '${out}'])`, "bun", "the global Bun"],
     [`await Bun.write('${out}', 'x')`, "Bun.write", "file(path)"],
@@ -417,20 +454,30 @@ try {
   }
   check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
 
-  mkdirSync(join(dir, "mods")); // a new folder: Bun remembers the files of one it has already looked in
-  writeFileSync(join(dir, "mods", "local.mjs"), "export const seven = 7");
+  mkdirSync(join(dir, "own")); // a new folder: Bun remembers the files of one it has already looked in
+  writeFileSync(join(dir, "own", "local.mjs"), "export const seven = 7");
+  writeFileSync(join(dir, "own", "note.txt"), "a note");
   const still = await run([
-    "import { createHash } from 'node:crypto'", "import { seven } from './mods/local.mjs'", "const said = `import('fs'); require('net'); Bun.write`",
+    "import { createHash } from 'node:crypto'", "import { seven } from './own/local.mjs'", "const note = (await import('./own/' + 'note.txt', { with: { type: 'text' } })).default", "const said = `import('fs'); require('net'); Bun.write`",
     "const own = { Bun: { write: () => 'mine' }, fetch: () => 'mine' }",
-    "[createHash('md5').update('a').digest('hex').slice(0, 4), seven, said, own.Bun.write(), own.fetch(), new Bun.Glob('*.ts').match('a.ts'), Bun.YAML.parse('a: 1').a, typeof Bun.hash('a')].join(' ')",
+    "[createHash('md5').update('a').digest('hex').slice(0, 4), seven, note, said, own.Bun.write(), own.fetch(), new Bun.Glob('*.ts').match('a.ts'), Bun.YAML.parse('a: 1').a, typeof Bun.hash('a')].join(' ')",
   ].join("\n"));
-  check("modules that only compute, a local module and the names in a string still work", still.value === "0cc1 7 import('fs'); require('net'); Bun.write mine mine true 1 bigint", still);
+  check("modules that only compute, a local module and the names in a string still work", still.value === "0cc1 7 a note import('fs'); require('net'); Bun.write mine mine true 1 bigint", still);
 
   const sock4 = join(tmpdir(), `code-mode-check-${process.pid}-direct.sock`);
   const k4 = await kernel(sock4, join(dir, "direct.ran"), "direct");
   const allowed = await post("/run", { code: `import { readFileSync } from 'node:fs'\nawait Bun.write('${out}', 'yes'); require('child_process').execSync('cat ${out}').toString() + readFileSync('${out}', 'utf8') + typeof fetch`, cwd: dir }, sock4);
   k4.kill();
   check("with directAccess on they work", allowed.value === "yesyesfunction", allowed);
+
+  // A Bun whose transpiler ignores replMode, as before 1.3.7, is refused by name.
+  const old = join(dir, "old-bun.ts"), sock5 = join(tmpdir(), `code-mode-check-${process.pid}-old.sock`);
+  writeFileSync(old, "Bun.Transpiler.prototype.transformSync = c => c");
+  const k5 = Bun.spawn([process.execPath, "--preload", old, join(import.meta.dir, "kernel.ts"), sock5, String(WAIT_MS)], { stdout: "pipe", stderr: "inherit" });
+  await k5.stdout.getReader().read();
+  const tooOld = await post("/run", { code: "1", cwd: dir }, sock5);
+  k5.kill();
+  check("a Bun without the REPL transform is refused, naming the version needed", tooOld.status === "error" && tooOld.error.includes("needs Bun 1.3.10 or newer"), tooOld);
 
   const vars = await get("/vars");
   check("/vars lists user globals", vars.vars.some((v: any) => v.name === "add") && !vars.vars.some((v: any) => v.name === "file"), vars);
