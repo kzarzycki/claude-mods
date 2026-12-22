@@ -49,7 +49,9 @@ const socket = process.argv[2];
 const WAIT_MS = Number(process.argv[3] ?? 20_000);
 /** A file whose existence means an earlier kernel of this session already ran a script. */
 const marker = process.argv[4];
-if (!socket) throw new Error("usage: bun kernel.ts <socket path> [wait ms] [marker file]");
+/** "direct" (the directAccess option): scripts may use files, processes and the network without Claude Code's tools. */
+const direct = process.argv[5] === "direct";
+if (!socket) throw new Error("usage: bun kernel.ts <socket path> [wait ms] [marker file] [direct]");
 
 // ---- cells: one per running script, each an event queue the HTTP handlers pull from ----
 
@@ -391,7 +393,55 @@ g.preview = (v: unknown, n = 200) => {
 g.completion = (prompt: string, opts: object = {}) => host("complete", { prompt, ...opts });
 g.agent = (prompt: string, opts: object = {}) => host("agent", { prompt, ...opts });
 g.judge = (question: object, state: unknown) => host("judge", { question, state });
-g.require = createRequire(join(process.cwd(), "noop.js")); // re-rooted at each script's cwd
+
+// ---- direct access, refused ----
+// What a script does through the globals above, Claude Code checks and shows; what it does with Bun's or
+// Node's own file, process and network calls, it can't. So those fail, naming the global to use, unless
+// the directAccess option is on.
+// ponytail: stops the habit, not code written to get around it (a computed `import(name)`, globalThis.Bun,
+// process.getBuiltinModule) nor a library or local file that loads node:fs itself: Bun has no working hook
+// for a built-in module. Upgrade path: an operating system sandbox around the kernel.
+
+const FILES = "file(path) to read, write and edit to change", PROCESSES = "$`…`", NETWORK = "tools.WebFetch, or curl in $`…`";
+const byName = (groups: [use: string, names: string][]) => new Map(groups.flatMap(([use, names]) => names.split(" ").map(n => [n, use] as const)));
+const MODULES = byName([
+  [FILES, "fs fs/promises sqlite bun:sqlite"],
+  [PROCESSES, "child_process cluster worker_threads inspector inspector/promises bun:ffi"],
+  [NETWORK, "net tls dgram dns dns/promises http https http2 undici ws"],
+  ["require, which every script has", "module"],
+  ["the global Bun", "bun"],
+]);
+const BUN = byName([
+  [FILES, "file write mmap build Archive FileSystemRouter openInEditor"],
+  [PROCESSES, "$ spawn spawnSync Terminal WebView cron FFI secrets"],
+  [NETWORK, "fetch connect listen serve udpSocket dns sql SQL postgres redis RedisClient s3 S3Client"],
+]);
+const refusal = (what: string, use: string) => new Error(`${what} is off in scripts, since Claude Code can't check or show what it does. Use ${use}.`);
+
+function refuseModule(id: unknown): void {
+  const use = direct ? undefined : MODULES.get(String(id).replace(/^node:/, ""));
+  if (use) throw refusal(String(id), use);
+}
+
+/** Scripts are not modules, so require() is given them, resolving from the working directory. */
+function requireFrom(cwd: string) {
+  const load = createRequire(join(cwd, "noop.js"));
+  return Object.assign((id: string) => (refuseModule(id), load(id)), { resolve: load.resolve, cache: load.cache });
+}
+g.require = requireFrom(process.cwd()); // re-rooted at each script's cwd
+
+if (!direct) {
+  // Bun's own object can't be changed or replaced, so the compiler points a script's `Bun` here.
+  g.__Bun = new Proxy(Bun, {
+    get(bun, name) {
+      const use = BUN.get(String(name));
+      if (use) throw refusal(`Bun.${String(name)}`, use);
+      return Reflect.get(bun, name);
+    },
+  });
+  for (const [name, use] of [["fetch", NETWORK], ["WebSocket", NETWORK], ["Worker", PROCESSES]] as const)
+    g[name] = function () { throw refusal(name, use); };
+}
 
 const builtins = new Set(Object.keys(g));
 
@@ -399,7 +449,8 @@ const builtins = new Set(Object.keys(g));
 // Bun's REPL transform parses the script: its last expression's value comes back as { value }, and
 // its top-level declarations and static imports become globals, so the next script has them.
 
-const replMode = new Bun.Transpiler({ loader: "js", replMode: true } as any), printer = new Bun.Transpiler({ loader: "js" });
+const parser = { loader: "js", ...(!direct && { define: { Bun: "__Bun" } }) } as const;
+const replMode = new Bun.Transpiler({ ...parser, replMode: true } as any), printer = new Bun.Transpiler(parser);
 // A Bun before 1.3.7 ignores replMode, and every script would answer nothing; one before 1.3.10 breaks static imports.
 const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transformSync('import "x";1'));
 
@@ -470,8 +521,10 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   let body = showReturns(js);
   // A relative import resolves from the script's folder, not the kernel's.
   // ponytail: found by its text, so the same `import("./x")` inside a string is resolved too.
-  for (const { path } of printer.scanImports(source))
+  for (const { path } of printer.scanImports(source)) {
+    refuseModule(path);
     if (path.startsWith(".")) body = body.replaceAll(`import(${JSON.stringify(path)})`, () => `import(${JSON.stringify(resolve(cwd, path))})`);
+  }
   return async () => {
     for (const n of fresh) g[n] = undefined;
     const out = await (0, eval)(body);
@@ -524,8 +577,7 @@ function start(code: string, cwd: string): Cell {
   // model to pass absolute paths to raw Bun/Node calls. Upgrade path: warn on overlap, or route
   // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
-  // Scripts are not modules, so require() is given them, resolving from the working directory.
-  g.require = createRequire(join(cwd, "noop.js"));
+  g.require = requireFrom(cwd);
   current.run(c, async () => {
     try {
       const value = await settle(await compile(code, cwd)());
