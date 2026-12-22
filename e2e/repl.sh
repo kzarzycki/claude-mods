@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # The code-mode e2e. E2E_CASES="toolkit shared" runs only those cases; acceptance/20/ uses that.
+# It makes model calls, so nothing runs it for you: `mise run test` and CI don't.
 source "$(dirname "$0")/lib.sh"
 T=$(mktemp -d)
 # an installed eval-kernel (the old name) would offer a second kernel to the model
