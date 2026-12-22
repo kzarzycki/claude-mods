@@ -501,7 +501,9 @@ try {
   }
   check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
   // Whatever else in the script is called `require`.
-  for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
+  for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "require(`./${require('fs').x}`)", "f(require('path'), require('fs'))", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
+  const url = await run("require('fs' in {} ? 'path' : 'url').URL === URL");
+  check("a computed name isn't refused for a part of it", url.value === "true", url);
   const started = await run("typeof started");
   check("a script that names a refused module never starts", started.value === "undefined", started);
 

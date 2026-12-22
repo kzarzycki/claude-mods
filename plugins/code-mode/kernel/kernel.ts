@@ -482,10 +482,12 @@ function hideReturns(code: string): string {
   }
   return code;
 }
-/** Prints a script with the real `require` under a name of its own, since the scan for imports also reports a
- *  script's own `require` (a parameter, a function). REQUIRED finds the modules it names. */
-const requires = new Bun.Transpiler({ loader: "js", deadCodeElimination: false, define: { require: `${MARK}_require` } });
-const REQUIRED = new RegExp(`${MARK}_require(?:\\?\\.)?\\((["'\`])(.*?)\\1`, "g");
+const REAL = `${MARK}_require`;
+const requires = new Bun.Transpiler({ loader: "js", deadCodeElimination: false, define: { require: REAL } });
+/** The modules a script names. The scan also reports calls of a script's own `require` (a parameter, a function),
+ *  so it reads the script printed with those under another name: only the real one is renamed by `define`. */
+const modulesIn = (source: string) =>
+  printer.scanImports(requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require")).map(i => i.path);
 const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
 
 const parseErrors = (err: any): any[] => err?.errors ?? [err];
@@ -562,8 +564,7 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
   const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
   // Before the script starts, so nothing is left half done.
-  for (const { path, kind } of printer.scanImports(source)) if (kind !== "require-call") refuseModule(path);
-  for (const [, , path] of requires.transformSync(source).matchAll(REQUIRED)) refuseModule(path);
+  modulesIn(source).forEach(refuseModule);
   return async () => {
     for (const n of fresh) g[n] = undefined;
     // Run as a file in the script's folder, which is where its relative imports resolve from. The code is a
