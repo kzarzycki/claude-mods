@@ -19,7 +19,7 @@ The first set rebuilds features of [oh-my-pi](https://github.com/can1357/oh-my-p
 
 ## Install
 
-Built on Claude Code 2.1.288 and tested on 2.1.326. The mods use the in-process `$` hook API, so older versions won't load them. On 2.1.321 to 2.1.326, `claude plugin test` can't route one mod's call to another mod's noun, so the unit tests that need `$.decision` skip there and say so; `e2e/run.sh` runs them in real sessions.
+Built on Claude Code 2.1.288 and tested on 2.1.326. The mods use the in-process `$` hook API, so older versions won't load them. `code-mode` also needs `$.tool.check` for every tool call a script makes; it's in 2.1.352 and later, and earlier versions weren't checked. On 2.1.321 to 2.1.326, `claude plugin test` can't route one mod's call to another mod's noun, so the unit tests that need `$.decision` skip there and say so; `e2e/run.sh` runs them in real sessions.
 
 ### From GitHub (to use them)
 
