@@ -480,7 +480,7 @@ const squash = (s: string) => s.replace(/\s/g, "");
  *  REPL transform, where a declaration still has its keyword. */
 function declares(value: string, printed: string): boolean {
   const v = squash(value), all = squash(printed);
-  return all.endsWith(`${v};`) ? /(?:const|let|var|,)$/.test(all.slice(0, -v.length - 1)) : /^(?:[\w$]+=(?![=>])|\(?awaitimport\()/.test(v);
+  return all.endsWith(`${v};`) ? /(?:const|let|var|,)$/.test(all.slice(0, -v.length - 1)) : /^(?:[\w$]+=|\(?awaitimport\()/.test(v);
 }
 
 /** Compile a cell; a trailing expression becomes its value, like a notebook. */

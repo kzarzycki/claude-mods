@@ -320,6 +320,10 @@ try {
   writeFileSync(join(dir, "near", "n.mjs"), "export default 73");
   const exact: [code: string, value: string | undefined][] = [
     ["const init =\n[1, 2, 3]\nconst arrow = x =>\n(x + 1)\ninit.length + arrow(1)", "5"],
+    ["const late =\n[4, 5]", undefined],
+    ["late.length", "2"],
+    ["var kept = 7", undefined],
+    ["const page = `\nlet kept;\n`; var kept; kept", "7"],
     ["const flat = [1, 2]\n  [flat.length, flat[0]].join()", "2,1"],
     ["const nums = [1, 2]\n[nums.length, nums[0]].join(); // both", "2,1"],
     ["await 0; if (true) return /*skip*/\nglobalThis.effect = 123", undefined],
@@ -340,6 +344,9 @@ try {
     // A null-prototype object is shown whole, however it is laid out.
     if (r.status !== "done" || (value?.startsWith("value: ") ? !/value"?: (5|42)\b/.test(r.value) : r.value !== value)) wrong.push({ code, r });
   }
+  // Another script moves the process's folder before the import runs.
+  const [mine] = await Promise.all([run("await sleep(100); (await import('./near/n.mjs')).default"), post("/run", { code: "await sleep(200)", cwd: tmpdir() })]);
+  check("a relative import resolves from its script's folder while another script runs elsewhere", mine.value === "73", mine);
   const thrown = await run("const before = 1\nnotThere.x");
   check("a script's error starts with the error", thrown.status === "error" && thrown.error.startsWith("ReferenceError: notThere"), thrown);
   check("the compiler changes nothing in a script but what it has to", wrong.length === 0, wrong);
