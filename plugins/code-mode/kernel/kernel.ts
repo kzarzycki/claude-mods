@@ -408,16 +408,23 @@ const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transfor
  *  it, and putting the text back changes nothing else, strings included. */
 const MARK = `__repl_${crypto.randomUUID().replaceAll("-", "")}`;
 const BARE = `throw ${MARK}_bare`, WITH = `throw ${MARK}_with =`, OUT = `${MARK}_out`;
-const IMPORT = /^[ \t]*import\b(?!\s*[.(])[^;'"`]*(["'])[^"'\n]*\1(?:\s*with\s*\{[^}]*\})?[ \t]*;?/gm;
+const IMPORT = /import\b[^;'"`]*(["'])[^"'\n]*\1(?:\s*with\s*\{[^}]*\})?[ \t]*;?/y;
 
 /** The transform refuses a top-level `return` beside a top-level `await`, and leaves one without `await`
  *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. As a
  *  function's body the script prints with no comments and every `return` ended by its `;`; an import can't
  *  stand in a function, so a name holds its place. */
 function hideReturns(code: string): string {
-  const imports: string[] = [];
-  const body = code.replace(IMPORT, m => `${MARK}_${imports.push(m) - 1}_;`);
-  const printed = printer.transformSync(`async function f(){${body}\n}`);
+  const open = "async function f(){", imports: string[] = [];
+  let body = `${open}${code}\n}`;
+  // The parser stops at the first import, just past its keyword, so a string that reads like one stays.
+  for (let e; (e = refusals(body)[0]); ) {
+    IMPORT.lastIndex = body.lastIndexOf("import", e.position?.offset);
+    const found = IMPORT.exec(body);
+    if (!found) throw e;
+    body = `${body.slice(0, found.index)}${MARK}_${imports.push(found[0]) - 1}_;${body.slice(IMPORT.lastIndex)}`;
+  }
+  const printed = printer.transformSync(body);
   return printed.slice(printed.indexOf("{") + 1, printed.lastIndexOf("}"))
     .replace(/(?<![.\w$])return(?=;| (?!=))/g, (_m, at: number, all: string) => (all[at + 6] === ";" ? BARE : WITH))
     .replace(new RegExp(`${MARK}_(\\d+)_;`, "g"), (_m, n) => imports[n]!);
@@ -492,7 +499,7 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   const silent = value !== undefined && declares(value, printed);
   // The transform turns `let x;` into a bare `var x;`, which would keep an earlier script's x.
   // ponytail: reads single-line `let` statements only; `let a = {⏎…⏎}, x;` keeps the old x.
-  const hoisted = [...js.matchAll(/^var (.+);$/gm)].flatMap(m => m[1]!.split(", "));
+  const hoisted = [...js.matchAll(/^var ([\p{ID_Continue}$, ]+);$/gmu)].flatMap(m => m[1]!.split(", "));
   const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
   const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
