@@ -500,6 +500,8 @@ try {
     if (r.status !== "error" || !r.error.startsWith(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || r.error.includes("kernel.ts") || existsSync(out)) kept.push({ code, r });
   }
   check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
+  // Whatever else in the script is called `require`.
+  for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
   const started = await run("typeof started");
   check("a script that names a refused module never starts", started.value === "undefined", started);
 
@@ -515,8 +517,8 @@ try {
 
   const nearby = await post("/run", { code: "require('./local.mjs').seven", cwd: join(dir, "own") });
   check("require finds a file in its script's folder", nearby.value === "7", nearby);
-  const whole = await run("const stub = (require) => require('fs')\n[stub(x => x + '!'), require.resolve('./own/local.mjs').endsWith('/own/local.mjs'), '.js' in require.extensions].join()");
-  check("require keeps its properties, and a script's own `require` isn't refused", whole.value === "fs!,true,true", whole);
+  const whole = await run("const stub = (require) => require('fs')\n[stub(x => x + '!'), (() => { function require(x) { return x + '?' } return require('fs') })(), require.resolve('./own/local.mjs').endsWith('/own/local.mjs'), '.js' in require.extensions].join()");
+  check("require keeps its properties, and a script's own `require` isn't refused", whole.value === "fs!,fs?,true,true", whole);
 
   const sock4 = join(tmpdir(), `code-mode-check-${process.pid}-direct.sock`);
   const k4 = await kernel(sock4, join(dir, "direct.ran"), "direct");
