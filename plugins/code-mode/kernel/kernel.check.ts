@@ -408,8 +408,9 @@ try {
 
   for (const at of ["", "mods/"]) writeFileSync(join(dir, `${at}local.cjs`), `module.exports = '${at}local'`);
   const message = (then: string) => `await new Promise(done => { const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); ${then}; done() }; port2.postMessage(1) });`;
+  await run("function fromHere() { return require('./local.cjs') }"); // no await, so its function isn't async
   // Another script starts in another folder while the first one waits.
-  const holds = await post("/run", { code: `const seen = [require('./local.cjs')]; globalThis.fromHere = () => require('./local.cjs'); await agent('wait'); seen.push(require('./local.cjs')); ${message("seen.push(require('./local.cjs')); require = () => 'mine'")} seen.push(require()); seen.join()`, cwd: dir });
+  const holds = await post("/run", { code: `const seen = [require('./local.cjs')]; await agent('wait'); seen.push(require('./local.cjs')); ${message("seen.push(require('./local.cjs')); require = () => 'mine'")} seen.push(require()); seen.join()`, cwd: dir });
   const other = await post("/run", { code: "const theirs = fromHere(); await agent('wait'); [theirs, require('./local.cjs')].join()", cwd: join(dir, "mods") });
   const fromOwn = await post("/resume", { callId: holds.callId, ok: true, value: "", cell: holds.cell });
   const beside = await post("/resume", { callId: other.callId, ok: true, value: "", cell: other.cell });
