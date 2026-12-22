@@ -137,7 +137,7 @@ fi
 # reaches the session later as a message, with no further call; a second one is stopped with cancel.
 # stdin stays open (stream-json input) so the session lives on after its first turn, as an interactive
 # one does. The mods whose prompt.submit hooks key on a plugin's prompt are loaded too: none may drop
-# or rewrite the result message.
+# or rewrite the result message. The session runs in $T, since this repo's own hook refuses `sleep 40`.
 if want background && model "background scripts"; then
   bg="Use the repl tool, one call per step, and nothing else.
 Step 1: call repl with the code: await \$\`sleep 40\`; 'bg-done-' + (6 * 7)
@@ -145,7 +145,7 @@ Step 2: call repl with the code: await sleep(600000); 'never'
 Step 3: call repl with { cancel: N }, where N is the number step 2's receipt names.
 Then reply with only the word WAITING. Each time a background result arrives later, reply with only the value or error it shows."
   msg=$(jq -cn --arg t "$bg" '{type: "user", message: {role: "user", content: $t}}')
-  { printf '%s\n' "$msg"; sleep "${E2E_BG_HOLD:-150}"; } | env -u CLAUDE_CODE_CHILD_SESSION timeout "${E2E_TIMEOUT:-300}" claude -p --input-format stream-json --output-format stream-json --verbose ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
+  { printf '%s\n' "$msg"; sleep "${E2E_BG_HOLD:-150}"; } | env -u CLAUDE_CODE_CHILD_SESSION -C "$T" timeout "${E2E_TIMEOUT:-300}" claude -p --input-format stream-json --output-format stream-json --verbose ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} \
     "${E[@]}" --plugin-dir "$PLUGINS/decision-model" --plugin-dir "$PLUGINS/auto-effort" --plugin-dir "$PLUGINS/resume-on-stop" --plugin-dir "$PLUGINS/self-compact" \
     --allowedTools "mcp__code-mode__repl" > "$T/bg.jsonl" 2> "$T/bg.jsonl.err"
   expect "a call still running at 30 s returns a receipt" "$T/bg.jsonl" '#1 is still running after 30 s'
