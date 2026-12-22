@@ -355,6 +355,26 @@ try {
     // A null-prototype object is shown whole, however it is laid out.
     if (r.status !== "done" || (value?.startsWith("value: ") ? !/value"?: (5|42)\b/.test(r.value) : r.value !== value)) wrong.push({ code, r });
   }
+  // Every layout of a `return` ends a script as it ends a function: same value, same side effects.
+  const layouts = [], differ = [];
+  for (const start of ["", "await 0; ", "/* 中 don't */ await 0; "])
+    for (const guard of ["", "if (true) ", "if (false) ", "if (false) 0; else "])
+      for (const gap of [" ", "\n", " /* a */ ", "/* a\nb */", " // a\n", " /* a */ /* b\n */ "])
+        for (const value of ["", "ran.push(1)", "(ran.push(1), 'v')", "[ran.push(1)].length", "`${ran.push(1)}`", "/a/.test('a')", "-1"])
+          for (const end of ["; ran.push(2); return ran.length", "\nran.push(2); return 'end' + ran.length", "\nelse ran.push(3); return ran.length", "; else ran.push(3); return ran.length"])
+            layouts.push(`${start}${guard}return${gap}${value}${end}`, `${start}{ ${guard}return${gap}${value} } return 'after' + ran.length`);
+  for (const code of new Set(layouts)) {
+    const ran: number[] = [];
+    let want;
+    try {
+      want = await new (async () => {}).constructor("ran", code)(ran);
+    } catch {
+      continue; // an `else` with no `if`
+    }
+    const r = await run(`var ran = []; ${code}`), after = (await run("ran.join()")).value;
+    if (r.status !== "done" || r.value !== (want === undefined ? undefined : String(want)) || after !== ran.join()) differ.push({ code, want, ran, r });
+  }
+  check(`${new Set(layouts).size} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
   // Another script moves the process's folder before the import runs.
   await run("var moved = Promise.withResolvers(), imported = Promise.withResolvers(); 0");
   const [mine] = await Promise.all([

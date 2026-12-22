@@ -463,9 +463,6 @@ const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transfor
  *  it, and putting the text back changes nothing else, strings included. */
 const MARK = `__repl_${crypto.randomUUID().replaceAll("-", "")}`;
 const BARE = `throw ${MARK}_bare`, WITH = `throw ${MARK}_with =`, OUT = `${MARK}_out`;
-/** What may follow a `return` that gives nothing: its line, its block or its statement ends there. */
-const NOTHING = /^(?:[^\S\n\r\u2028\u2029]|\/\*.*?\*\/)*(?:$|[\n\r\u2028\u2029;}]|\/[/*])/;
-
 /** The transform refuses a top-level `return` beside a top-level `await`, and leaves one without `await`
  *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. The
  *  parser says how many it refuses but not where, so a `return` is one of them when the parser refuses one
@@ -473,10 +470,15 @@ const NOTHING = /^(?:[^\S\n\r\u2028\u2029]|\/\*.*?\*\/)*(?:$|[\n\r\u2028\u2029;}
 function hideReturns(code: string): string {
   let left = refusals(`await 0;${code}`).length;
   for (const { index } of [...code.matchAll(/\breturn\b/g)].reverse()) {
-    const after = code.slice(index + 6);
-    const hidden = code.slice(0, index) + (NOTHING.test(after) ? `${BARE};` : WITH) + after;
-    const refused = refusals(`await 0;${hidden}`);
-    if (refused.length === left - 1 && refused.every(topReturn)) [code, left] = [hidden, left - 1];
+    const put = (word: string) => code.slice(0, index) + word + code.slice(index + 6);
+    const parses = (word: string) => {
+      const refused = refusals(`await 0;${put(word)}`);
+      return refused.length === left - 1 && refused.every(topReturn);
+    };
+    // A bare `throw` needs its value on its own line, as a `return` that has one does. One without a value
+    // gets a `;`, so the next line doesn't join it, except before an `else`, where its own is enough.
+    const word = parses("throw") ? WITH : [`${BARE};`, BARE].find(parses);
+    if (word) [code, left] = [put(word), left - 1];
   }
   return code;
 }
