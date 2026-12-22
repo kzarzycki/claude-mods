@@ -1587,6 +1587,15 @@ test("a long input is asked about in parts, and only the last one offers Allow",
   expect(got.ran).toBe(true);
 });
 
+// One of the two puts the break inside an emoji, wherever the question's own text ends.
+for (const lead of ["", "x"])
+  test(`a break between parts never cuts a character in half (${lead ? "odd" : "even"} offset)`, async ($, on) => {
+    const got = await underRule($, on, "mcp__mail__send", { body: lead + "😀".repeat(1200) }, askMail, "Show more", "Allow");
+    expect(got.options.length).toBe(2);
+    expect(got.asked.match(/😀/gu)?.length).toBe(1200);
+    expect(got.ran).toBe(true);
+  });
+
 test("Deny on a part of a long input refuses the call", async ($, on) => {
   const got = await underRule($, on, "mcp__mail__send", long, askMail, "Deny", "Allow");
   expect([got.ran, got.options.length]).toEqual([false, 1]);

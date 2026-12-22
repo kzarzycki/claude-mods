@@ -112,7 +112,7 @@ for (const [stop, runs] of [["an interrupt before the threshold", 0], ["a cancel
   const job = /#(\d+)/.exec(String(result.result))?.[1];
   if (stop.startsWith("a cancel")) await repl(engine, { cancel: Number(job) }, {});
   allow("Allow");
-  await new Promise(r => setTimeout(r, 5));
+  await new Promise(r => setTimeout(r)); // every promise callback the answer sets off runs first
   const ok = ran === runs && (stop.startsWith("an interrupt") ? /interrupted/.test(String(result.result)) : job !== undefined);
   console.log(`${ok ? "ok  " : "FAIL"} Allow after the threshold and ${stop}: the call runs ${runs} time(s)`);
   if (!ok) (failed++, console.log("     ", JSON.stringify({ ran, result })));

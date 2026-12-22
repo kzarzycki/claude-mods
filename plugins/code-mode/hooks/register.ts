@@ -429,13 +429,18 @@ async function ruling($: EngineInterface, tool: string, input: object): Promise<
   const shown = tool === "Bash" ? `${command}\n${JSON.stringify(rest)}` : JSON.stringify(input, null, 1);
   // An input too long for one question comes in parts, and only the last one offers Allow.
   const head = `A repl script wants to call ${tool} (your rule ${rule} asks first)`;
-  const room = Math.max(1, MAX_QUESTION - head.length - 60);
-  const parts = Math.ceil(shown.length / room);
-  for (let i = 1; i <= parts; i++) {
-    const [go, ask] = i === parts ? ["Allow", "Allow it?"] : ["Show more", "Show the next part?"];
+  const room = Math.max(2, MAX_QUESTION - head.length - 60);
+  const parts: string[] = [];
+  for (let at = 0; at < shown.length; at += parts.at(-1)!.length) {
+    // A character of two code units (an emoji) goes whole into the next part: cut in half, neither part shows it.
+    const part = shown.slice(at, at + room);
+    parts.push(at + room < shown.length && /[\uD800-\uDBFF]$/.test(part) ? part.slice(0, -1) : part);
+  }
+  for (const [i, part] of parts.entries()) {
+    const [go, ask] = i === parts.length - 1 ? ["Allow", "Allow it?"] : ["Show more", "Show the next part?"];
     let answer: string;
     try {
-      answer = await $.ui.ask(`${head}${parts > 1 ? `, part ${i} of ${parts}` : ""}:\n${shown.slice((i - 1) * room, i * room)}\n${ask}`, { options: [go, "Deny"], header: "Permission" });
+      answer = await $.ui.ask(`${head}${parts.length > 1 ? `, part ${i + 1} of ${parts.length}` : ""}:\n${part}\n${ask}`, { options: [go, "Deny"], header: "Permission" });
     } catch {
       return `the permission rule ${rule} asks the person first, and nobody answered`;
     }
