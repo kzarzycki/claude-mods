@@ -34,6 +34,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { constants, runInThisContext } from "node:vm";
 import { join, resolve } from "node:path";
 
 type Event =
@@ -49,7 +50,9 @@ const socket = process.argv[2];
 const WAIT_MS = Number(process.argv[3] ?? 20_000);
 /** A file whose existence means an earlier kernel of this session already ran a script. */
 const marker = process.argv[4];
-if (!socket) throw new Error("usage: bun kernel.ts <socket path> [wait ms] [marker file]");
+/** "direct" (the directAccess option): scripts may use files, processes and the network without Claude Code's tools. */
+const direct = process.argv[5] === "direct";
+if (!socket) throw new Error("usage: bun kernel.ts <socket path> [wait ms] [marker file] [direct]");
 
 // ---- cells: one per running script, each an event queue the HTTP handlers pull from ----
 
@@ -416,142 +419,191 @@ g.preview = (v: unknown, n = 200) => {
 g.completion = (prompt: string, opts: object = {}) => host("complete", { prompt, ...opts });
 g.agent = (prompt: string, opts: object = {}) => host("agent", { prompt, ...opts });
 g.judge = (question: object, state: unknown) => host("judge", { question, state });
-g.require = createRequire(join(process.cwd(), "noop.js")); // re-rooted at each script's cwd
+
+// ---- direct access, refused ----
+// What a script does through the globals above, Claude Code checks and shows; what it does with Bun's or
+// Node's own file, process and network calls, it can't. So those fail, naming the global to use, unless
+// the directAccess option is on.
+// ponytail: stops the habit, not code written to get around it (globalThis.Bun, process.getBuiltinModule),
+// nor a library or local file that loads node:fs itself: Bun has no working hook for a built-in module.
+// Upgrade path: an operating system sandbox around the kernel.
+
+const FILES = "file(path) to read, write and edit to change", PROCESSES = "$`…`", NETWORK = "tools.WebFetch, or curl in $`…`";
+const byName = (groups: [use: string, names: string][]) => new Map(groups.flatMap(([use, names]) => names.split(" ").map(n => [n, use] as const)));
+const MODULES = byName([
+  [FILES, "fs fs/promises sqlite bun:sqlite"],
+  [PROCESSES, "child_process cluster worker_threads inspector inspector/promises bun:ffi"],
+  [NETWORK, "net tls dgram dns dns/promises http https http2 undici ws"],
+  ["require, which every script has", "module"],
+  [`${PROCESSES} for commands, file(path) and write for files, ${NETWORK} for the network, and the global Bun for the rest`, "bun"],
+]);
+const BUN = byName([
+  [FILES, "file write mmap build Archive Image FileSystemRouter openInEditor"],
+  [PROCESSES, "$ spawn spawnSync Terminal WebView cron FFI secrets"],
+  [NETWORK, "fetch connect listen serve udpSocket dns sql SQL postgres redis RedisClient s3 S3Client"],
+]);
+function refusal(what: string, use: string): Error {
+  const e = new Error(`${what} is off in scripts, since Claude Code can't check or show what it does. Use ${use}.`);
+  e.stack = e.message; // the stack would only name this kernel's own code
+  return e;
+}
+
+function refuseModule(id: unknown): void {
+  const use = direct ? undefined : MODULES.get(String(id).replace(/^node:/, ""));
+  if (use) throw refusal(String(id), use);
+}
+
+/** Scripts are not modules, so require() is given them, resolving from the working directory. */
+function requireFrom(cwd: string) {
+  const load = createRequire(join(cwd, "noop.js"));
+  return new Proxy(load, { apply: (_, __, [id]) => (refuseModule(id), load(id)) });
+}
+g.require = requireFrom(process.cwd()); // re-rooted at each script's cwd
+
+if (!direct) {
+  // Bun's own object can't be changed or replaced, so the compiler points a script's `Bun` here.
+  g.__Bun = new Proxy(Bun, {
+    get(bun, name) {
+      const use = BUN.get(String(name));
+      if (use) throw refusal(`Bun.${String(name)}`, use);
+      return Reflect.get(bun, name);
+    },
+  });
+  for (const [name, use] of [["fetch", NETWORK], ["WebSocket", NETWORK], ["Worker", PROCESSES]] as const)
+    g[name] = function () { throw refusal(name, use); };
+}
 
 const builtins = new Set(Object.keys(g));
 
-// ---- making top-level declarations survive the cell ----
-// ponytail: line-based rewrite of column-0 declarations, not a parser. Covers `const x =`, `let`,
-// `var`, destructuring, `function`, `class` and static imports at the start of a line; indented
-// declarations stay local to their cell. Upgrade path: a real parser (acorn) if models trip on it.
+// ---- compiling a script ----
+// Bun's REPL transform parses the script: its last expression's value comes back as { value }, and
+// its top-level declarations and static imports become globals, so the next script has them.
 
-/** Marks a line that starts inside a string, template or comment, so the column-0 rewrites below
- *  leave it alone (a template holding `class X` or `const y =` at a line start is text, not code). */
-const SHIELD = "\u0000";
-// ponytail: no regex literals (a quote inside /…/ throws the scan off until the next quote).
-function shield(code: string): string {
-  let out = "", mode = "", depth = 0;
-  const holes: number[] = []; // brace depth outside each open ${…} of a template
-  const take = (i: number) => (out += code[i]) && code[i] === "\n" && mode ? (out += SHIELD) : "";
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === "\n" && mode === "//") mode = "";
-    take(i);
-    if (ch === "\n" || mode === "//") continue;
-    if (mode === "/*") {
-      if (ch === "*" && code[i + 1] === "/") (mode = "", take(++i));
-    } else if (mode === "'" || mode === '"' || mode === "`") {
-      if (ch === "\\") take(++i);
-      else if (ch === mode) mode = "";
-      else if (mode === "`" && ch === "$" && code[i + 1] === "{") (holes.push(depth), (depth = 0), (mode = ""), take(++i));
-    } else if (ch === "'" || ch === '"' || ch === "`") mode = ch;
-    else if (ch === "/" && (code[i + 1] === "/" || code[i + 1] === "*")) (mode = "/" + code[i + 1]), take(++i);
-    else if (ch === "{") depth++;
-    else if (ch === "}") depth === 0 && holes.length ? ((depth = holes.pop()!), (mode = "`")) : depth--;
+const parser = { loader: "js", ...(!direct && { define: { Bun: "__Bun" } }) } as const;
+const replMode = new Bun.Transpiler({ ...parser, replMode: true } as any), printer = new Bun.Transpiler({ ...parser, deadCodeElimination: false });
+// A Bun before 1.3.7 ignores replMode, and every script would answer nothing; one before 1.3.10 breaks static imports.
+const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transformSync('import "x";1'));
+
+/** In the names that stand in for a script's text while Bun works on it. Random, so no script contains
+ *  it, and putting the text back changes nothing else, strings included. */
+const MARK = `__repl_${crypto.randomUUID().replaceAll("-", "")}`;
+const BARE = `throw ${MARK}_bare`, WITH = `throw ${MARK}_with =`, OUT = `${MARK}_out`;
+/** The transform refuses a top-level `return` beside a top-level `await`, and leaves one without `await`
+ *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. The
+ *  parser says how many it refuses but not where, so a `return` is one of them when the parser refuses one
+ *  fewer without it; one in a string, a comment or a function changes nothing and stays. */
+function hideReturns(code: string): string {
+  let left = refusals(`await 0;${code}`).length;
+  for (const { index } of [...code.matchAll(/\breturn\b/g)].reverse()) {
+    const put = (word: string) => code.slice(0, index) + word + code.slice(index + 6);
+    const parses = (word: string) => {
+      const refused = refusals(`await 0;${put(word)}`);
+      return refused.length === left - 1 && refused.every(topReturn);
+    };
+    // A bare `throw` needs its value on its own line, as a `return` that has one does. One without a value
+    // gets a `;`, so the next line doesn't join it, except before an `else`, where its own is enough.
+    const word = parses("throw") ? WITH : [`${BARE};`, BARE].find(parses);
+    if (word) [code, left] = [put(word), left - 1];
   }
-  return out;
+  return code;
 }
+const REAL = `${MARK}_require`;
+const requires = new Bun.Transpiler({ loader: "js", deadCodeElimination: false, define: { require: REAL } });
+/** The modules a script names. The scan also reports calls of a script's own `require` (a parameter, a function),
+ *  so it reads the script printed with those under another name: only the real one is renamed by `define`. */
+const modulesIn = (source: string) =>
+  printer.scanImports(requires.transformSync(source).replace(/\brequire\b/g, `${MARK}_own`).replaceAll(REAL, "require")).map(i => i.path);
+const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
 
-function rewriteImports(code: string, cwd: string): string {
-  const spec = (s: string) => JSON.stringify(s.startsWith(".") ? resolve(cwd, s) : s);
-  return code
-    .replace(/^import\s+\*\s+as\s+([\w$]+)\s+from\s+['"]([^'"]+)['"];?/gm, (_m, ns, s) => `globalThis.${ns} = await import(${spec(s)});`)
-    .replace(/^import\s+\{([^}]*)\}\s+from\s+['"]([^'"]+)['"];?/gm, (_m, names: string, s) => {
-      const parts = names.split(",").map(p => p.trim()).filter(Boolean).map(p => {
-        const [from, to] = p.split(/\s+as\s+/);
-        return `globalThis.${(to ?? from).trim()} = __m.${from.trim()};`;
-      });
-      return `{ const __m = await import(${spec(s)}); ${parts.join(" ")} }`;
-    })
-    .replace(/^import\s+([\w$]+)\s+from\s+['"]([^'"]+)['"];?/gm, (_m, name, s) => `globalThis.${name} = (await import(${spec(s)})).default;`)
-    .replace(/^import\s+['"]([^'"]+)['"];?/gm, (_m, s) => `await import(${spec(s)});`);
-}
-
-/** Where the bracket opened at `i` closes, skipping strings; -1 when it doesn't. */
-function closing(s: string, i: number): number {
-  let depth = 0;
-  for (let j = i; j < s.length; j++) {
-    const ch = s[j];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      for (j++; j < s.length && s[j] !== ch; j++) if (s[j] === "\\") j++;
-    } else if (ch === "{" || ch === "[" || ch === "(") depth++;
-    else if (ch === "}" || ch === "]" || ch === ")") if (--depth === 0) return j;
+const parseErrors = (err: any): any[] => err?.errors ?? [err];
+const topReturn = (e: any) => /^Top-level return/.test(e?.message);
+/** What the parser refuses in this code; a top-level `return` shows only beside an `await`. */
+function refusals(code: string): any[] {
+  try {
+    printer.transformSync(code);
+    return [];
+  } catch (err) {
+    return parseErrors(err);
   }
-  return -1;
-}
-
-const scanner = new Bun.Transpiler({ loader: "js" });
-
-/** Rewrites top-level declarations so they land on globalThis; names lists what a destructuring binds. */
-function persist(code: string): { body: string; names: string[] } {
-  const names: string[] = [];
-  // `const {a, b: c} = …` becomes `var {a, b: c} = …` (one scope for the whole script), and the
-  // names it binds are copied to globalThis when the script ends. Bun's scanner reads the names off
-  // the pattern as the exports of `export const <pattern> = 0`.
-  const body = code.replace(/^(?:const|let|var)\s+(?=[{[])/gm, (m, at: number) => {
-    const open = at + m.length, end = closing(code, open);
-    if (end < 0) return m;
-    try {
-      names.push(...scanner.scan(`export const ${code.slice(open, end + 1)} = 0`).exports);
-    } catch {
-      return m;
-    }
-    return "var ";
-  });
-  return {
-    names,
-    body: body
-      .replace(/^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, "globalThis.$1 =")
-      .replace(/^(async\s+)?function(\s*\*)?\s+([A-Za-z_$][\w$]*)/gm, (_m, a = "", star = "", name) => `globalThis.${name} = ${a}function${star} ${name}`)
-      .replace(/^class\s+([A-Za-z_$][\w$]*)/gm, "globalThis.$1 = class $1"),
-  };
 }
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
-/** The line split after its last top-level `;` when code follows, so `const r = f(); 'got ' + r`
- *  ends in an expression of its own. */
-function splitLast(line: string): string[] {
-  let depth = 0, at = -1;
-  for (let j = 0; j < line.length; j++) {
-    const ch = line[j]!;
-    if (ch === "'" || ch === '"' || ch === "`") {
-      for (j++; j < line.length && line[j] !== ch; j++) if (line[j] === "\\") j++;
-    } else if (ch === "/" && line[j + 1] === "/") break;
-    else if ("([{".includes(ch)) depth++;
-    else if (")]}".includes(ch)) depth--;
-    else if (ch === ";" && depth === 0 && line.slice(j + 1).replace(/\/\/.*$/, "").trim()) at = j;
+/** Without semicolons, a last expression that starts a line with [ or ( reads as an index into, or a call
+ *  of, the line above (`const r = await f()⏎[r.a, r.b]`). No script means that, so it gets its `;`, unless
+ *  the lines above don't stand on their own (`const xs =⏎[1, 2]`). */
+function splitTail(code: string): string {
+  for (const { index } of [...code.matchAll(/^[ \t]*[[(]/gm)].reverse()) {
+    try {
+      new AsyncFunction(`return (${printer.transformSync(code.slice(index)).trimEnd().replace(/;$/, "")}\n)`);
+    } catch {
+      continue; // not an expression from this line on
+    }
+    if (refusals(code.slice(0, index)).every(topReturn)) return `${code.slice(0, index)};${code.slice(index)}`;
   }
-  return at < 0 ? [line] : [line.slice(0, at + 1), line.slice(at + 1)];
+  return code;
+}
+
+function transform(code: string): { js: string; source: string } {
+  if (!canCompile) throw new Error(`code-mode needs Bun 1.3.10 or newer to run scripts; this is ${Bun.version}`);
+  if (/\breturn\b/.test(code) && refusals(`await 0;${code}`).some(topReturn)) {
+    try {
+      const source = hideReturns(code);
+      return { js: replMode.transformSync(source), source };
+    } catch {
+      // the script's own errors, below
+    }
+  }
+  try {
+    return { js: replMode.transformSync(code), source: code };
+  } catch (err) {
+    const e = parseErrors(err).find(e => !topReturn(e)) ?? parseErrors(err)[0];
+    throw new SyntaxError(e?.position ? `${e.message} (line ${e.position.line}: ${cut(e.position.lineText.trim(), 200)})` : String(e?.message ?? e));
+  }
+}
+
+/** What the transform ends a script that has a value with, around the value. */
+const ANSWER = "\n  return {\n    __proto__: null,\n    value: ", END = "\n  };\n})();";
+const squash = (s: string) => s.replace(/\s/g, "");
+
+/** Whether a script's value is only what its last declaration or import bound: `const big = await …`
+ *  keeps a result out of the conversation, so it answers nothing. `printed` is the script without the
+ *  REPL transform, where a declaration still has its keyword. */
+function declares(value: string, printed: string): boolean {
+  const v = squash(value), all = squash(printed);
+  return all.endsWith(`${v};`) ? /(?:const|let|var|,)$/.test(all.slice(0, -v.length - 1)) : /^(?:[\w$]+=|\(?awaitimport\()/.test(v);
 }
 
 /** Compile a cell; a trailing expression becomes its value, like a notebook. */
-function compile(source: string, cwd: string): () => Promise<unknown> {
-  const shielded = persist(rewriteImports(shield(source), cwd));
-  const { names } = shielded, hasReturn = /^return\b/m.test(shielded.body);
-  const body = shielded.body.replaceAll(SHIELD, "");
-  const lines = body.trimEnd().split("\n");
-  lines.push(...splitLast(lines.pop()!));
-  // Bindings a destructuring made are copied out however the script ends (a var is hoisted, so
-  // one never reached copies as undefined only if it is not already a global).
-  const keep = names.length
-    ? (b: string) => `try {\n${b}\n} finally {\n${names.map(n => `if (${n} !== undefined || !(${JSON.stringify(n)} in globalThis)) globalThis.${n} = ${n};`).join("\n")}\n}`
-    : (b: string) => b;
-  // ponytail: finds the last statement by trying `return (…)` over growing tails (last 1, 2, 3…
-  // lines) and keeping the first that compiles. Upgrade path: a real parser (acorn).
-  if (!hasReturn) {
-    for (let k = 1; k <= lines.length; k++) {
-      const first = lines[lines.length - k].trim();
-      if (!first || /^(return|const|let|var|if|for|while|function|class|try|throw|\}|\/\/)/.test(first)) continue;
-      const tail = lines.slice(-k).join("\n").trimEnd().replace(/;$/, "");
-      try {
-        return new AsyncFunction(keep([...lines.slice(0, -k), `return (${tail}\n);`].join("\n")));
-      } catch {
-        // not an expression from this line on
-      }
+function compile(code: string, cwd: string): () => Promise<unknown> {
+  const { js, source } = transform(splitTail(code));
+  const printed = printer.transformSync(source);
+  const at = js.trimEnd().endsWith(END) ? js.lastIndexOf(ANSWER) : -1;
+  const value = at < 0 ? undefined : js.slice(at + ANSWER.length, js.lastIndexOf(END));
+  const silent = value !== undefined && declares(value, printed);
+  // The transform turns `let x;` into a bare `var x;`, which would keep an earlier script's x.
+  // ponytail: reads single-line `let` statements only; `let a = {⏎…⏎}, x;` keeps the old x.
+  const hoisted = [...js.matchAll(/^var ([\p{ID_Continue}$, ]+);$/gmu)].flatMap(m => m[1]!.split(", "));
+  const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
+  const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
+  // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
+  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
+  // Before the script starts, so nothing is left half done.
+  modulesIn(source).forEach(refuseModule);
+  return async () => {
+    for (const n of fresh) g[n] = undefined;
+    // Run as a file in the script's folder, which is where its relative imports resolve from. The code is a
+    // function that it calls on its last line; called from here, an error's stack starts with the error.
+    const file = { filename: join(cwd, "repl.js"), importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER as any };
+    if (!direct) {
+      // A name the script computed is known only now.
+      const load = runInThisContext("(id, how) => import(id, how)", { ...file });
+      file.importModuleDynamically = async (id: string, _script: unknown, how = {}) => (refuseModule(id), load(id, { with: how }));
     }
-  }
-  return new AsyncFunction(keep(body));
+    const run = runInThisContext(body.replace(/\(\);\s*$/, ""), file);
+    const out = await (typeof run === "function" ? run() : run);
+    return value !== undefined && out !== null && typeof out === "object" && Object.hasOwn(out, OUT) ? (silent ? undefined : out[OUT]) : out;
+  };
 }
 
 /** Keep the head and the tail, mark where the middle went. */
@@ -597,8 +649,7 @@ function start(code: string, cwd: string): Cell {
   // model to pass absolute paths to raw Bun/Node calls. Upgrade path: warn on overlap, or route
   // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
-  // Scripts are not modules, so require() is given them, resolving from the working directory.
-  g.require = createRequire(join(cwd, "noop.js"));
+  g.require = requireFrom(cwd);
   current.run(c, async () => {
     try {
       const value = await settle(await compile(code, cwd)());
