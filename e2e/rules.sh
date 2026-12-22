@@ -54,6 +54,25 @@ if want long && model "the ask dialog in parts"; then
   if [ -e "$T/long" ]; then pass "Allow on the last part runs it"; else fail "Allow on the last part didn't run it (see $T/long.log)"; fi
 fi
 
+# Exclusive mode by the mod's own option: no denial of a whole built-in hides the narrow rules.
+if want option; then
+  claude_run "$T/opt.jsonl" "/repl $TRY
+say('WHO', await tried(() => \$\`whoami\`.text()))
+say('READ', await tried(() => file('$T/closed/a.txt').text()))
+say('TOUCH', await tried(() => \$\`touch $T/optional\`.text()))
+say('ECHO', await tried(() => \$\`echo free\`.text()))
+say('OPEN', await tried(() => file('$T/open.txt').text()))
+lines.join('\n')" --plugin-dir "$PLUGINS/code-mode" --permission-mode bypassPermissions \
+    --settings "$(jq -c '. + {pluginConfigs: {"code-mode@inline": {options: {mode: "exclusive"}}}}' <<< "$RULES")"
+  jq -r 'select(.type == "result") | .result' "$T/opt.jsonl" > "$T/opt"
+  expect "mode exclusive: a denied command is refused, naming its rule" "$T/opt" 'WHO refused .*Bash\(whoami:\*\)'
+  expect "mode exclusive: a file under a denied path isn't read" "$T/opt" 'READ refused .*Read\('
+  expect "mode exclusive: an ask rule refuses the call with nobody to ask" "$T/opt" 'TOUCH refused .*nobody answered'
+  if [ -e "$T/optional" ]; then fail "mode exclusive: the refused command ran"; else pass "mode exclusive: the refused command didn't run"; fi
+  expect "mode exclusive: a command no rule names runs" "$T/opt" 'ECHO ran free'
+  expect "mode exclusive: a file no rule names is read" "$T/opt" 'OPEN ran open-text'
+fi
+
 if want exclusive; then
   claude_run "$T/excl.jsonl" "/repl $TRY
 say('ECHO', await tried(() => \$\`echo free\`.text()))
