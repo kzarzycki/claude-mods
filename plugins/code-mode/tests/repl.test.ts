@@ -154,7 +154,7 @@ test("the guide says to keep going in the same script on the happy path and stop
   expect(d).toContain("stop and return on the first failure with what failed");
 });
 
-test("the guide says to use absolute paths with raw Bun and Node calls when scripts run side by side", async ($, on) => {
+test("with directAccess on, the guide says to use absolute paths with raw Bun and Node calls when scripts run side by side", { options: { directAccess: true } }, async ($, on) => {
   on("env.get", () => ({ value: undefined }));
   on("tool.describe", () => ({ description: "short" }));
   on("tool.list", () => ({ value: [] }));
@@ -163,6 +163,25 @@ test("the guide says to use absolute paths with raw Bun and Node calls when scri
   expect(d).toContain("a relative path in a raw Bun or Node call");
   expect(d).toContain("pass absolute paths to those");
   expect(d).toContain("`file`, `write`, `edit` and `$`, which resolve against your script's own folder");
+});
+
+test("the guide says which modules fail, by directAccess", () => {
+  const checked = systemGuide([]), direct = systemGuide(["exclusive", "30", "0", "false", "true"]);
+  expect(checked).toContain("`fetch` and the like fail");
+  expect(checked).toContain("`directAccess` option");
+  expect(checked).not.toContain("raw Bun or Node call");
+  expect(direct).not.toContain("and the like fail");
+  expect(direct).toContain("Bun and `node:*` modules work");
+});
+
+test("the kernel refuses direct access unless directAccess is on", async ($, on) => {
+  const k = await startKernels($, on, () => "up");
+  expect(k.starts[0]).not.toContain("direct");
+});
+
+test("with directAccess on, the kernel is told to allow it", { options: { directAccess: true } }, async ($, on) => {
+  const k = await startKernels($, on, () => "up");
+  expect(k.starts[0]!.at(-1)).toBe("direct");
 });
 
 test("the guide says what output costs", async ($, on) => {
