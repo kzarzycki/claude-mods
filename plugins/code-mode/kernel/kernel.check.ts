@@ -332,6 +332,10 @@ try {
     ["await 0; return /*done*/;", undefined],
     ["await 0; return { return() { return 1 } }.return()", "1"],
     ["import { sep } from 'node:path'\nawait 0\nreturn `a\nimport x from 'y'\nreturn 5` + sep", "a\nimport x from 'y'\nreturn 5/"],
+    ["import { sep as s1 } from 'node:path'; import { basename } from 'node:path'; await 0; return basename('/abc') + s1", "abc/"],
+    ["const word = 'import'; import { sep as s2 } from 'node:path'; await 0; return word + s2", "import/"],
+    ["const é = 'żółć'; import { extname } from 'node:path'; await 0; return é + extname('a.b')", "żółć.b"],
+    ["const open = `\nvar open = '(';\nimport x from 'y'; return\n`; await 0; return open.length", "43"],
     [`const codeText = "throw __ret = value; return;"; await 0; return codeText`, "throw __ret = value; return;"],
     [`const spec = 'import("./near/n.mjs")'; [(await import("./near/n.mjs")).default, spec].join()`, `73,import("./near/n.mjs")`],
     ["const which = 'n'; (await import(`./near/${which}.mjs`)).default", "73"],
@@ -345,7 +349,11 @@ try {
     if (r.status !== "done" || (value?.startsWith("value: ") ? !/value"?: (5|42)\b/.test(r.value) : r.value !== value)) wrong.push({ code, r });
   }
   // Another script moves the process's folder before the import runs.
-  const [mine] = await Promise.all([run("await sleep(100); (await import('./near/n.mjs')).default"), post("/run", { code: "await sleep(200)", cwd: tmpdir() })]);
+  await run("var moved = Promise.withResolvers(), imported = Promise.withResolvers(); 0");
+  const [mine] = await Promise.all([
+    run("await moved.promise; try { return (await import('./near/n.mjs')).default } finally { imported.resolve() }"),
+    post("/run", { code: "moved.resolve(); await imported.promise", cwd: tmpdir() }),
+  ]);
   check("a relative import resolves from its script's folder while another script runs elsewhere", mine.value === "73", mine);
   const thrown = await run("const before = 1\nnotThere.x");
   check("a script's error starts with the error", thrown.status === "error" && thrown.error.startsWith("ReferenceError: notThere"), thrown);
