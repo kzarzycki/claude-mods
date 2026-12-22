@@ -14,8 +14,9 @@ import type { EngineInterface, Register } from "claude-code";
 // prompt.context hooks, but not tool.describe, and a description set there reaches the model whole
 // (the 4,096-character cap is on $.tool.register's description). Two modes:
 // - preferred: the other tools stay; the section says repl is the better way for most work.
-// - exclusive: the session denies the built-ins (`--disallowedTools Bash Read ...`) and repl is
-//   the one way; scripts still reach those tools (ruling, below, lets that denial through).
+// - exclusive: repl is the one way, and scripts still reach the built-ins the model doesn't have. Either
+//   the `mode` option asks for it and the mod hides them (tool.offer, below), or the session denies them
+//   (`--disallowedTools Bash Read ...`; ruling, below, lets that denial through).
 
 const TOOL = "repl";
 const TOOL_ID = "mcp__code-mode__repl";
@@ -23,7 +24,7 @@ const DESCRIPTION = "Run JavaScript in a persistent REPL: shell commands, file r
 
 /** The built-ins whose absence means the session runs repl as its one way to work. */
 const EXCLUSIVE_WHEN_MISSING = ["Bash", "Read", "Edit"];
-/** The built-ins exclusive mode hides from the model with a denial of the whole tool; its scripts still call them. */
+/** The built-ins exclusive mode hides from the model; its scripts still call them. */
 const HIDDEN_WHEN_EXCLUSIVE = new Set([...EXCLUSIVE_WHEN_MISSING, "Write", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch"]);
 /** The `mode` option, set at register. */
 let mode = "auto";
@@ -419,8 +420,8 @@ async function ruling($: EngineInterface, tool: string, input: object): Promise<
   const { decision, rule } = await $.tool.check({ tool, input });
   if (rule === undefined || decision === "allow") return;
   if (decision === "deny") {
-    // ponytail: the first matching rule is all the verdict names, so exclusive mode's denial of a whole
-    // built-in hides a narrower deny or ask rule on it. Hiding the built-ins at tool.offer would lift that.
+    // ponytail: the first matching rule is all the verdict names, so a session that hides the built-ins with
+    // a denial of the whole tool hides a narrower deny or ask rule on it. The `mode` option hides them without one.
     if (HIDDEN_WHEN_EXCLUSIVE.has(rule) && (await isExclusive($))) return;
     return `the permission rule ${rule} denies it`;
   }
@@ -902,6 +903,9 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: "repl", description: "code-mode REPL: `/repl vars`, `/repl reset`, `/repl jobs`, `/repl stop N`, or `/repl <code>` to run a script yourself", argumentHint: "vars | reset | jobs | stop N | <code>" });
     return next(e);
   });
+
+  // With the option set, the model is offered none of the built-ins; $.tool.call still runs them for a script.
+  if (mode === "exclusive") on("tool.offer", async ($, e, next) => (HIDDEN_WHEN_EXCLUSIVE.has(e.tool) ? { isOffered: false } : next(e)));
 
   // The Code Mode guide as the tool's description.
   on("tool.describe", { tool: TOOL_ID }, async ($, e, next) => {
