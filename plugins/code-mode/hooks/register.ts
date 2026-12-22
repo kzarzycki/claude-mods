@@ -15,7 +15,7 @@ import type { EngineInterface, Register } from "claude-code";
 // (the 4,096-character cap is on $.tool.register's description). Two modes:
 // - preferred: the other tools stay; the section says repl is the better way for most work.
 // - exclusive: the session denies the built-ins (`--disallowedTools Bash Read ...`) and repl is
-//   the one way; scripts still reach those tools, because a deny rule stops only the model.
+//   the one way; scripts still reach those tools (ruling, below, lets that denial through).
 
 const TOOL = "repl";
 const TOOL_ID = "mcp__code-mode__repl";
@@ -23,6 +23,10 @@ const DESCRIPTION = "Run JavaScript in a persistent REPL: shell commands, file r
 
 /** The built-ins whose absence means the session runs repl as its one way to work. */
 const EXCLUSIVE_WHEN_MISSING = ["Bash", "Read", "Edit"];
+/** The built-ins exclusive mode hides from the model with a denial of the whole tool; its scripts still call them. */
+const HIDDEN_WHEN_EXCLUSIVE = new Set([...EXCLUSIVE_WHEN_MISSING, "Write", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch"]);
+/** The `mode` option, set at register. */
+let mode = "auto";
 
 /** What the guide says about subagents' REPL, by the subagents option. */
 const SUBAGENTS = {
@@ -49,7 +53,7 @@ await edit(target, 'maxAttempts: 3', 'maxAttempts: 5');
 
 const DECLARATIONS = `\`\`\`ts
 // The globals of a repl script, as TypeScript declarations.
-/** Runs a command as one call of Claude Code's Bash tool, so it shows in the transcript and the Bash tool's hooks run on it; deny rules, which bind only your own calls, don't apply. The template text goes to the shell as written, except that \\\` and \\\${ lose their backslash, so a backtick or \${ the shell should see literally goes in as a \${} value. $ single-quotes each string \${} value itself as one argument (an array: one per item; \${{raw: s}} splices s unquoted), so write \${x} bare: inside quote marks of your own, the quotes $ added no longer protect the value. $(cmd, ms) runs a command given as a plain string, with an optional timeout in ms. A non-zero exit throws a ShellError; .nothrow() hands back the ShellOutput whatever the exit code. An exit 1 from a line whose last command is grep (also rg, egrep, fgrep), find, diff, test or \`[\`, git diff or git grep is read as that command's outcome (no match, files differ, a false test) and does not throw: exitCode is 1 and note gives the reading. Output the Bash tool cuts or saves to a file is cut the same way here. A command that reaches its timeout and moves to a background task resolves with exitCode null and running set, without throwing. */
+/** Runs a command as one call of Claude Code's Bash tool, so it shows in the transcript and the Bash tool's hooks and the person's deny and ask rules apply to it. The template text goes to the shell as written, except that \\\` and \\\${ lose their backslash, so a backtick or \${ the shell should see literally goes in as a \${} value. $ single-quotes each string \${} value itself as one argument (an array: one per item; \${{raw: s}} splices s unquoted), so write \${x} bare: inside quote marks of your own, the quotes $ added no longer protect the value. $(cmd, ms) runs a command given as a plain string, with an optional timeout in ms. A non-zero exit throws a ShellError; .nothrow() hands back the ShellOutput whatever the exit code. An exit 1 from a line whose last command is grep (also rg, egrep, fgrep), find, diff, test or \`[\`, git diff or git grep is read as that command's outcome (no match, files differ, a false test) and does not throw: exitCode is 1 and note gives the reading. Output the Bash tool cuts or saves to a file is cut the same way here. A command that reaches its timeout and moves to a background task resolves with exitCode null and running set, without throwing. */
 declare function $(strings: TemplateStringsArray, ...values: unknown[]): ShellPromise;
 declare function $(cmd: string, timeoutMs?: number): ShellPromise;
 declare namespace $ {
@@ -401,14 +405,65 @@ function settle(run: Run, call: Call, state: Call["state"]) {
   if (!run.signal?.aborted && run.cancelled === undefined && !run.ended) call.state = state;
 }
 
+/** True when repl is the model's one way to work: it can call none of Bash, Read and Edit (the session denied them). */
+async function isExclusive($: EngineInterface): Promise<boolean> {
+  if (mode !== "auto") return mode === "exclusive";
+  const offered = new Set((await $.tool.list()).map(t => t.name));
+  return EXCLUSIVE_WHEN_MISSING.every(t => !offered.has(t));
+}
+
+/** Why the person's deny and ask rules refuse a script's call, or undefined when it may run. $.tool.call
+ *  skips those rules (they bind the model's calls), so the verdict is asked for here. Only a verdict a rule
+ *  decided counts: the permission mode's own asks don't stop a script. */
+async function ruling($: EngineInterface, tool: string, input: object): Promise<string | undefined> {
+  const { decision, rule } = await $.tool.check({ tool, input });
+  if (rule === undefined || decision === "allow") return;
+  if (decision === "deny") {
+    // ponytail: the first matching rule is all the verdict names, so exclusive mode's denial of a whole
+    // built-in hides a narrower deny or ask rule on it. Hiding the built-ins at tool.offer would lift that.
+    if (HIDDEN_WHEN_EXCLUSIVE.has(rule) && (await isExclusive($))) return;
+    return `the permission rule ${rule} denies it`;
+  }
+  // The whole input, since Allow covers all of it. A command stands on its own lines; its other fields follow.
+  const { command, ...rest } = input as { command?: unknown };
+  const shown = tool === "Bash" ? `${command}\n${JSON.stringify(rest)}` : JSON.stringify(input, null, 1);
+  // An input too long for one question comes in parts, and only the last one offers Allow.
+  const head = `A repl script wants to call ${tool} (your rule ${rule} asks first)`;
+  const room = Math.max(2, MAX_QUESTION - head.length - 60);
+  const parts: string[] = [];
+  for (let at = 0; at < shown.length; at += parts.at(-1)!.length) {
+    // A character of two code units (an emoji) goes whole into the next part: cut in half, neither part shows it.
+    const part = shown.slice(at, at + room);
+    parts.push(at + room < shown.length && /[\uD800-\uDBFF]$/.test(part) ? part.slice(0, -1) : part);
+  }
+  for (const [i, part] of parts.entries()) {
+    const [go, ask] = i === parts.length - 1 ? ["Allow", "Allow it?"] : ["Show more", "Show the next part?"];
+    let answer: string;
+    try {
+      answer = await $.ui.ask(`${head}${parts.length > 1 ? `, part ${i + 1} of ${parts.length}` : ""}:\n${part}\n${ask}`, { options: [go, "Deny"], header: "Permission" });
+    } catch {
+      return `the permission rule ${rule} asks the person first, and nobody answered`;
+    }
+    if (answer !== go) return `the person declined it (permission rule ${rule})${answer === "Deny" ? "" : `: ${answer}`}`;
+  }
+}
+/** The longest question $.ui.ask takes, in characters; it rejects a longer one as if nobody had answered. */
+const MAX_QUESTION = 2000;
+
 /** Run one host call a script made. Throws to make the script's await reject. A refusal is answered as
  *  an error the script may catch, and recorded on `call`, so the result shows it either way. */
-async function hostCall($: EngineInterface, kind: string, p: any, call?: Call): Promise<unknown> {
+async function hostCall($: EngineInterface, kind: string, p: any, run: Run, call: Call): Promise<unknown> {
   if (kind === "tool") {
     if (p.tool === TOOL_ID) throw new Error("a script can't call repl itself");
-    const r = await $.tool.call({ tool: String(p.tool), ...(p.args ?? {}) });
+    const tool = String(p.tool), args = { ...(p.args ?? {}) };
+    // $.tool.call takes the tool's name beside its input, so an input field of that name would run another tool
+    // than the one the rules were checked for.
+    if ("tool" in args) throw new Error(`${tool} can't be called with an input field named "tool"`);
+    let refused = await ruling($, tool, args);
+    if (run.signal?.aborted || run.cancelled) refused = "the script was stopped before the call ran";
+    const r = refused === undefined ? await $.tool.call({ tool, ...args }) : { deny: refused };
     if (r.deny !== undefined) {
-      if (call) call.denied = r.deny;
+      call.denied = r.deny;
       return { isError: true, text: `denied: ${r.deny}` };
     }
     return { text: r.text ?? (typeof r.result === "string" ? r.result : JSON.stringify(r.result)), result: r.result, isError: r.isError === true };
@@ -519,7 +574,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
   };
   const due = async () => {
     const l = await left();
-    if (l === undefined || l > 0) return;
+    // An interrupt that already came stands: detaching would drop the signal and let the script run on.
+    if (l === undefined || l > 0 || run.signal?.aborted) return;
     // The call returns its receipt; from here on nothing interrupts the script but a cancel.
     run.detached = true;
     run.signal = undefined;
@@ -582,7 +638,7 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
       ev = await reply("/next", { waitMs: await waitMs() });
       continue;
     }
-    const answer = hostCall($, kind, payload, call).then(
+    const answer = hostCall($, kind, payload, run, call).then(
       async value => {
         keepPicture(run, payload.tool, value);
         settle(run, call, call.denied !== undefined ? "denied" : (value as { isError?: unknown })?.isError === true ? "failed" : "finished");
@@ -604,6 +660,8 @@ async function drive($: EngineInterface, code: string, maxCalls: number, run: Ru
     }
     // Past the threshold, even when the answer landed in the same tick: the receipt doesn't wait for the next event.
     await due();
+    // Interrupted by then: the call returns now, whatever its host call still waits on (a question, say).
+    if (run.deadline !== undefined && run.signal?.aborted) throw new Error("interrupted");
     ev = await reply("/resume", { callId, ...(await answer), waitMs: await waitMs() });
   }
   // A script that ended while the interrupt was on its way still reports the interrupt, not its value.
@@ -808,7 +866,7 @@ async function repl($: EngineInterface, e: { readonly agentId?: string }, signal
 export const register: Register = (on, options) => {
   const bun = String(options.bun || "bun");
   const maxCalls = Number(options.maxCalls ?? 200);
-  const mode = String(options.mode || "auto");
+  mode = String(options.mode || "auto");
   const subagents = options.subagents === "own" ? "own" : "shared";
   const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
   const scriptTimeout = seconds(options.scriptTimeoutSeconds);
@@ -845,15 +903,12 @@ export const register: Register = (on, options) => {
     return next(e);
   });
 
-  // The Code Mode guide as the tool's description. Exclusive wording when the model can call none
-  // of Bash, Read and Edit (the session denied them), preferred otherwise.
+  // The Code Mode guide as the tool's description.
   on("tool.describe", { tool: TOOL_ID }, async ($, e, next) => {
     const r = await next(e);
     // A launcher that put the guide in the system prompt (bun guide.ts) sets this, so it isn't sent twice.
     if ((await $.env.get("CODE_MODE_GUIDE")) === "system") return { ...r, description: `${DESCRIPTION} How to use it: the Code Mode section of your system prompt.` };
-    const offered = new Set((await $.tool.list()).map(t => t.name));
-    const exclusive = mode === "exclusive" || (mode === "auto" && EXCLUSIVE_WHEN_MISSING.every(t => !offered.has(t)));
-    return { ...r, description: section(exclusive ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures) };
+    return { ...r, description: section((await isExclusive($)) ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures) };
   });
 
   // repl answers at tool.call, ahead of the permission check, so it never asks; the engine reads only `result`
