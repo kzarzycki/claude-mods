@@ -7,12 +7,13 @@ author: "Krzysztof Zarzycki"
 targets:
 - claude
 - codex
+- antigravity
 dependencies:
 
   apm:
 
     - git: kzarzycki/agent-skills/engineering
-      ref: engineering-v0.35.10
+      ref: engineering-v0.37.45-dev
 
 
   mcp: []

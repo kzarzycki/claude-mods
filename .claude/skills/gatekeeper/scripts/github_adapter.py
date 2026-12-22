@@ -42,10 +42,12 @@ def denied(text: str) -> None:
 WRITE = {"admin", "maintain", "write"}
 
 
-NOTE = "id url author { login } body createdAt lastEditedAt isMinimized viewerCanMinimize"
+NOTE = (
+    "id url author { __typename login } body createdAt lastEditedAt isMinimized viewerCanMinimize"
+)
 
 
-SPECCED = f"number state body createdAt lastEditedAt labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}"
+SPECCED = f"number title state body createdAt lastEditedAt labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}"
 
 
 ASSIGNEES = "assignees(first: 10) { nodes { login } }"
@@ -57,8 +59,8 @@ EVENTS = """timelineItems(last: 100, itemTypes: [LABELED_EVENT, ASSIGNED_EVENT])
   ... on AssignedEvent { createdAt assignee { ... on User { login } ... on Bot { login } } } } }"""
 
 
-# an issue with its author and its native parent (an epic), which spec_policy() reads, its assignees and events
-ISSUE = f"{SPECCED} author {{ login }} parent {{ {SPECCED} }} {ASSIGNEES} {EVENTS}"
+# an issue with its author and its native parent (an epic), which spec_policy() and stale_label() read, its assignees and events
+ISSUE = f"{SPECCED} author {{ login }} parent {{ {SPECCED} {EVENTS} }} {ASSIGNEES} {EVENTS}"
 
 
 # a PR's review threads, which PULL reads and rest_threads() asks for alone where GitHub's REST has none
@@ -67,11 +69,11 @@ THREADS = "reviewThreads(first: 100) { totalCount nodes { isResolved comments(fi
 
 PULL = f"""id number url title isCrossRepository author {{ __typename login }} {ASSIGNEES} state isDraft mergeable autoMergeRequest {{ enabledAt }} isInMergeQueue body baseRefName baseRefOid headRefName headRefOid baseRepository {{ nameWithOwner defaultBranchRef {{ name }} }} labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}
   files(first: 100) {{ totalCount nodes {{ path changeType additions deletions }} }} latestReviews(first: 100) {{ nodes {{ state author {{ login }} }} }}
-  reviews(last: 100) {{ totalCount nodes {{ author {{ login }} state body submittedAt commit {{ oid }} }} }}
+  reviews(last: 100) {{ totalCount nodes {{ author {{ login }} state body submittedAt commit {{ oid }} comments(first: 100) {{ nodes {{ body }} }} }} }}
   {THREADS}
   authored: commits(first: 100) {{ totalCount nodes {{ commit {{ author {{ user {{ login }} }} committer {{ user {{ login }} }} }} }} }}
   timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {{ nodes {{ __typename
-    ... on LabeledEvent {{ createdAt label {{ name }} }} ... on ReadyForReviewEvent {{ createdAt }} }} }}
+    ... on LabeledEvent {{ createdAt actor {{ __typename login }} label {{ name }} }} ... on ReadyForReviewEvent {{ createdAt }} }} }}
   mergeQueueEntry {{ state position headCommit {{ committedDate checkSuites {{ totalCount }} }} }}
   removals: timelineItems(last: 50, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {{ nodes {{
     ... on RemovedFromMergeQueueEvent {{ reason createdAt beforeCommit {{ oid }} }} }} }}
@@ -113,7 +115,7 @@ def merged_labelled(branch: str, name: str) -> list[int]:
 
 
 def open_pulls(limit: int) -> list[dict[str, Any]]:
-    """The repo's open PRs, up to `limit`, each with its number, branch, base, whether it is a draft, body and closing references (each naming its
+    """The repo's open PRs, up to `limit`, each with its number, branch, head commit, base, whether it is a draft, body and closing references (each naming its
     issue's repo as `nameWithOwner`, as the PR query does), in one call."""
     found = fast(
         lambda: json.loads(
@@ -125,7 +127,7 @@ def open_pulls(limit: int) -> list[dict[str, Any]]:
                 "--limit",
                 str(limit),
                 "--json",
-                "number,headRefName,baseRefName,isDraft,body,closingIssuesReferences",
+                "number,headRefName,headRefOid,baseRefName,isDraft,body,closingIssuesReferences",
             )
         ),
         # REST has no closing references: closed() reads each body's lines, as it does for the PR checked
@@ -133,6 +135,7 @@ def open_pulls(limit: int) -> list[dict[str, Any]]:
             {
                 "number": other["number"],
                 "headRefName": other["head"]["ref"],
+                "headRefOid": other["head"]["sha"],
                 "baseRefName": other["base"]["ref"],
                 "isDraft": bool(other.get("draft")),
                 "body": other.get("body") or "",
@@ -415,7 +418,7 @@ quota_left: dict[str, tuple[float, int, int, int]] = {}
 
 
 def forget() -> None:
-    """Drop every answer this run kept: viewer's login, `kept`, `reads`, `files_read`, `failed` and the guard's last quota readings; and end any wait
+    """Drop every answer this run kept: viewer's login, `kept`, `reads`, `files_read`, `failed`, `throttled_reads` and the guard's last quota readings; and end any wait
     (wait_until), so no guard runs."""
     global wait_until
     wait_until = None
@@ -426,6 +429,7 @@ def forget() -> None:
     reads.clear()
     files_read.clear()
     failed.clear()
+    throttled_reads.clear()
 
 
 def bucket_of(args: Sequence[str]) -> str:
@@ -680,6 +684,7 @@ def rest_specced(found: dict[str, Any]) -> dict[str, Any]:
     no edit time, so the spec's text names its version (versions)."""
     return {
         "number": found["number"],
+        "title": found.get("title") or "",
         "state": found["state"].upper(),
         "body": found.get("body") or "",
         "createdAt": found["created_at"],
@@ -695,7 +700,8 @@ def rest_issue(number: int) -> dict[str, Any] | None:
     if "pull_request" in found:
         return None
     try:
-        parent = rest_specced(rest(f"repos/{{owner}}/{{repo}}/issues/{number}/parent"))
+        parent_raw = rest(f"repos/{{owner}}/{{repo}}/issues/{number}/parent")
+        parent = rest_specced(parent_raw) | {"timelineItems": rest_timeline(parent_raw["number"])}
     except subprocess.CalledProcessError as exc:
         if "HTTP 404" not in (exc.stderr or ""):
             raise
@@ -858,6 +864,18 @@ def rest_pull(pr: int) -> dict[str, Any]:
             "body": review.get("body") or "",
             "submittedAt": review.get("submitted_at"),
             "commit": {"oid": review.get("commit_id") or ""},
+            # a verifier's findings are its inline comments (verdict), which the gate reads for the ids a spec approval
+            # closes; another review's are no finding, so its call is spared
+            "comments": {
+                "nodes": [
+                    {"body": comment.get("body") or ""}
+                    for comment in rest_pages(
+                        f"pulls/{pr}/reviews/{review['id']}/comments?per_page=100"
+                    )
+                ]
+                if review.get("id") and (review.get("body") or "").startswith("Verifier (")
+                else []
+            },
         }
         for review in rest_pages(f"pulls/{pr}/reviews?per_page=100")
     ]
@@ -998,14 +1016,15 @@ def in_base(base: str, commit: str) -> bool:
 
 
 def pull_status(pr: int) -> dict[str, Any]:
-    """What a caller that only reads a PR's status needs (`state`, `baseRefName`, `headRefOid`, `mergeable`), from one
-    REST call in PULL's shape. GraphQL's PULL is dozens of fields and counts toward the shared GraphQL limit; REST's
-    `pulls/N` has these four. Anything else (comments, reviews, labels, checks) stays on pull_request()."""
+    """What a caller that only reads a PR's status needs (`state`, `baseRefName`, `headRefName`, `headRefOid`,
+    `mergeable`), from one REST call in PULL's shape. GraphQL's PULL is dozens of fields and counts toward the shared
+    GraphQL limit; REST's `pulls/N` has these. Anything else (comments, reviews, labels, checks) stays on pull_request()."""
     found = rest(f"repos/{{owner}}/{{repo}}/pulls/{pr}")
     return {
         "number": found["number"],
         "state": "MERGED" if found.get("merged") else found["state"].upper(),
         "baseRefName": found["base"]["ref"],
+        "headRefName": found["head"]["ref"],
         "headRefOid": found["head"]["sha"],
         "mergeable": {True: "MERGEABLE", False: "CONFLICTING"}.get(
             found.get("mergeable"), "UNKNOWN"
@@ -1139,9 +1158,7 @@ def read_required(base: str) -> Required:
     except subprocess.CalledProcessError as error:
         if "(HTTP 403)" not in (error.stderr or "") or PLAN_LIMIT not in error.stderr:
             raise
-        print(
-            f"GitHub enforces no rules on {base} here (its plan has none): land's proofs are the only gate"
-        )
+        print(f"GitHub enforces no rules on {base} here (its plan has none)")
         rulesets = ""
     protection = gh(
         "api",
@@ -1149,8 +1166,10 @@ def read_required(base: str) -> Required:
         "--jq",
         ".protection.required_status_checks.contexts // [] | .[]",
     )
-    queue = [word for word in rulesets.split() if word.startswith(":merge_queue")]
-    found = Required(set((rulesets + protection).split()) - set(queue))
+    # one context per line: a called workflow's check is `<caller job> / <called job>`, spaces and all (#3246)
+    lines = rulesets.splitlines() + protection.splitlines()
+    queue = [line for line in lines if line.startswith(":merge_queue")]
+    found = Required(set(lines) - set(queue))
     if queue:
         found.queue = queue[0].rpartition(":")[2]
     return found
@@ -1247,6 +1266,43 @@ def comment(number: int, body: str) -> str:
     ).strip()
 
 
+def edit_comment(number: int, comment_id: str, body: str) -> None:
+    """Replace the text of comment `comment_id` (its node id, as the node's comments hold it) on issue or PR `number`:
+    GraphQL's updateIssueComment, else REST's PATCH of the comment whose node id it is, found among the item's."""
+
+    def graphql() -> None:
+        gh(
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation($id: ID!, $body: String!) { updateIssueComment(input: {id: $id, body: $body}) { clientMutationId } }",
+            "-f",
+            f"id={comment_id}",
+            "-F",
+            "body=@-",
+            "--silent",
+            data=public(body),
+        )
+
+    def rest_edit() -> None:
+        for found in rest_pages(f"issues/{number}/comments?per_page=100"):
+            if found.get("node_id") == comment_id:
+                gh(
+                    "api",
+                    "-X",
+                    "PATCH",
+                    f"repos/{{owner}}/{{repo}}/issues/comments/{found['id']}",
+                    "-F",
+                    "body=@-",
+                    "--silent",
+                    data=public(body),
+                )
+                return
+        raise Refused(f"#{number} has no comment {comment_id} to edit")
+
+    fast(graphql, rest_edit)
+
+
 # the repository's text issue fields, which its owner's account defines; ponytail: the first 100
 TEXT_FIELDS = "issueFields(first: 100) { nodes { ... on IssueFieldText { id name } } }"
 
@@ -1281,6 +1337,21 @@ def set_issue_field(issue: str, field: str, text: str) -> None:
 
 # the REST version whose issues carry `issue_field_values`, the one GitHub's issue field docs name
 FIELDS_VERSION = "X-GitHub-Api-Version: 2026-03-10"
+
+
+def issue_field_database_id(name: str) -> int | None:
+    """The database id, the one REST writes by, of the repository's text issue field `name`, read over GraphQL (`fullDatabaseId`) where an
+    issue holds no value yet; None when the account defines no such field or GitHub gives no database id."""
+    # checked against GitHub's schema: IssueFieldText has no `databaseId`; its `fullDatabaseId` (a string) is the id
+    # REST shows as `issue_field_id` and writes by
+    query = (
+        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {"
+        " issueFields(first: 100) { nodes { ... on IssueFieldText { name fullDatabaseId } } } } }"
+    )
+    found = _graphql(query)
+    fields = ((found.get("issueFields") or {}).get("nodes")) or []
+    ids = [field["fullDatabaseId"] for field in fields if field and field.get("name") == name]
+    return int(ids[0]) if ids and ids[0] is not None else None
 
 
 def rest_has_issue_field(name: str) -> bool:
@@ -1377,6 +1448,27 @@ def viewer() -> str | None:
     return whoami()[0]
 
 
+# per login (None: the viewer), gh's rate-limit line when that viewer or writer read last went unanswered for a
+# rate limit, so a refusal names the limit rather than a "can't write" or "names none" it never established
+# (#3953); an answer drops it
+throttled_reads: dict[str | None, str] = {}
+
+
+def throttle(login: str | None = None) -> str | None:
+    """gh's rate-limit line, with its reset time, when GitHub rate-limited the last writer read of `login` (the
+    viewer's read for None), else None."""
+    return throttled_reads.get(login)
+
+
+def note(login: str | None, exc: subprocess.CalledProcessError | None = None) -> None:
+    """Keep gh's rate-limit line when `exc` is one, else drop the kept one: GitHub answered, or the read failed
+    some other way, so an earlier limit no longer explains it."""
+    if exc is not None and throttled(exc.stderr):
+        throttled_reads[login] = (exc.stderr or "").strip().splitlines()[-1]
+    else:
+        throttled_reads.pop(login, None)
+
+
 def whoami() -> tuple[str | None, bool]:
     """viewer's login, and whether GitHub answered. Either answer is read once per process: a login, or a refusal
     (definite: no rate limit), which is the token's, and a process never changes its token (#2101: a token whose
@@ -1387,7 +1479,9 @@ def whoami() -> tuple[str | None, bool]:
         return login or None, True
     try:
         login = viewer_login["login"] = gh("api", "user", "--jq", ".login").strip()
+        note(None)
     except subprocess.CalledProcessError as exc:
+        note(None, exc)
         if refused(exc.stderr) and not throttled(exc.stderr):
             viewer_login["login"] = ""  # refused: no login, for the process
             return None, True
@@ -1422,18 +1516,23 @@ def read_writer(login: str) -> tuple[bool, bool]:
             "--jq",
             ".permission",
         )
+        note(login)
     except subprocess.CalledProcessError as exc:
+        note(login, exc)
         # a cloud session's proxy refuses this path; the repo's own permissions answer it for the account running this
         # alone, and anyone else still can't, so a stranger never counts as a writer
         if not refused(exc.stderr) or throttled(exc.stderr):
             return False, "HTTP 404" in (exc.stderr or "")
         me = viewer()
+        if me is None and (why := throttle()):
+            throttled_reads[login] = why  # the fallback's own viewer read was limited
         if me != login:
             # a viewer() that failed is no answer about `login`; one GitHub refused is
             return False, me is not None or viewer_login.get("login") == ""
         try:
             mine = rest("repos/{owner}/{repo}").get("permissions") or {}
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as exc:
+            note(login, exc)
             return False, False
         return bool(mine.get("push") or mine.get("maintain") or mine.get("admin")), True
     return permission.strip() in WRITE, True
@@ -1580,6 +1679,14 @@ def default_branch() -> str:
     return found
 
 
+def repo_settings() -> dict[str, Any]:
+    """The repository's settings `check setup` and `lint-issue` read: `allow_auto_merge`, True or False, or None where
+    GitHub shows the caller none (it leaves the key out for an account without write access); `private`, True or
+    False, None where unread."""
+    found = rest("repos/{owner}/{repo}")
+    return {"allow_auto_merge": found.get("allow_auto_merge"), "private": found.get("private")}
+
+
 def ready(number: int, undo: bool = False) -> None:
     """Mark PR #number ready for review, or with `undo` back to draft: over GraphQL, else the draft routes a cloud
     session's proxy serves."""
@@ -1630,17 +1737,18 @@ PROXY_UNATTACHED = "not enabled for this session"
 
 def merge_refusal(number: int, stderr: str | None) -> str | None:
     """What to do when the proxy refused PR #number's REST merge, None for any other error (a 409 or 422 is a stale
-    head or a conflict). A path rule is per session or environment, so attaching the repo can't lift it: the land
-    runs from a host checkout. A repo the session has no access to is the one `add_repo` fixes. Whether a proxy will
+    head or a conflict). A path rule may lift once the repo is attached with push access, and a host checkout lands
+    it either way: both routes are named. A repo the session has no access to is the one `add_repo` fixes. Whether a proxy will
     refuse can't be told without a write, so this only maps the answer."""
     text = " ".join((stderr or "").split())
     if "HTTP 403" not in text:
         return None
     if PROXY_PATH in text:
         return (
-            f"PR #{number}: this cloud session's proxy refuses the merge call for this repo ({text}); it is a path rule,"
-            " and attaching the repo does not lift it. Run `land` from a host checkout of the repo (a clone of it on"
-            " a machine whose own GitHub login merges), where the same PR lands at the same head"
+            f"PR #{number}: this cloud session's proxy refuses the merge call for this repo ({text}); it is a path rule"
+            ' that may lift once the repo is attached with push access (`add_repo`, `access: "push"`). Attach it and land'
+            " again, or run `land` from a host checkout of the repo (a clone of it on a machine whose own GitHub login"
+            " merges), where the same PR lands at the same head"
         )
     if PROXY_UNATTACHED in text:
         return (
@@ -1847,6 +1955,20 @@ def job_log(job: int) -> str:
     return gh("api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs")
 
 
+def flaky_issue_ids() -> set[str]:
+    """The test ids of the open issues titled `Flaky: <test id>` (engineering-loop's Flaky tests): the loop's own
+    record of a test that passed only on a retry."""
+    out = gh(
+        "issue", "list", "--state", "open", "--search", "Flaky: in:title",
+        "--json", "title", "--limit", "200", "--jq", ".[].title",
+    )  # fmt: skip
+    return {
+        title.split(":", 1)[1].strip()
+        for title in out.splitlines()
+        if title.startswith("Flaky:") and title.split(":", 1)[1].strip()
+    }
+
+
 def commit_tree(sha: str) -> str:
     """Commit `sha`'s tree SHA."""
     return gh("api", f"repos/{{owner}}/{{repo}}/commits/{sha}", "--jq", ".commit.tree.sha").strip()
@@ -1929,7 +2051,7 @@ class Port:
         return found
 
 
-tracker = Port("issue_node", "issues", "comment", "label", "assign", "close_issue")
+tracker = Port("issue_node", "issues", "comment", "label", "assign", "close_issue", "edit_comment")
 forge = Port(
     "pull_request",
     "pull_status",
@@ -1947,8 +2069,10 @@ forge = Port(
     "open_heads",
     "required_checks",
     "default_branch",
+    "repo_settings",
     "viewer",
     "writer",
+    "throttle",
     "github_repo",
     "one_repo",
     "ready",
@@ -1962,6 +2086,7 @@ forge = Port(
     "run_artifact",
     "compare",
     "job_log",
+    "flaky_issue_ids",
     "commit_tree",
     "repo_tags",
     "tag_tree",

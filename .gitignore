@@ -8,6 +8,12 @@ apm_modules/
 # agent:intake's patches: the maintainer ports or drops each one.
 .agent-intake/
 fnox.local.toml
+# Personal agent instructions, each developer's own
+CLAUDE.local.md
+AGENTS.local.md
+# One checkout's own loop config and notes
+.agents/loop.local.yml
+.agents/loop.local.md
 
 # Python bytecode the pack's scripts leave when run (#69)
 __pycache__/

@@ -1,0 +1,22 @@
+# The loop's operational config: which agents run the loop and where (omnigent-agents' loop_config.py; `uv run
+# .agents/skills/omnigent-agents/scripts/loop_config.py show` prints what it resolves, and `lint:loop-config` checks
+# this file on commit). Every key is optional and this seed sets none, so the pack's defaults apply: uncomment a key to
+# change it. Model ids go in your own ~/.agents/loop.yml, never here; one checkout's own values go in the gitignored
+# .agents/loop.local.yml. The repo's gatekeeping policy is .gatekeeper.yml.
+
+# backend: native              # the orchestration backend: native, omnigent or herdr-link
+# agents:
+#   lead:
+#     autocompact: 200k        # the lead's compaction window, 100k to 1M
+#   worker:
+#     tools: full              # the tools a worker gets beyond its role's own, or full
+#   verifier:
+#     session: fresh           # a verifier pass in a fresh session, or reuse
+# placement: same machine      # where a gate or verifier runs: same machine, CI or auto
+# cloud:
+#   worker: claude-cloud       # the cloud agent workers run as; none: host workers
+#   gate: mise run check       # the gate task a cloud worker runs (default: .gatekeeper.yml's checks.gate)
+#   env: <environment>         # the claude-cloud environment this repo's sessions run in
+#   setup_script: .agents/scripts/cloud-setup.sh
+# ledger:
+#   path: docs/ledger.md       # the file that lists known limitations, one line each

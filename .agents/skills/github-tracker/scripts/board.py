@@ -10,7 +10,7 @@
     uv run scripts/board.py field <issue or PR> <field> <option>
 
 The columns are the loop's stages (engineering-loop's issues.md, Board), each shown in the board column of its own name unless
-the `board` section of docs/agents/issue-tracker.md's settings block maps it to another, one key per loop column
+the `board` section of .gatekeeper.yml's `tracker:`'s settings block maps it to another, one key per loop column
 (`Build = "In progress"`), several loop columns to one board column allowed. A name that is
 no loop column is taken as a board column. Adds the issue to the board when it is not there yet,
 then sets its Status. Ids are looked up by name on every call: GitHub changes option ids whenever a field is edited.
@@ -45,8 +45,8 @@ sys.path.insert(0, str(installed("gatekeeper")))
 # the label names and the docs' reading, defined once
 from approvals import (
     NEEDS_OWNER,
+    POLICY,
     READY,
-    TRACKER,
     Refused,
     one_repo,
     read,
@@ -162,13 +162,13 @@ COLUMNS = ["Intent", "Needs owner", "Ready", "Build", "Verify", "Sign-off", "Don
 
 
 def mapping(tracker: str | None) -> dict[str, str]:
-    """The board column of each loop column docs/agents/issue-tracker.md's `board` names; a loop column it does not
+    """The board column of each loop column .gatekeeper.yml's `tracker:`'s `board` names; a loop column it does not
     name keeps its own name (callers use `.get(name, name)`)."""
     return tracker_settings(tracker).get("board", {}) if tracker else {}
 
 
 def tracker_file() -> str | None:
-    path = toplevel() / TRACKER
+    path = toplevel() / POLICY
     return read(path) if path.exists() else None
 
 

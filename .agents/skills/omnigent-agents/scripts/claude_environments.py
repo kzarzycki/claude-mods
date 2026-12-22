@@ -4,6 +4,9 @@ The one client for `/v1/environment_providers`: `omnigent_agent.py` resolves and
 makes one with `claude-cloud-env` (`cloud-env`), and engineering-loop's `cloud_verifier.py seed` stores its login with it. Not a command;
 it is loaded by path, so a project's copy and an installed one never mix.
 
+Every environment it makes or updates with the VM's default hosts also allows `MISE_HOSTS`, so `mise install` works in
+the VM without a project listing them (#4013); an environment with `network.access: none` gets only the hosts it lists.
+
 The token is read from the macOS keychain (`Claude Code-credentials`), else `~/.claude/.credentials.json`, and goes
 only into a request's `Authorization` header: never into an argument list, a log or a message. An error names the
 HTTP status and the server's own message with every secret this module was told about (`secret`) masked, since a
@@ -28,7 +31,6 @@ from pathlib import Path
 
 PAGE = 100  # environments asked for per page; the listing follows `has_more` and `last_id`
 PAGES = 20
-DEFAULT = "Default"  # the environment Claude Code makes for an account's first cloud session
 
 
 class Refused(Exception):
@@ -145,21 +147,21 @@ def named(envs: list[dict], name: str) -> dict | None:
 
 def pick(envs: list[dict], env: str, repo: str) -> dict:
     """The environment a cloud session of ``repo`` runs in: the one called ``env`` when it is given, else the one
-    named after the repository, else the account's ``Default``. A name that isn't there is refused, naming
-    ``cloud-env``, which makes it."""
+    named after the repository. A name that isn't there is refused, naming ``cloud-env``, which makes it; the
+    account's ``Default`` is never a fallback, since it holds none of the project's tools (#3751)."""
     make = (
         "create it with `claude_cloud.py setup` (a project's `mise run claude-cloud:setup`), or"
-        " `omnigent_agent.py claude-cloud-env <checkout>` (from the checkout's .claude/claude-cloud-setup.sh)"
+        " `omnigent_agent.py claude-cloud-env <checkout>` (from the checkout's .agents/scripts/cloud-setup.sh)"
     )
     if env:
         if hit := named(envs, env):
             return hit
         raise Refused(f"no cloud environment named {env!r} on this host's claude login: {make}")
-    for name in (repo, DEFAULT):
-        if name and (hit := named(envs, name)):
-            return hit
+    if repo and (hit := named(envs, repo)):
+        return hit
     raise Refused(
-        f"no cloud environment named {repo!r} or {DEFAULT!r} on this host's claude login: {make}"
+        f"no cloud environment named {repo!r} on this host's claude login, and none is pinned: {make},"
+        " or pin one by its id"
     )
 
 
@@ -219,13 +221,25 @@ def update(
     )
 
 
-# the committed files a project describes its cloud environment in; the older name of the script is still read
+# the committed files a project describes its cloud environment in: the setup script (the loop config's
+# `cloud.setup_script` names another) and the environment's definition
 DEFINITION = ".claude/claude-cloud-environment.json"
-SETUP_SCRIPTS = (".claude/claude-cloud-setup.sh", ".claude/cloud-setup.sh")
+SETUP_SCRIPT = ".agents/scripts/cloud-setup.sh"
 ACCESS = (
     "default",
     "none",
-)  # network.access: the VM's default hosts allowed, or only the listed ones
+)  # network.access: the VM's default hosts (and MISE_HOSTS) allowed, or only the listed ones
+# The hosts mise needs that the VM's default hosts refuse (#4013, measured from a fresh VM): its installer, its version
+# lists for aqua: and github: tools and for java, and sigstore's TUF root for aqua's checks. Without them `mise install`
+# exits 1 on actionlint, zizmor, ghalint and java. api.github.com is no substitute: the session's GitHub proxy answers 403
+# for every repository outside the session, so a version list has to come from mise-versions.jdx.dev.
+MISE_HOSTS = (
+    "mise.run",
+    "mise.jdx.dev",
+    "mise-versions.jdx.dev",
+    "mise-java.jdx.dev",
+    "tuf-repo-cdn.sigstore.dev",
+)
 TOKEN_PREFIXES = ("ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "sk-", "xox")
 LONG_SECRET = re.compile(r"[A-Za-z0-9+/_=-]{32,}")  # a long base64 or hex run, as a token is
 
@@ -242,12 +256,10 @@ def committed(root: str | Path, path: str, ref: str = "HEAD") -> str | None:
 
 
 def committed_script(root: str | Path, wanted: str = "") -> tuple[str, str] | None:
-    """The path and text of the setup script ``root``'s HEAD holds: ``wanted`` when given, else the first of
-    ``SETUP_SCRIPTS`` that is committed."""
-    for path in (wanted,) if wanted else SETUP_SCRIPTS:
-        if (text := committed(root, path)) is not None:
-            return path, text
-    return None
+    """The path and text of the setup script ``root``'s HEAD holds: ``wanted`` when given, else ``SETUP_SCRIPT``."""
+    path = wanted or SETUP_SCRIPT
+    text = committed(root, path)
+    return None if text is None else (path, text)
 
 
 def definition_of(text: str) -> dict:
@@ -291,7 +303,8 @@ def definition_of(text: str) -> dict:
 def merged(config: dict, script: str, definition: dict) -> dict:
     """``config`` with ``script`` as its setup script and ``definition``'s network and variables applied: the
     variables it names are set and every other variable stays (a colleague's own, a seeded login), and the
-    registries' hosts are allowed, since a network secret reaches only a host the VM may call."""
+    registries' hosts are allowed, since a network secret reaches only a host the VM may call. A network with the
+    VM's default hosts also allows ``MISE_HOSTS``."""
     out = {**config, "init_script": script}
     if "network" in definition or definition.get("registries"):
         network = definition.get("network") or {}
@@ -304,6 +317,10 @@ def merged(config: dict, script: str, definition: dict) -> dict:
             "allowed_hosts": list(dict.fromkeys(hosts)),
             "allow_default_hosts": network.get("access", "default") != "none",
         }
+    net = out.get("network_config") or {}
+    if net.get("allow_default_hosts") is True:
+        hosts = [*(net.get("allowed_hosts") or []), *MISE_HOSTS]
+        out["network_config"] = {**net, "allowed_hosts": list(dict.fromkeys(hosts))}
     if definition.get("variables"):
         out["environment"] = {**(config.get("environment") or {}), **definition["variables"]}
     return out

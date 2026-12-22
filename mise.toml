@@ -110,6 +110,55 @@ fi
 rm -rf .agent-intake
 """
 
+[tasks."lint:pack-lock"]
+description = "Fails while apm.yml pins a pack release that apm.lock.yaml, and so the vendored skills, doesn't hold: run mise run agent:sync and commit its output."
+# copier update can raise the pack pin in apm.yml (the floor its files need), and a project that merged that without
+# re-vendoring would run the old pack against the new files. A lint: task, so check:lint runs it: CI's always-on lint
+# job, the local-ci gate and test:affected. It takes no file list and reads the two files only, with no network. No
+# apm.lock.yaml means nothing is vendored yet, which this doesn't judge.
+run = '''
+python3 - <<'PY'
+import re, sys
+from pathlib import Path
+
+if not Path("apm.lock.yaml").is_file():
+    print("lint:pack-lock: no apm.lock.yaml, nothing vendored yet")
+    sys.exit(0)
+# apm.yml's pinned git dependencies: each `- git: <owner>/<repo>[/<path>]` line with the `ref:` under it.
+pins, source = {}, None
+for line in Path("apm.yml").read_text().splitlines():
+    found = re.fullmatch(r"\s*- git:\s*(\S+)\s*", line)
+    held = re.fullmatch(r"\s*ref:\s*(\S+)\s*", line)
+    if found:
+        source = found[1]
+    elif held and source:
+        pins[source], source = held[1], None
+    else:
+        source = None
+# apm.lock.yaml's top-level dependencies: the repo_url, virtual_path and resolved_ref of each `- repo_url:` entry.
+# ponytail: reads the lock's plain YAML lines, as agent:intake does; parse YAML if apm writes another form.
+entries, entry = [], None
+for line in Path("apm.lock.yaml").read_text().splitlines():
+    if line.startswith("- "):
+        entry = {}
+        entries.append(entry)
+        line = "  " + line[2:]
+    elif not line.startswith("  "):
+        entry = None
+    found = re.fullmatch(r"  (repo_url|virtual_path|resolved_ref):\s*'?([^'\s]+)'?\s*", line) if entry is not None else None
+    if found:
+        entry[found[1]] = found[2]
+locked = {"/".join(filter(None, (e.get("repo_url"), e.get("virtual_path")))): e for e in entries if "resolved_ref" in e}
+stale = [f"{source} {ref} (apm.lock.yaml: {locked[source]['resolved_ref'] if source in locked else 'none'})"
+         for source, ref in pins.items() if source not in locked or locked[source]["resolved_ref"] != ref]
+for line in stale:
+    print(f"lint:pack-lock: apm.yml pins {line}", file=sys.stderr)
+if stale:
+    sys.exit("lint:pack-lock: the vendored pack is not the pinned release; run mise run agent:sync and commit its output")
+print(f"lint:pack-lock: apm.lock.yaml holds every pin ({len(pins)})")
+PY
+'''
+
 [tasks."agent:intake"]
 description = "Turns each local edit of a deployed skill file into a patch against the pack's copy, to port into the pack or drop."
 usage = """
@@ -850,6 +899,6 @@ description = "Installs the git hooks on a fresh checkout, and Claude Code where
 # The mods' checks run `claude plugin validate|test`. A developer's own claude is left alone, since
 # the mods follow the newest CLI; CI gets the version the mods were last checked on.
 run = """
-pre-commit install --allow-missing-config --install-hooks
+pre-commit install --allow-missing-config --install-hooks -t pre-commit -t commit-msg -t pre-push
 command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code@2.1.329
 """
