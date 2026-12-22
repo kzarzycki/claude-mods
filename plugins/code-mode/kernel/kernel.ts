@@ -463,26 +463,22 @@ const canCompile = /await import\("x"\)[\s\S]*value: 1\b/.test(replMode.transfor
  *  it, and putting the text back changes nothing else, strings included. */
 const MARK = `__repl_${crypto.randomUUID().replaceAll("-", "")}`;
 const BARE = `throw ${MARK}_bare`, WITH = `throw ${MARK}_with =`, OUT = `${MARK}_out`;
-const IMPORT = /import\b[^;'"`]*(["'])[^"'\n]*\1(?:\s*with\s*\{[^}]*\})?[ \t]*;?/y;
+/** What may follow a `return` that gives nothing: its line, its block or its statement ends there. */
+const NOTHING = /^(?:[^\S\n\r\u2028\u2029]|\/\*.*?\*\/)*(?:$|[\n\r\u2028\u2029;}]|\/[/*])/;
 
 /** The transform refuses a top-level `return` beside a top-level `await`, and leaves one without `await`
- *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. As a
- *  function's body the script prints with no comments and every `return` ended by its `;`; an import can't
- *  stand in a function, so a name holds its place. */
+ *  looking like its own answer, so each `return` goes through it as a `throw` and comes back after. The
+ *  parser says how many it refuses but not where, so a `return` is one of them when the parser refuses one
+ *  fewer without it; one in a string, a comment or a function changes nothing and stays. */
 function hideReturns(code: string): string {
-  const open = "async function f(){", imports: string[] = [];
-  let body = `${open}${code}\n}`;
-  // The parser stops at the first import, just past its keyword, so a string that reads like one stays.
-  for (let e; (e = refusals(body)[0]); ) {
-    IMPORT.lastIndex = body.lastIndexOf("import", e.position?.offset);
-    const found = IMPORT.exec(body);
-    if (!found) throw e;
-    body = `${body.slice(0, found.index)}${MARK}_${imports.push(found[0]) - 1}_;${body.slice(IMPORT.lastIndex)}`;
+  let left = refusals(`await 0;${code}`).length;
+  for (const { index } of [...code.matchAll(/\breturn\b/g)].reverse()) {
+    const after = code.slice(index + 6);
+    const hidden = code.slice(0, index) + (NOTHING.test(after) ? `${BARE};` : WITH) + after;
+    const refused = refusals(`await 0;${hidden}`);
+    if (refused.length === left - 1 && refused.every(topReturn)) [code, left] = [hidden, left - 1];
   }
-  const printed = printer.transformSync(body);
-  return printed.slice(printed.indexOf("{") + 1, printed.lastIndexOf("}"))
-    .replace(/(?<![.\w$])return(?=;| (?!=))/g, (_m, at: number, all: string) => (all[at + 6] === ";" ? BARE : WITH))
-    .replace(new RegExp(`${MARK}_(\\d+)_;`, "g"), (_m, n) => imports[n]!);
+  return code;
 }
 const showReturns = (js: string) => js.replaceAll(BARE, "return").replaceAll(WITH, "return");
 
