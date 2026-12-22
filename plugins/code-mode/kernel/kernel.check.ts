@@ -14,8 +14,8 @@ const dir = mkdtempSync(join(tmpdir(), "code-mode-check-"));
 const post = (path: string, body: unknown, at = sock) =>
   fetch(`http://localhost${path}`, { method: "POST", body: JSON.stringify(body), unix: at } as any).then(r => r.json() as Promise<any>);
 /** A kernel of its own, for checks that restart one. */
-async function kernel(path: string, marker: string) {
-  const k = Bun.spawn([process.execPath, join(import.meta.dir, "kernel.ts"), path, String(WAIT_MS), marker], { stdout: "pipe", stderr: "inherit" });
+async function kernel(path: string, marker: string, ...more: string[]) {
+  const k = Bun.spawn([process.execPath, join(import.meta.dir, "kernel.ts"), path, String(WAIT_MS), marker, ...more], { stdout: "pipe", stderr: "inherit" });
   await k.stdout.getReader().read();
   return k;
 }
@@ -270,11 +270,11 @@ try {
   check("an answer wakes its script's waiting /next, or leaves the wake for the next one", woken.kind === "agent" && wake.status === "wait" && wakeMs < WAIT_MS / 2 && queued.status === "wait" && queuedMs < WAIT_MS / 2, { wake, wakeMs, queued, queuedMs });
 
   // what a model writes first: Node idioms (the trial session's failures)
-  const r1 = await run("const { execSync } = require('child_process')\nexecSync('echo hi').toString()");
-  check("require() works in a script", r1.value === "hi\n", r1);
+  const r1 = await run("const { basename } = require('path')\nbasename('/a/hi')");
+  check("require() works in a script", r1.value === "hi", r1);
 
-  const r2 = await run("execSync('echo again').toString()");
-  check("a destructured declaration survives to the next script", r2.value === "again\n", r2);
+  const r2 = await run("basename('/a/again')");
+  check("a destructured declaration survives to the next script", r2.value === "again", r2);
 
   const r3 = await run("const [one, { two: deux = 2 }] = [1, {}]\nconst xs = [1, 2].map(n => {\n  return n * 10;\n});\n({ one, deux, xs })");
   check("a trailing value after a function body with return", r3.value === "one: 1\ndeux: 2\nxs:\n[\n  10,\n  20\n]", r3);
@@ -310,9 +310,9 @@ try {
   check("a value after } and declarations anywhere on a line are kept", one.value === "1-2" && two.value === "3" && three.value === "5" && four.value === "2,3,2", { one, two, three, four });
 
   const quiet = [];
-  for (const code of ["const big = await 'big'", "let q1 = 1, q2 = 2", "const { length: qLen } = 'abc'", "class QuietK {}", "import quietFs from 'node:fs'", "import 'node:fs'", "const big2 = `a\n  b`"]) quiet.push(await run(code));
+  for (const code of ["const big = await 'big'", "let q1 = 1, q2 = 2", "const { length: qLen } = 'abc'", "class QuietK {}", "import quietOs from 'node:os'", "import 'node:os'", "const big2 = `a\n  b`"]) quiet.push(await run(code));
   const loud = [];
-  for (const code of ["q1 = 5", "let q3; q3 = 6", "({ a: 1 })", "q1 === 5 ? (await 'yes').length : 'no'", "big2.length", "'text'", "[qLen, typeof QuietK, typeof quietFs.existsSync].join()"]) loud.push((await run(code)).value);
+  for (const code of ["q1 = 5", "let q3; q3 = 6", "({ a: 1 })", "q1 === 5 ? (await 'yes').length : 'no'", "big2.length", "'text'", "[qLen, typeof QuietK, typeof quietOs.tmpdir].join()"]) loud.push((await run(code)).value);
   check("a script that ends in a declaration or import answers nothing, one that ends in an expression its value", quiet.every(r => r.status === "done" && r.value === undefined) && loud.join("|") === "5|6|a: 1|3|5|text|3,function,function", { quiet, loud });
 
   // The compiler edits code only: a value's line above, a return's comment and the text in a string stay as written.
@@ -357,6 +357,7 @@ try {
   }
   // Every layout of a `return` ends a script as it ends a function: same value, same side effects.
   const layouts = [], differ = [];
+  let compared = 0;
   for (const start of ["", "await 0; ", "/* 中 don't */ await 0; "])
     for (const guard of ["", "if (true) ", "if (false) ", "if (false) 0; else "])
       for (const gap of [" ", "\n", " /* a */ ", "/* a\nb */", " // a\n", " /* a */ /* b\n */ "])
@@ -365,16 +366,18 @@ try {
             layouts.push(`${start}${guard}return${gap}${value}${end}`, `${start}{ ${guard}return${gap}${value} } return 'after' + ran.length`);
   for (const code of new Set(layouts)) {
     const ran: number[] = [];
-    let want;
+    let plain;
     try {
-      want = await new (async () => {}).constructor("ran", code)(ran);
+      plain = new (async () => {}).constructor("ran", code);
     } catch {
       continue; // an `else` with no `if`
     }
+    compared++;
+    const want = await plain(ran);
     const r = await run(`var ran = []; ${code}`), after = (await run("ran.join()")).value;
     if (r.status !== "done" || r.value !== (want === undefined ? undefined : String(want)) || after !== ran.join()) differ.push({ code, want, ran, r });
   }
-  check(`${new Set(layouts).size} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
+  check(`${compared} layouts of a return end a script as they end a function`, differ.length === 0, differ.slice(0, 3));
   // Another script moves the process's folder before the import runs.
   await run("var moved = Promise.withResolvers(), imported = Promise.withResolvers(); 0");
   const [mine] = await Promise.all([
@@ -464,6 +467,66 @@ try {
   const code3 = await Promise.race([k3.exited, Bun.sleep(3000).then(() => "still running")]);
   check("/stop exits the kernel and unlinks its socket", stop.ok === true && code3 === 0 && !existsSync(sock3), { stop, code3 });
   k3.kill();
+
+  // Files, processes and the network are the globals' work: Claude Code can't check a direct call.
+  const out = join(dir, "direct.txt");
+  const refused: [code: string, names: string, use: string][] = [
+    [`import { writeFileSync } from 'node:fs'\nwriteFileSync('${out}', 'x')`, "node:fs", "file(path)"],
+    [`import 'fs/promises'`, "fs/promises", "file(path)"],
+    [`await write('${out}', 'x'); const f = await import('node:fs'); 1`, "node:fs", "file(path)"],
+    [`const load = 'node:' + 'fs'; require(load).writeFileSync('${out}', 'x')`, "node:fs", "file(path)"],
+    ["const which = 'fs'; await import(`node:${which}`)", "node:fs", "file(path)"],
+    [`require('child_process').execSync('touch ${out}')`, "child_process", "$`"],
+    [`import { spawnSync } from 'bun'\nspawnSync(['touch', '${out}'])`, "bun", "$`…` for commands, file(path)"],
+    [`const { write: put } = require('bun'); await put('${out}', 'x')`, "bun", "$`…` for commands, file(path)"],
+    [`globalThis.started = 1; require('node:fs').writeFileSync('${out}', 'x')`, "node:fs", "file(path)"],
+    [`import { execSync } from 'node:child_process'\nexecSync('touch ${out}')`, "node:child_process", "$`"],
+    [`(await import('child_process')).execSync('touch ${out}')`, "child_process", "$`"],
+    [`((require) => require('path'))(x => x); require('fs').writeFileSync('${out}', 'x')`, "fs", "file(path)"],
+    ["await import('node:http')", "node:http", "tools.WebFetch"],
+    [`await Bun.spawn(['touch', '${out}']).exited`, "Bun.spawn", "$`"],
+    [`await new Bun.Image(Buffer.from('')).png().write('${out}')`, "Bun.Image", "file(path)"],
+    ["await Bun.connect({ hostname: 'localhost', port: 1, socket: {} })", "Bun.connect", "tools.WebFetch"],
+    [`await Bun.write('${out}', 'x')`, "Bun.write", "file(path)"],
+    [`const { spawnSync: sp } = Bun; sp(['touch', '${out}'])`, "Bun.spawnSync", "$`"],
+    [`await Bun.$\`touch ${out}\``, "Bun.$", "$`"],
+    ["await fetch('http://localhost:1/')", "fetch", "tools.WebFetch"],
+    ["new WebSocket('ws://localhost:1/')", "WebSocket", "tools.WebFetch"],
+    ["new Worker('data:text/javascript,1')", "Worker", "$`"],
+  ];
+  const kept = [];
+  for (const [code, names, use] of refused) {
+    const r = await run(code);
+    if (r.status !== "error" || !r.error.startsWith(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || r.error.includes("kernel.ts") || existsSync(out)) kept.push({ code, r });
+  }
+  check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
+  // Whatever else in the script is called `require`.
+  for (const code of ["/* require a file */ require('fs')", "const says = 'to require'; require(`fs`)", "typeof require; require?.('fs')", "[1].map(require => require); require('fs')", "require(`./${require('fs').x}`)", "f(require('path'), require('fs'))", "import('fs')", "import 'fs'"]) await run(`globalThis.started = 1; ${code}`);
+  const url = await run("require('fs' in {} ? 'path' : 'url').URL === URL");
+  check("a computed name isn't refused for a part of it", url.value === "true", url);
+  const started = await run("typeof started");
+  check("a script that names a refused module never starts", started.value === "undefined", started);
+
+  mkdirSync(join(dir, "own")); // a new folder: Bun remembers the files of one it has already looked in
+  writeFileSync(join(dir, "own", "local.mjs"), "export const seven = 7");
+  writeFileSync(join(dir, "own", "note.json"), "{}"); // JSON, unless the import says text
+  const still = await run([
+    "import { createHash } from 'node:crypto'", "import { seven } from './own/local.mjs'", "const note = (await import('./own/' + 'note.json', { with: { type: 'text' } })).default", "const said = `import('fs'); require('net'); Bun.write`",
+    "const own = { Bun: { write: () => 'mine' }, fetch: () => 'mine' }",
+    "[createHash('md5').update('a').digest('hex').slice(0, 4), seven, note, said, own.Bun.write(), own.fetch(), new Bun.Glob('*.ts').match('a.ts'), Bun.YAML.parse('a: 1').a, typeof Bun.hash('a')].join(' ')",
+  ].join("\n"));
+  check("modules that only compute, a local module and the names in a string still work", still.value === "0cc1 7 {} import('fs'); require('net'); Bun.write mine mine true 1 bigint", still);
+
+  const nearby = await post("/run", { code: "require('./local.mjs').seven", cwd: join(dir, "own") });
+  check("require finds a file in its script's folder", nearby.value === "7", nearby);
+  const whole = await run("const stub = (require) => require('fs')\n[stub(x => x + '!'), (() => { function require(x) { return x + '?' } return require('fs') })(), require.resolve('./own/local.mjs').endsWith('/own/local.mjs'), '.js' in require.extensions].join()");
+  check("require keeps its properties, and a script's own `require` isn't refused", whole.value === "fs!,fs?,true,true", whole);
+
+  const sock4 = join(tmpdir(), `code-mode-check-${process.pid}-direct.sock`);
+  const k4 = await kernel(sock4, join(dir, "direct.ran"), "direct");
+  const allowed = await post("/run", { code: `import { readFileSync } from 'node:fs'\nawait Bun.write('${out}', 'yes'); require('child_process').execSync('cat ${out}').toString() + readFileSync('${out}', 'utf8') + typeof fetch`, cwd: dir }, sock4);
+  k4.kill();
+  check("with directAccess on they work", allowed.value === "yesyesfunction", allowed);
 
   // A Bun whose transpiler ignores replMode, as before 1.3.7, is refused by name.
   const old = join(dir, "old-bun.ts"), sock5 = join(tmpdir(), `code-mode-check-${process.pid}-old.sock`);

@@ -75,11 +75,13 @@ if want synth && model "agent() synthesis"; then
   mkdir -p "$T/synth"
   claude_run "$T/synth.jsonl" "/repl const dir = '$T/synth'
   const hot = Math.floor(Math.random() * 100), hidden = 'zebra-' + Math.random().toString(36).slice(2, 6)
-  for (let i = 0; i < 100; i++) await Bun.write(dir + '/f' + i + '.txt', Array.from({ length: 50 }, () => i === hot ? 900 + Math.random() * 99 | 0 : Math.random() * 100 | 0).join('\n') + (i === hot ? '\nnote: ' + hidden : ''))
+  const name = i => dir + '/f' + String(i).padStart(3, '0')
+  await write(dir + '/all', Array.from({ length: 100 }, (_, i) => Array.from({ length: 50 }, () => i === hot ? 900 + Math.random() * 99 | 0 : Math.random() * 100 | 0).join('\n') + '\nnote: ' + (i === hot ? hidden : 'none') + '\n').join(''))
+  await \$\`cd \${dir} && split -l 51 -a 3 -d all f\`
   const means = []
-  for (let i = 0; i < 100; i++) { const nums = (await file(dir + '/f' + i + '.txt').lines()).map(Number).filter(n => !isNaN(n)); means.push(nums.reduce((a, b) => a + b) / nums.length) }
+  for (let i = 0; i < 100; i++) { const nums = (await file(name(i)).lines()).map(Number).filter(n => !isNaN(n)); means.push(nums.reduce((a, b) => a + b) / nums.length) }
   const outlier = means.indexOf(Math.max(...means))
-  const r = await agent('Read ' + dir + '/f' + outlier + '.txt and report the word after \"note:\".', { description: 'outlier', model: 'haiku', schema: { type: 'object', properties: { word: { type: 'string' } }, required: ['word'] } })
+  const r = await agent('Read ' + name(outlier) + ' and report the word after \"note:\".', { description: 'outlier', model: 'haiku', schema: { type: 'object', properties: { word: { type: 'string' } }, required: ['word'] } })
   ({ foundOutlier: outlier === hot, agentCorrect: r.word === hidden })" "${E[@]}"
   expect "code finds the outlier over 100 tool reads" "$T/synth.jsonl" 'foundOutlier: true'
   expect "the one agent's typed answer checks out" "$T/synth.jsonl" 'agentCorrect: true'

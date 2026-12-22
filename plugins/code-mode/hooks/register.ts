@@ -28,6 +28,8 @@ const EXCLUSIVE_WHEN_MISSING = ["Bash", "Read", "Edit"];
 const HIDDEN_WHEN_EXCLUSIVE = new Set([...EXCLUSIVE_WHEN_MISSING, "Write", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch"]);
 /** The `mode` option, set at register. */
 let mode = "auto";
+/** The directAccess option: a script may use files, processes and the network without Claude Code's tools. */
+let directAccess = false;
 
 /** What the guide says about subagents' REPL, by the subagents option. */
 const SUBAGENTS = {
@@ -146,16 +148,22 @@ function timeouts(limit: number): string {
   return `A call's \`timeout\` (seconds) stops its script once the script has used that much of its own running time, and the call returns an error; time inside its tool calls (a long test run, a subagent) doesn't count. Give one to a script that waits on something that may never come: a promise nothing may settle, a poll of a service that may be down. It can't stop a loop that never awaits.${limit > 0 ? ` Without \`timeout\`, a script stops after ${limit} s; \`timeout: 0\` sets no limit.` : ""}`;
 }
 
-/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds] [showPictures]. */
-export const systemGuide = ([mode, after, limit, pictures]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after), seconds(limit), pictures === "true");
+/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds] [showPictures] [directAccess]. */
+export const systemGuide = ([mode, after, limit, pictures, direct]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after), seconds(limit), pictures === "true", direct === "true");
+
+/** What the guide says about Bun and Node modules, by the directAccess option. */
+const ACCESS = {
+  direct: `\`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below.`,
+  checked: `\`import\` and \`require\` load modules that only compute (\`node:path\`, \`node:crypto\`, the project's own files), and so does Bun (\`Bun.Glob\`, \`Bun.YAML\`). Files, processes and the network go through the globals below, where the person's rules cover them: \`node:fs\`, \`node:child_process\`, \`Bun.file\`, \`Bun.write\`, \`Bun.spawn\`, \`fetch\` and the like fail. If a task can't be done without them, tell the person about code-mode's \`directAccess\` option.`,
+};
 
 /** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. */
-export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0, showPictures = false): string {
+export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0, showPictures = false, direct = false): string {
   return `# Code Mode
 ${OPENER[mode]}
-The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations persist, wherever they stand on a line; but one inside a function, or a \`const\`, \`let\` or \`class\` inside a block, stays there. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. \`import\`, \`require\`, Bun and \`node:*\` modules work, but they go around Claude Code: the person can't see that work and no permission check covers it, so reach the machine through the globals below. The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
-Scripts can run side by side (a subagent in another folder, say) and the process has one working directory, so a relative path in a raw Bun or Node call (\`fs\`, \`Bun.write\`, \`Bun.file\`) may land in another script's folder: pass absolute paths to those, or use \`file\`, \`write\`, \`edit\` and \`$\`, which resolve against your script's own folder.
-What a \`repl\` call costs: each call is a full model round-trip — the whole conversation is re-read before your script runs, and you wait for the reply — while the work inside a script (shell commands, file reads, searches, tool calls) is comparatively free, and runs concurrently when you fan it out with \`Promise.all\`. So the expensive thing is coming back to decide, not doing more in one go: gather what a decision could plausibly need in the script you are already writing, and come back for another call when the next step depends on what this one shows you. On the happy path keep going in the same script: write the next steps with in-script checks (if the tests pass, commit, push and open the PR), and stop and return on the first failure with what failed.
+The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations persist, wherever they stand on a line; but one inside a function, or a \`const\`, \`let\` or \`class\` inside a block, stays there. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. ${ACCESS[direct ? "direct" : "checked"]} The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
+${direct ? `Scripts can run side by side (a subagent in another folder, say) and the process has one working directory, so a relative path in a raw Bun or Node call (\`fs\`, \`Bun.write\`, \`Bun.file\`) may land in another script's folder: pass absolute paths to those, or use \`file\`, \`write\`, \`edit\` and \`$\`, which resolve against your script's own folder.
+` : ""}What a \`repl\` call costs: each call is a full model round-trip — the whole conversation is re-read before your script runs, and you wait for the reply — while the work inside a script (shell commands, file reads, searches, tool calls) is comparatively free, and runs concurrently when you fan it out with \`Promise.all\`. So the expensive thing is coming back to decide, not doing more in one go: gather what a decision could plausibly need in the script you are already writing, and come back for another call when the next step depends on what this one shows you. On the happy path keep going in the same script: write the next steps with in-script checks (if the tests pass, commit, push and open the PR), and stop and return on the first failure with what failed.
 What a script prints costs too: what it returns or logs joins the conversation every later call re-reads. About 150 lines of output cost as much as one more call, so search first and print ranges of long files (\`file(p).slice(offset, limit)\`), summarise data files and logs inside the script (counts, shapes, the odd rows), and after an edit return the failing tests and \`git diff --stat\` unless you mean to review the diff. This is about how much you print, not how much you check: run every check you would, and return what it found. Don't write a temp file just to feed a shell command: pipe the text through a heredoc in the \`$\` template (\`\` $\`git commit -F - <<'EOF' \`\`, the message on the lines after it, then \`\` EOF\` \`\` on a line of its own; splice a message held in a variable as \`\${{raw: msg}}\`, since a bare \`\${msg}\` arrives single-quoted), because generic temp paths get clobbered by parallel agents.
 Merge into one script: independent steps (fan them out with \`Promise.all\`); steps whose outcome you would only check, not reason about (commit, push, open the PR, clone); a poll or wait loop (write the loop inside the script, with a timeout, instead of one call per check, e.g. \`const end = Date.now() + 600_000; while (!(await ready())) { if (Date.now() > end) throw new Error('timed out'); await sleep(10_000); }\`); and the steps of one phase (set up, edit and test, publish). Split only where the next step needs a judgment over this step's output: a failing test to read, a search result to choose from, a diff to review.
 Merging the tests into a script makes it cheap to pick a narrow test command once and never revisit it, so the proof runs the command the repo documents for its tests (its task runner or \`docs/agents/*\`), not a list of changed test files: narrow runs are for iterating, and the last run before you report is the repo's own. When a fake replaces something with structure (a tree, parent/child, cascades), it keeps that structure, so the test goes through it.
@@ -278,7 +286,7 @@ function startKernel($: EngineInterface, key: string): string {
   const at = `/tmp/code-mode-${session.id.slice(0, 8)}-${Math.random().toString(36).slice(2, 8)}.sock`;
   // The marker outlives a mod reload, so a kernel that replaces an earlier one can say variables are gone.
   const marker = `/tmp/code-mode-${session.id}-${key}.ran`;
-  kernels.set(at, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, String(KERNEL_WAIT_MS), marker]);
+  kernels.set(at, [session.bun, `${$.plugin.root}/kernel/kernel.ts`, at, String(KERNEL_WAIT_MS), marker, ...(directAccess ? ["direct"] : [])]);
   return keepRunning($, at);
 }
 
@@ -872,6 +880,7 @@ export const register: Register = (on, options) => {
   const backgroundAfter = afterSeconds(options.backgroundAfterSeconds);
   const scriptTimeout = seconds(options.scriptTimeoutSeconds);
   const showPictures = options.showPictures === true;
+  directAccess = options.directAccess === true;
 
   session.bun = bun;
 
@@ -912,7 +921,7 @@ export const register: Register = (on, options) => {
     const r = await next(e);
     // A launcher that put the guide in the system prompt (bun guide.ts) sets this, so it isn't sent twice.
     if ((await $.env.get("CODE_MODE_GUIDE")) === "system") return { ...r, description: `${DESCRIPTION} How to use it: the Code Mode section of your system prompt.` };
-    return { ...r, description: section((await isExclusive($)) ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures) };
+    return { ...r, description: section((await isExclusive($)) ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures, directAccess) };
   });
 
   // repl answers at tool.call, ahead of the permission check, so it never asks; the engine reads only `result`
