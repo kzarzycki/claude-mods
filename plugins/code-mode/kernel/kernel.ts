@@ -416,7 +416,11 @@ const BUN = byName([
   [PROCESSES, "$ spawn spawnSync Terminal WebView cron FFI secrets"],
   [NETWORK, "fetch connect listen serve udpSocket dns sql SQL postgres redis RedisClient s3 S3Client"],
 ]);
-const refusal = (what: string, use: string) => new Error(`${what} is off in scripts, since Claude Code can't check or show what it does. Use ${use}.`);
+function refusal(what: string, use: string): Error {
+  const e = new Error(`${what} is off in scripts, since Claude Code can't check or show what it does. Use ${use}.`);
+  e.stack = String(e); // the lines below it would only name this kernel's own code
+  return e;
+}
 
 function refuseModule(id: unknown): void {
   const use = direct ? undefined : MODULES.get(String(id).replace(/^node:/, ""));

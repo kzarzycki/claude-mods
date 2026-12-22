@@ -458,7 +458,7 @@ try {
   const kept = [];
   for (const [code, names, use] of refused) {
     const r = await run(code);
-    if (r.status !== "error" || !r.error.includes(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || existsSync(out)) kept.push({ code, r });
+    if (r.status !== "error" || !r.error.includes(`${names} is off in scripts`) || !r.error.includes(`Use ${use}`) || r.error.includes("kernel.ts") || existsSync(out)) kept.push({ code, r });
   }
   check("a script's direct file, process and network calls fail, naming the global to use", kept.length === 0, kept);
 
