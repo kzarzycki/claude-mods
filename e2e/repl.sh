@@ -96,21 +96,30 @@ if want inventory; then
   fi
 fi
 
-# Exclusive mode with a model: it works through repl alone, reaching repl without ToolSearch, and its
-# scripts still reach the hidden tools (a deny rule stops only the model).
-if want exclusive && model "exclusive mode"; then
+# Exclusive mode with a model, by the denials and by the mod's own option: it works through repl alone,
+# reaching repl without ToolSearch, and its scripts still reach the hidden tools. The init event lists
+# tools the option hides, so that session also names the tools it has.
+exclusive() { # <name> <out> <claude args>...
+  local name=$1 out=$2 lines called others; shift 2
   lines=$(wc -l < "$ROOT/.claude-plugin/marketplace.json" | tr -d ' ')
-  claude_run "$T/excl.jsonl" "How many lines does $ROOT/.claude-plugin/marketplace.json have, and what does \`uname -s\` print? Reply as: LINES=<n> OS=<name>" "${E[@]}" \
-    --disallowedTools "${HIDDEN[@]}" --allowedTools "mcp__code-mode__repl"
-  called=$(jq -r 'select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' "$T/excl.jsonl" 2>/dev/null)
+  claude_run "$out" "How many lines does $ROOT/.claude-plugin/marketplace.json have, and what does \`uname -s\` print? Reply as one line: LINES=<n> OS=<name> TOOLS=<the exact names of all the tools you can call directly, comma-separated>" "$@" \
+    --allowedTools "mcp__code-mode__repl"
+  called=$(jq -r 'select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name' "$out" 2>/dev/null)
   others=$(grep -vx 'mcp__code-mode__repl' <<< "$called" | sort -u | tr '\n' ' ')
-  if [ -z "$called" ]; then fail "exclusive mode: the model made no tool call (see $T/excl.jsonl)"
-  elif [ -n "$others" ]; then fail "exclusive mode: the model also called $others"
-  else pass "exclusive mode: every model tool call is repl, ToolSearch never needed"; fi
-  expect "exclusive mode: scripts still reach the hidden tools" "$T/excl.jsonl" "LINES=$lines OS=$(uname -s)"
+  if [ -z "$called" ]; then fail "$name: the model made no tool call (see $out)"
+  elif [ -n "$others" ]; then fail "$name: the model also called $others"
+  else pass "$name: every model tool call is repl, ToolSearch never needed"; fi
+  jq -r 'select(.type == "result") | .result' "$out" > "$out.answer"
+  expect "$name: scripts still reach the hidden tools" "$out.answer" "LINES=$lines OS=$(uname -s)"
+  expect "$name: the model has repl" "$out.answer" "TOOLS=.*mcp__code-mode__repl"
+  expect_not "$name: the model has none of the nine hidden tools" "$out.answer" "TOOLS=(.*[ ,\`])?($(IFS='|'; echo "${HIDDEN[*]}"))([ ,\`]|$)"
   # The guide reaches the model: it reads files and runs commands through the globals, not Node's
   # child_process or fs, which go around Claude Code.
-  expect_not "exclusive mode: the model uses the globals, not child_process or fs" "$T/excl.jsonl" "child_process|node:fs|readFileSync|execSync"
+  expect_not "$name: the model uses the globals, not child_process or fs" "$out" "child_process|node:fs|readFileSync|execSync"
+}
+if want exclusive && model "exclusive mode"; then
+  exclusive "exclusive mode by denials" "$T/excl.jsonl" "${E[@]}" --disallowedTools "${HIDDEN[@]}"
+  exclusive "mode exclusive" "$T/opt.jsonl" --plugin-dir "$PLUGINS/code-mode" --settings "{$OFF,\"pluginConfigs\":{\"code-mode@inline\":{\"options\":{\"mode\":\"exclusive\"}}}}"
 fi
 
 # Shared kernel: a subagent started from a script runs its repl scripts in the same kernel, so it

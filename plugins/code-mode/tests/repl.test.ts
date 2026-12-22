@@ -1624,6 +1624,25 @@ test("exclusive mode's denial of a whole built-in lets a script's call through",
   expect((await underRule($, on, "Bash", { command: "ls" }, () => ({ decision: "deny", rule: "Bash" }))).ran).toBe(true);
 });
 
+const HIDDEN = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "WebFetch", "WebSearch"];
+const offered = async ($: any, on: any) => {
+  on("tool.offer", () => ({ isOffered: true }));
+  await start($, on, () => ({ status: "done", output: "" }));
+  const ask = async (tool: string) => (await $.tool.offer({ tool, provider: "core", for: "list" })).isOffered;
+  return Object.fromEntries(await Promise.all([...HIDDEN, "Agent", "mcp__code-mode__repl"].map(async t => [t, await ask(t)])));
+};
+
+test("mode exclusive offers the model none of the nine built-ins, and the rest as before", { options: { mode: "exclusive" } }, async ($, on) => {
+  const got = await offered($, on);
+  expect(HIDDEN.filter(t => got[t])).toEqual([]);
+  expect([got.Agent, got["mcp__code-mode__repl"]]).toEqual([true, true]);
+});
+
+for (const mode of ["auto", "preferred"])
+  test(`mode ${mode} hides nothing`, { options: { mode } }, async ($, on) => {
+    expect(Object.values(await offered($, on))).not.toContain(false);
+  });
+
 test("exclusive mode still refuses a denied tool it doesn't hide", async ($, on) => {
   on("tool.list", () => ({ value: [] }));
   expect((await underRule($, on, "mcp__mail__send", {}, () => ({ decision: "deny", rule: "mcp__mail__send" }))).value.text).toBe("denied: the permission rule mcp__mail__send denies it");
