@@ -112,7 +112,7 @@ exclusive() { # <name> <out> <claude args>...
   jq -r 'select(.type == "result") | .result' "$out" > "$out.answer"
   expect "$name: scripts still reach the hidden tools" "$out.answer" "LINES=$lines OS=$(uname -s)"
   expect "$name: the model has repl" "$out.answer" "TOOLS=.*mcp__code-mode__repl"
-  expect_not "$name: the model has none of the nine hidden tools" "$out.answer" "TOOLS=(.*[ ,\`])?($(IFS='|'; echo "${HIDDEN[*]}"))([ ,\`]|$)"
+  expect_not "$name: the model has none of the nine hidden tools" "$out.answer" "TOOLS=(.*[^A-Za-z_])?($(IFS='|'; echo "${HIDDEN[*]}"))([^A-Za-z_]|$)"
   # The guide reaches the model: it reads files and runs commands through the globals, not Node's
   # child_process or fs, which go around Claude Code.
   expect_not "$name: the model uses the globals, not child_process or fs" "$out" "child_process|node:fs|readFileSync|execSync"
