@@ -406,6 +406,14 @@ try {
   const near = await run("import near, { far as away } from './mods/near.mjs'\nconst { far } = await import('./mods/near.mjs')\n[near, away, far].join()");
   check("relative imports resolve from the script's folder", near.value === "near,far,far", near);
 
+  // Another script starts in another folder while the first one waits.
+  for (const at of ["", "mods/"]) writeFileSync(join(dir, `${at}local.cjs`), `module.exports = '${at}local'`);
+  const holds = await post("/run", { code: "const before = require('./local.cjs'); await agent('wait'); [before, require('./local.cjs')].join()", cwd: dir });
+  const other = await post("/run", { code: "const mine = require('./local.cjs'); require = () => ' its own'; mine + require()", cwd: join(dir, "mods") });
+  const fromOwn = await post("/resume", { callId: holds.callId, ok: true, value: "", cell: holds.cell });
+  const next = await run("require('./local.cjs')");
+  check("a late require loads from its own script's folder", fromOwn.value === "local,local" && other.value === "mods/local its own" && next.value === "local", { holds, other, fromOwn, next });
+
   // Two scripts at once share one scope, and each one's events reach only its own caller.
   const a1 = await post("/run", { code: "const sharedA = 'from-a'\nconst gotA = await agent('wait')\ngotA + ' ' + fromB", cwd: dir });
   const b1 = await run("const fromB = sharedA + '-seen-by-b'\nawait $`echo b-ran`.text() + fromB");

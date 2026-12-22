@@ -64,6 +64,8 @@ class Cell {
   ended = false;
   /** The script's last event (done or error) is queued; nothing after it is. */
   final = false;
+  /** The script's `require`: it loads from the script's folder, however late it's called. */
+  require: unknown;
   constructor(public id: string, public cwd: string) {}
   push(e: Event) {
     if (this.final) return;
@@ -433,7 +435,12 @@ function requireFrom(cwd: string) {
   const load = createRequire(join(cwd, "noop.js"));
   return new Proxy(load, { apply: (_, __, [id]) => (refuseModule(id), load(id)) });
 }
-g.require = requireFrom(process.cwd()); // re-rooted at each script's cwd
+const idle = requireFrom(process.cwd());
+Object.defineProperty(g, "require", {
+  enumerable: true,
+  get: () => (current.getStore() ?? { require: idle }).require,
+  set(v) { const c = current.getStore(); if (c) c.require = v; },
+});
 
 if (!direct) {
   // Bun's own object can't be changed or replaced, so the compiler points a script's `Bun` here.
@@ -630,7 +637,7 @@ function start(code: string, cwd: string): Cell {
   // model to pass absolute paths to raw Bun/Node calls. Upgrade path: warn on overlap, or route
   // scripts to one kernel per cwd (not built; "own" subagents isolates per subagent, not per folder).
   process.chdir(cwd);
-  g.require = requireFrom(cwd);
+  c.require = requireFrom(cwd);
   current.run(c, async () => {
     try {
       const value = await settle(await compile(code, cwd)());
