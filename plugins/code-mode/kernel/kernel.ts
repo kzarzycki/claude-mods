@@ -577,7 +577,9 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
   const lets = [...printed.matchAll(/^let .*;$/gm)].map(m => m[0]).join("\n");
   const fresh = hoisted.filter(n => new RegExp(`(?:^let |, )${n.replaceAll("$", "\\$")}[,;]`, "m").test(lets) && refusals(`${source}\nvar ${n};`).length > 0);
   // The value comes back under a name no script has, so it can't be mistaken for an object a `return` gave.
-  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END);
+  // `require` is a parameter of the script's function, so its callbacks and late calls keep it when another script starts.
+  const body = showReturns(value === undefined ? js : js.slice(0, at) + ANSWER.replace("value", OUT) + value + END)
+    .replace(/^(\((?:async )?\()\) => \{$/m, "$1require) => {");
   // Before the script starts, so nothing is left half done.
   modulesIn(source).forEach(refuseModule);
   return async () => {
@@ -591,7 +593,7 @@ function compile(code: string, cwd: string): () => Promise<unknown> {
       file.importModuleDynamically = async (id: string, _script: unknown, how = {}) => (refuseModule(id), load(id, { with: how }));
     }
     const run = runInThisContext(body.replace(/\(\);\s*$/, ""), file);
-    const out = await (typeof run === "function" ? run() : run);
+    const out = await (typeof run === "function" ? run(g.require) : run);
     return value !== undefined && out !== null && typeof out === "object" && Object.hasOwn(out, OUT) ? (silent ? undefined : out[OUT]) : out;
   };
 }

@@ -1672,3 +1672,85 @@ test("outside exclusive mode a denial of a whole built-in holds", async ($, on) 
   on("tool.list", () => ({ value: ["Bash", "Read", "Edit"].map(name => ({ name, description: "", mcp: false })) }));
   expect((await underRule($, on, "WebFetch", { url: "https://example.com" }, () => ({ decision: "deny", rule: "WebFetch" }))).value.text).toBe("denied: the permission rule WebFetch denies it");
 });
+
+/** Start a session whose one script outlives the 30 s threshold, on a clock only the kernel's waits move.
+ *  Returns the receipt and the time each later call took. */
+async function background($: any, on: On, isInteractive: boolean) {
+  let now = 0;
+  const registered: any[] = [];
+  on("session.id", () => ({ value: "session-one" }));
+  on("tool.register", (_$, e) => (registered.push(e), { value: { tool: `mcp__code-mode__${e.name}` } }));
+  on("command.register", (_$, e) => ({ value: { command: e.name } }));
+  on("process.spawn", async function* (_$, e) {
+    if (!e.argv.some((a: string) => a.endsWith("find-bun.sh"))) await new Promise(() => {});
+    yield { stream: "stdout", text: "/usr/bin/bun\n" } as never;
+    return { value: { code: 0, signal: null } };
+  });
+  on("clock.sleep", () => ({ value: undefined }));
+  on("clock.now", () => ({ value: now }));
+  on("session.cwd", () => ({ value: "/repo" }));
+  on("http.fetch", async (_$, e) => {
+    const path = new URL(e.url).pathname;
+    if (path === "/sleep") now += JSON.parse(String(e.init?.body)).ms;
+    if (path === "/run") now += 31_000;
+    if (path === "/next") await new Promise(() => {}); // the script never ends
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(path === "/run" ? { status: "wait", cell: "c" } : { ok: true }) } };
+  });
+  on("session.start", (_$, e) => ({ cwd: e.cwd }));
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive });
+  const receipt = String((await $.tool.call({ tool: "mcp__code-mode__repl", code: "await sleep(1e9)" })).result);
+  const wait = async (input: { seconds?: number; agentId?: string } = {}) => {
+    const from = now;
+    const text = String((await $.tool.call({ tool: "mcp__code-mode__repl", wait: 1, ...input } as any)).result);
+    return { text, took: (now - from) / 1000 };
+  };
+  return { receipt, wait, schema: registered[0].inputSchema.properties.seconds.description as string };
+}
+
+test("in an interactive session a wait lasts the threshold by default and at most, and says when it capped seconds", async ($, on) => {
+  const { wait } = await background($, on, true);
+  const plain = await wait();
+  expect(plain.took).toBe(30);
+  expect(plain.text).not.toContain("capped");
+  const long = await wait({ seconds: 600 });
+  expect(long.took).toBe(30);
+  expect(long.text).toContain("`seconds` was capped: a wait here takes at most 30 s");
+  expect((await wait({ seconds: 5 })).took).toBe(5);
+});
+
+test("in an interactive session the receipt, the still-running line and the schema say to end the turn", async ($, on) => {
+  const { receipt, wait, schema } = await background($, on, true);
+  for (const text of [receipt, (await wait()).text]) expect(text).toContain("end your turn (do not call `wait` in a loop)");
+  expect(receipt).not.toContain("To wait for it");
+  expect(schema).toContain("default and most: 30");
+});
+
+test("under -p a wait is as long as asked, since ending the turn would drop the result", async ($, on) => {
+  const { receipt, wait, schema } = await background($, on, false);
+  expect((await wait()).took).toBe(300);
+  expect((await wait({ seconds: 600 })).took).toBe(600);
+  expect(receipt).toContain("To wait for it, call repl({ wait: 1 })");
+  expect((await wait()).text).toContain("wait again with repl({ wait: 1 })");
+  expect(schema).toContain("default 300");
+});
+
+test("a subagent's wait is not capped", async ($, on) => {
+  const { wait } = await background($, on, true);
+  const r = await wait({ seconds: 600, agentId: "a1" });
+  expect(r.took).toBe(600);
+  expect(r.text).toContain("wait again");
+});
+
+test("with backgrounding off no call detaches and the wait default stays", { options: { backgroundAfterSeconds: 0 } }, async ($, on) => {
+  const registered: any[] = [];
+  await start($, on, () => ({ status: "done", output: "", value: "1" }), registered);
+  expect(registered[0].inputSchema.properties.seconds.description).toContain("default 300");
+});
+
+test("the guide says to end the turn, except for a headless or backgrounding-off session", () => {
+  expect(section("preferred")).toContain("end your turn (do not call `wait` in a loop)");
+  expect(section("preferred")).toContain("A `wait` lasts at most 30 s");
+  expect(systemGuide(["preferred", "30", "0", "false", "false", "true"])).toContain("To block on it");
+  expect(systemGuide(["preferred", "30", "0", "false", "false", "true"])).not.toContain("end your turn");
+  expect(section("preferred", "shared", 0)).not.toContain("end your turn");
+});
