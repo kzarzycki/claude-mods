@@ -134,10 +134,17 @@ declare function judge(question: object, state: unknown): Promise<unknown>;
 /** The backgroundAfterSeconds option as seconds: 30 when unset, 0 (off) for anything not a positive number. */
 const afterSeconds = (v: unknown) => Math.max(0, Number(v ?? 30) || 0);
 
-/** What the guide says about a long call, by the backgroundAfterSeconds option (0: off). */
-function longCalls(after: number): string {
+/** What a model that got a receipt should do, where ending its turn brings the result (an interactive main session). */
+const endTurn = (n: number | string) => `end your turn (do not call \`wait\` in a loop): the result arrives as a message headed \`#${n}\` when the script finishes. Use \`repl({ wait: ${n} })\` only briefly, if you expect it to finish within seconds, or \`repl({ cancel: ${n} })\` to stop it.`;
+
+/** What the guide says about a long call, by the backgroundAfterSeconds option (0: off). `headless` (`-p`): the
+ *  session ends with the turn, so no message reaches the model and `wait` is how it gets a result. */
+function longCalls(after: number, headless: boolean): string {
   if (after <= 0) return "A call waits for its script to end, however long it runs.";
-  return `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest. To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
+  const moves = `A call still running after ${after} s moves to the background: it returns a receipt that names it \`#n\`, and the script runs on in the same REPL, so a later script sees the variables it sets only as it sets them (don't read one before it ends). Its result, in the same shape, arrives as a message headed \`#n\` when it ends, at the end of your turn at the earliest.`;
+  const rest = `Each result is delivered once: one you read through \`wait\` doesn't arrive again as a message. At most ${MAX_JOBS} scripts run at once, waited for or in the background; a call past that is refused. A subagent's calls always wait for their script.`;
+  if (headless) return `${moves} To block on it, call \`repl({ wait: n })\`: it returns when the script ends, or after \`seconds\` (300 by default) saying it is still running. To stop it, call \`repl({ cancel: n })\`. ${rest}`;
+  return `${moves} So ${endTurn("n")} A \`wait\` lasts at most ${after} s (\`seconds\` above that is capped). ${rest}`;
 }
 
 /** A number of seconds from a setting or argument: 0 (none) for anything not a positive number. */
@@ -148,8 +155,8 @@ function timeouts(limit: number): string {
   return `A call's \`timeout\` (seconds) stops its script once the script has used that much of its own running time, and the call returns an error; time inside its tool calls (a long test run, a subagent) doesn't count. Give one to a script that waits on something that may never come: a promise nothing may settle, a poll of a service that may be down. It can't stop a loop that never awaits.${limit > 0 ? ` Without \`timeout\`, a script stops after ${limit} s; \`timeout: 0\` sets no limit.` : ""}`;
 }
 
-/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds] [showPictures] [directAccess]. */
-export const systemGuide = ([mode, after, limit, pictures, direct]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after), seconds(limit), pictures === "true", direct === "true");
+/** The guide ../guide.ts prints for a launcher's system prompt, from its arguments: [exclusive|preferred] [backgroundAfterSeconds] [scriptTimeoutSeconds] [showPictures] [directAccess] [headless]. */
+export const systemGuide = ([mode, after, limit, pictures, direct, headless]: string[]) => section(mode === "preferred" ? "preferred" : "exclusive", "shared", afterSeconds(after), seconds(limit), pictures === "true", direct === "true", headless === "true");
 
 /** What the guide says about Bun and Node modules, by the directAccess option. */
 const ACCESS = {
@@ -158,7 +165,7 @@ const ACCESS = {
 };
 
 /** The Code Mode guide: Code Mode's own prompt text, adapted to this kernel. */
-export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0, showPictures = false, direct = false): string {
+export function section(mode: "exclusive" | "preferred", subagents: "shared" | "own" = "shared", backgroundAfter = 30, scriptTimeout = 0, showPictures = false, direct = false, headless = false): string {
   return `# Code Mode
 ${OPENER[mode]}
 The REPL is one persistent JavaScript context: variables and functions you define in one call are there in the next, so keep results in variables (\`const out = await $\`…\`.text()\`) instead of re-reading a file or re-running a command whose output you already hold. Top-level \`const\`, \`let\`, \`var\` (destructuring too), \`function\` and \`class\` declarations persist, wherever they stand on a line; but one inside a function, or a \`const\`, \`let\` or \`class\` inside a block, stays there. Those variables last between calls, through compaction and /clear, but not across a restart or a resume of Claude Code, or \`reset: true\`; a result that starts with a \`[repl]\` line says the kernel started fresh and earlier variables are gone. ${SUBAGENTS[subagents]} Top-level \`await\` works. ${ACCESS[direct ? "direct" : "checked"]} The REPL language is always JavaScript, whatever the codebase is written in — run the codebase's own tools (pytest, cargo, go test, …) with \`$\`.
@@ -170,7 +177,7 @@ Merging the tests into a script makes it cheap to pick a narrow test command onc
 A script's output is its last expression's value plus anything it \`self.log(...)\`s along the way. What it returns is added to your context and stays there; the value itself stays in the REPL whether you return it or not. So return what you want to read now, and keep the rest in variables to slice or search later. Each part of what a script returns (each key of a returned object, what it logged) is shown cut to about 20,000 characters, head and tail kept, with a marker where the middle went. Promise values inside a returned object are awaited for you (\`({status: $\`git status\`, branches: $\`git branch\`})\` needs no awaits); a promise used inline — concatenated, interpolated, passed to another call — needs \`await\`. \`console.*\` goes to a bounded in-memory ring rather than into your context; \`console.tail(n)\` reads it back.
 A \`$\` command that reaches its timeout (\`.timeout(ms)\`, else the Bash tool's own, 2 minutes by default) moves to a Claude Code background task and keeps running, a command that starts with \`sleep\` too, since \`$\` sends each command wrapped in \`(cd … && …)\`: the await resolves without throwing, with \`exitCode\` null, and \`running\` names the task (\`taskId\`) and the file its output streams to (\`outputPath\`), so read that file instead of running the command again. To start a server or a watcher, await it with a short \`.timeout(3000)\`, then read \`running.outputPath\` for its port or its errors (\`const srv = await $\`npm run dev\`.timeout(3000)\`, then \`await file(srv.running.outputPath).text()\`) and test against it in the same script. Don't use \`nohup\`, \`setsid\` or \`&\` for this: Claude Code can't show or stop what they start. Give a long run you want to wait for (a test suite, a build) a \`.timeout(ms)\` above its length, up to 600000, since its exit code arrives only if it ends in time. When background tasks are disabled (\`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS\`), a command is stopped at its timeout instead and throws a ShellError with exit 143.
 To keep a long output out of your context, return \`preview(out)\` or \`preview(out, 2000)\` instead of the output itself: it gives the first characters, and when \`out\` is an awaited \`$\` result (not its \`.text()\` string), it starts with the output's size.
-A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${showPictures ? `To look at a picture or a screenshot, read it in a script with \`await tools.Read({ file_path })\`: it is shown to you after the call's result (up to ${PICTURES} pictures a script, and none if the script throws; a result that arrives as a message shows none). ` : ""}${longCalls(backgroundAfter)} ${timeouts(scriptTimeout)}
+A call's result is the log lines, then \`=> \` and the returned value (or \`Error: \` and the error). ${showPictures ? `To look at a picture or a screenshot, read it in a script with \`await tools.Read({ file_path })\`: it is shown to you after the call's result (up to ${PICTURES} pictures a script, and none if the script throws; a result that arrives as a message shows none). ` : ""}${longCalls(backgroundAfter, headless)} ${timeouts(scriptTimeout)}
 ${EXAMPLE}
 ## Declarations
 ${DECLARATIONS}`;
@@ -242,6 +249,9 @@ const jobs = new Map<number, Job>();
 let jobSeq = 0;
 /** Timed scripts (a call with a deadline) not yet settled: running in the foreground, or as a job. The cap counts these. */
 let unsettled = 0;
+/** The session takes prompts, so a background result can start a turn after this one ends; false under \`-p\`. */
+// ponytail: known only from session.start; a reload without one keeps the long waits, which drop no result.
+let interactive = false;
 /** A main-session turn is running: a result that ends now waits for its end, so a wait in the turn can still take it. */
 let busy = false;
 
@@ -737,8 +747,9 @@ async function cancelJobs($: EngineInterface, why: string, at?: string, quiet = 
   return live.map(j => j.n);
 }
 
-/** repl({ wait }): the job's result when it ends, with its pictures, or a still-running line after `seconds`; undefined when interrupted. */
-async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: AbortSignal): Promise<Answer | undefined> {
+/** repl({ wait }): the job's result when it ends, with its pictures, or a still-running line after `seconds`; undefined when interrupted.
+ *  `ends`: set where ending the turn brings the result, so the line says to do that. */
+async function waitJob($: EngineInterface, job: Job, seconds: number, ends: { clamped: boolean } | undefined, signal?: AbortSignal): Promise<Answer | undefined> {
   // An interrupted call can't show the model anything, so it returns at once and takes no result.
   let stop!: () => void;
   const aborted = new Promise<void>(r => (stop = r));
@@ -756,13 +767,19 @@ async function waitJob($: EngineInterface, job: Job, seconds: number, signal?: A
   }
   // Not delivered: the turn's end sends the result as a message.
   if (signal?.aborted) return undefined;
-  if (!job.final) return { result: `#${job.n} is still running after ${seconds} s of waiting: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.` };
+  if (!job.final) {
+    const still = `#${job.n} is still running after ${seconds} s of waiting`;
+    if (!ends) return { result: `${still}: wait again with repl({ wait: ${job.n} }), stop it with repl({ cancel: ${job.n} }), or leave it, and its result arrives as a message when it ends.` };
+    return { result: `${still}${ends.clamped ? ` (\`seconds\` was capped: a wait here takes at most ${seconds} s)` : ""}. Now ${endTurn(job.n)}` };
+  }
   job.delivered = true;
   return answer(job.final, job.run, head(job));
 }
 
-const receipt = (n: number, after: number) =>
-  `#${n} is still running after ${after} s, so it moved to the background. Its result arrives as a message headed #${n} when it ends, at the end of your turn at the earliest. To wait for it, call repl({ wait: ${n} }); to stop it, repl({ cancel: ${n} }). Later scripts share its variables only as it sets them: don't read one it sets before it ends.`;
+const receipt = (n: number, after: number, endsTurn: boolean) =>
+  `#${n} is still running after ${after} s, so it moved to the background. ${endsTurn
+    ? `Now ${endTurn(n)}`
+    : `Its result arrives as a message headed #${n} when it ends, at the end of your turn at the earliest. To wait for it, call repl({ wait: ${n} }); to stop it, repl({ cancel: ${n} }).`} Later scripts share its variables only as it sets them: don't read one it sets before it ends.`;
 
 /** A call's line in the list a stopped script's result carries. */
 const line = (c: Call) => `- ${c.about}: ${c.state === "running" ? "still running" : c.state === "denied" ? `denied: ${c.denied}` : c.state}`;
@@ -838,8 +855,11 @@ async function repl($: EngineInterface, e: { readonly agentId?: string }, signal
     const job = jobs.get(n);
     if (!job) return { isError: true, result: `no background script #${n}` };
     if (input.wait !== undefined) {
-      const seconds = typeof input.seconds === "number" && input.seconds >= 0 ? input.seconds : 300;
-      const waited = await waitJob($, job, seconds, signal);
+      // Where the turn's end brings the result, a wait holds the person's terminal no longer than the threshold did.
+      const cap = interactive && o.backgroundAfter > 0 && !e.agentId ? o.backgroundAfter : undefined;
+      const asked = typeof input.seconds === "number" && input.seconds >= 0 ? input.seconds : undefined;
+      const seconds = cap === undefined ? asked ?? 300 : Math.min(asked ?? cap, cap);
+      const waited = await waitJob($, job, seconds, cap === undefined ? undefined : { clamped: asked !== undefined && asked > cap }, signal);
       return waited ?? { isError: true, result: "interrupted" };
     }
     if (!(await cancelJob($, job, "cancelled"))) return { isError: true, result: `#${n} already ${word(job)}` };
@@ -868,7 +888,7 @@ async function repl($: EngineInterface, e: { readonly agentId?: string }, signal
     void script.then(() => unsettled--, () => unsettled--);
   }
   const ev = run.deadline === undefined ? await script : await Promise.race([script, detached]);
-  if (!ev) return { result: receipt(addJob($, at, run, script).n, o.backgroundAfter) };
+  if (!ev) return { result: receipt(addJob($, at, run, script).n, o.backgroundAfter, interactive) };
   return ev.status === "error" ? { isError: true, result: render(ev, run) } : answer(ev, run);
 }
 
@@ -889,6 +909,7 @@ export const register: Register = (on, options) => {
     jobs.clear();
     jobSeq = 0;
     busy = false;
+    interactive = e.isInteractive;
     if (!session.bunMissing) sock = startKernel($, "main");
     await $.tool.register({
       name: TOOL,
@@ -903,7 +924,7 @@ export const register: Register = (on, options) => {
           code: { type: "string", description: "JavaScript to run as one script" },
           reset: { type: "boolean", description: "Restart the kernel with empty state before running; cancels background scripts" },
           wait: { type: "number", description: "A background script's number: return its result when it ends, or after `seconds`" },
-          seconds: { type: "number", description: "How long `wait` waits, in seconds (default 300)" },
+          seconds: { type: "number", description: interactive && backgroundAfter > 0 ? `How long \`wait\` waits, in seconds (default and most: ${backgroundAfter}). Keep it short: end your turn instead, and the result arrives as a message` : "How long `wait` waits, in seconds (default 300)" },
           cancel: { type: "number", description: "A background script's number: stop it" },
           timeout: { type: "number", description: `Stop the script once it has run this many seconds of its own time (time inside its tool calls not counted); 0 for no limit. Default: ${scriptTimeout ? `${scriptTimeout}` : "no limit"}` },
         },
@@ -921,7 +942,7 @@ export const register: Register = (on, options) => {
     const r = await next(e);
     // A launcher that put the guide in the system prompt (bun guide.ts) sets this, so it isn't sent twice.
     if ((await $.env.get("CODE_MODE_GUIDE")) === "system") return { ...r, description: `${DESCRIPTION} How to use it: the Code Mode section of your system prompt.` };
-    return { ...r, description: section((await isExclusive($)) ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures, directAccess) };
+    return { ...r, description: section((await isExclusive($)) ? "exclusive" : "preferred", subagents, backgroundAfter, scriptTimeout, showPictures, directAccess, !interactive) };
   });
 
   // repl answers at tool.call, ahead of the permission check, so it never asks; the engine reads only `result`
