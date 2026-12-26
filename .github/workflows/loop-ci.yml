@@ -6,7 +6,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # The full check on the default branch, since a PR or a push may run only the tests it affects (.gatekeeper.yml `checks.affected`).
+  # The full check on the default branch, since a PR or a push may run only the tests it affects (.gatekeeper.yml `checks.changed`).
   schedule:
     - cron: "41 3 * * *"
 
@@ -18,8 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # A PR or a push is narrowed when .gatekeeper.yml names a `checks.affected` command: the
-  # `affected` job then runs in place of the parts loop-checks.yml plans. The nightly and a queue entry keep the full parts.
+  # A PR or a push is narrowed when .gatekeeper.yml names a `checks.changed` command: the
+  # `affected` job then runs beside the parts loop-checks.yml plans
+  # (which keep every non-test part and run test:affected in place of the unit tests). The nightly and a queue entry keep the full parts.
   narrowed:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
@@ -35,6 +36,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
+          cache: false
           install: false # ci:narrowed needs only mise and uv
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       - id: mode
@@ -42,9 +44,9 @@ jobs:
           MISE_TASK_RUN_AUTO_INSTALL: "false"
         run: mise run ci:narrowed
 
-  # The narrowed run, in place of the parts: the tests this change affects plus the project's cheap
+  # The narrowed run, beside the plan's parts (which also run test:affected, so these tests run twice until the owner decides): the tests this change affects plus the project's cheap
   # whole-repo checks. affected-tests runs the full `mise run check` itself for a base git can't resolve
-  # (the all-zeros SHA of a new branch) and when .gatekeeper.yml has no `checks.affected`.
+  # (the all-zeros SHA of a new branch) and when .gatekeeper.yml has no `checks.changed`.
   affected:
     needs: narrowed
     if: ${{ needs.narrowed.outputs.narrowed == 'true' }}
@@ -60,6 +62,9 @@ jobs:
           fetch-depth: 0 # the diff against the base
           persist-credentials: false
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      # The hooks' tools, which setup:dev installs: gitleaks and actionlint are built from source, a minute or two uncached.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/pre-commit, key: "pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}" }
       - run: mise run setup:dev
       # The checkout's HEAD is the PR merged into the default branch as it is now, so its first parent is that branch's current
       # tip. github.event.pull_request.base.sha is that branch when the PR opened and selects every test once it moves.
@@ -87,6 +92,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      # The hooks' tools, which setup:dev installs: gitleaks and actionlint are built from source, a minute or two uncached.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: ~/.cache/pre-commit, key: "pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}" }
       - run: mise run setup:dev
       - run: mise run check:all
 
@@ -109,6 +117,7 @@ jobs:
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
+          cache: false
           install: false # ci:last-green needs only gh and git, which the runner has
       - id: green
         env:
@@ -123,10 +132,67 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: uv run .agents/skills/engineering-loop/scripts/nightly.py red --last-green "$LAST_GREEN" --red "$RED" --run "$RUN_URL"
 
-  # The loop's one required check: it fails when the narrowed run or the nightly failed, and passes when
-  # neither ran (a full-check run is gated by CI's own `loop / check`). Always, so it reports even when a job above was cancelled.
+  # The merge gate's setup, tried as if the PR had merged: the Approvals workflow runs the default branch's code, so a
+  # change to how it installs or configures the gate otherwise first runs on the next PR. The script runs the PR's own
+  # code, so the token only reads. It skips a PR that leaves that setup alone.
+  rehearsal:
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the diff against the base, and the clone's history
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          cache: false
+          install_args: uv
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+        run: mise run ci:gate-rehearsal
+
+  # After such a change merges: the real Approvals path judges one open PR, so a broken gate turns this run red at once
+  # and names the commit to revert. The token only reads, so no label or status changes.
+  canary:
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          cache: false
+          install_args: uv
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          MISE_TASK_RUN_AUTO_INSTALL: "false"
+        run: mise run ci:gate-canary
+
+  # The loop's one required check: it fails when the narrowed run, the gate rehearsal or the nightly failed, and passes
+  # when none ran (a full-check run is gated by CI's own `loop / check`). Always, so it reports even when a job above was cancelled.
   loop-check:
-    needs: [narrowed, affected, nightly]
+    needs: [narrowed, affected, rehearsal, nightly]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -135,9 +201,10 @@ jobs:
       - env:
           NARROWED: ${{ needs.narrowed.result }}
           AFFECTED: ${{ needs.affected.result }}
+          REHEARSAL: ${{ needs.rehearsal.result }}
           NIGHTLY: ${{ needs.nightly.result }}
         run: |
-          for result in "$NARROWED" "$AFFECTED" "$NIGHTLY"; do
+          for result in "$NARROWED" "$AFFECTED" "$REHEARSAL" "$NIGHTLY"; do
             case "$result" in failure|cancelled) echo "::error::a loop job was $result"; exit 1 ;; esac
           done
           echo "the loop's jobs passed or did not run"

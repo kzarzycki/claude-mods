@@ -13,8 +13,9 @@ name: Approvals
 # `approvals_relay.yml` listens to reviews and this job reacts to its completion.
 on:
   # The PR's labels, body and head. The job checks out the default branch only and reads the PR
-  # through the API, so the PR's code never runs here.
+  # through the API, so the PR's code never runs here. Only a PR into main is the loop's.
   pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
   # A review (the verifier's verdict) reaches here through the relay's completion,
   # which runs the default branch's copy of this workflow. A relay run whose job skipped (a review on a PR into
@@ -59,6 +60,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
         with:
+          cache: false
           install_args: uv # approvals.py runs with uv run, which installs its PyYAML; gh is on the runner
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -66,4 +68,4 @@ jobs:
           PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           MISE_TASK_RUN_AUTO_INSTALL: "false"
-        run: mise run ci:approvals
+        run: mise run ci:approvals # judges with the committed skills: .agents/scripts/gate-judge.sh
