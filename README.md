@@ -136,4 +136,4 @@ Each item was observed in a run, not read from docs.
 
 ## Engineering loop
 
-Agents run the `engineering-loop` skill for every change, as the line under the title of `AGENTS.md` tells them. To work without it, put `Engineering loop: off` in your `CLAUDE.local.md` or `AGENTS.local.md` (both gitignored), and the agent won't load the skill. Where `.gatekeeper.yml` keeps `loop.required` on, your PR still needs the loop's approvals to merge.
+Agents run the `engineering-loop` skill for every change, as the line under the title of `AGENTS.md` tells them. To work without it, set `workflow.enabled: false` in your `.agents/loop.local.yml` (gitignored), and the agent won't load the skill. Where `.gatekeeper.yml` keeps `land.require_trail` on (the default), your PR still needs the loop's approvals to merge.
