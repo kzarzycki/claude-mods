@@ -36,9 +36,24 @@ key, a value or name YAML read as something else: quote it. A value names a thin
 a glob, a skill, a branch, a kind of spec), never a rule in words: which specs the policy
 approves is a list of kinds, not a phrase such as `auto unless risk` whose meaning lives in
 the reader, so a person reads the policy off the file and may name any part of it.
-`approvals.py` refuses, naming the key, a section or key it doesn't know and a value of the
+`approvals.py` refuses, naming the key, a near match to a key it knows and a value of the
 wrong type, so a mistyped setting is never read as a rule nobody wrote; a repo without the file has no policy, and
 every key's default holds.
+
+### A policy newer than the gatekeeper
+
+A key this gatekeeper doesn't know may be a merge rule a newer pack added, so it fails closed (#5246). An unknown
+top-level section, or an unknown key anywhere under `risk`, `land` or `checks` (a `branches:` entry's too, whichever
+base the PR merges onto), is refused with one line naming the key and saying to update the pack: `check build`,
+`check merge`, `land` and `record` exit 1 and judge and record nothing, and so does every other verb that reads the
+policy (`auto-land`, `check policy`, `affected-tests`). `hold` alone goes on with the line as a warning, so an old pack can still stop work. An unknown key
+of any other section is said once per run on stderr and left out, and the run goes on.
+
+`min_pack: <version>`, at the top level, is an optional floor for what a key's name can't show, such as a changed
+meaning: a gatekeeper older than it refuses the same way, naming the version it needs. A copy that names no version
+is refused too, since it can't show it is new enough. The version comes from the `.claude-plugin/plugin.json` above
+the script, which a copy installed under `.agents/skills` doesn't have, so set `min_pack` only where every caller runs
+the gatekeeper from a plugin install or a clone of the pack. `check policy` shows whether a copy passes.
 
 ## Three scopes: hygiene, workflow, merge authority
 

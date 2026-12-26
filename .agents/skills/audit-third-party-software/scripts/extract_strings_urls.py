@@ -170,7 +170,7 @@ def main(path: str) -> int:
     if not buckets["unknown"]:
         print("(none)")
     for host in buckets["unknown"]:
-        sample = sorted(hosts[host])[0]
+        sample = min(hosts[host])
         print(f"  {host}  e.g. {sample[:120]}")
     print()
 

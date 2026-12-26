@@ -1,8 +1,9 @@
 # The ask store
 
-With `backend: omnigent` in the loop config, the gatekeeper's `ask.py` hands its verbs to
-`scripts/ask_store_adapter.py`, which it finds by name. An ask is then an open question card
-(`sys_ask_user_question`), and no `needs-owner` label is set or cleared.
+With `backend: omnigent` in the loop config — or when `backend` is unset and Omnigent is active (inside an Omnigent
+session, `OMNIGENT_SERVER` set, or `~/.omnigent/config.yaml` present) — the gatekeeper's `ask.py` hands its verbs to
+`scripts/ask_store_adapter.py`, which it finds by name. An explicit non-Omnigent `backend:` still opts out. An ask is
+then an open question card (`sys_ask_user_question`), and no `needs-owner` label is set or cleared.
 
 | Ask field | Where it is |
 |---|---|

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The Omnigent store of the gatekeeper's `ask.py`, which finds this file by name (its references/ask.md, A store
-adapter). `selected` exits 0 where the loop config says `backend: omnigent`, else 10. There an ask is an open
-question card (`sys_ask_user_question`) with its `ask` metadata; no GitHub label is set or cleared.
+adapter). `selected` exits 0 where the loop config says `backend: omnigent`, or where `backend` is unset and Omnigent
+is active (inside an Omnigent session, `OMNIGENT_SERVER` set, or `~/.omnigent/config.yaml` present), else 10. There an
+ask is an open question card (`sys_ask_user_question`) with its `ask` metadata; no GitHub label is set or cleared.
 references/ask-store.md has the mapping.
 
 `open`, `close`, `list`, `check` and `card` take `ask.py`'s own arguments. `ask.py`'s code is reused for the parser, the
@@ -314,9 +315,22 @@ def serve(argv: list[str]) -> int:
         return 1
 
 
+def is_selected(repo: Path | None) -> bool:
+    """Whether Omnigent holds this checkout's asks: explicit `backend:` always wins; when unset, active Omnigent
+    usage (inside an Omnigent session, `OMNIGENT_SERVER` set, or `~/.omnigent/config.yaml` present) selects it (#5420)."""
+    configured = backend(repo)
+    if configured is not None:
+        return configured == "omnigent"
+    return bool(
+        running()["agent"]
+        or os.environ.get("OMNIGENT_SERVER", "").strip()
+        or (Path.home() / ".omnigent" / "config.yaml").is_file()
+    )
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["selected"]:
-        return SELECTED if backend(checkout()) == "omnigent" else NOT_SELECTED
+        return SELECTED if is_selected(checkout()) else NOT_SELECTED
     if argv[:1] == ["session"]:
         print(json.dumps(running()))
         return 0

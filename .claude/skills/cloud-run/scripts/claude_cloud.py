@@ -29,8 +29,9 @@ trust setting is written. ``run`` and ``setup``'s proof start the session the sa
 
 ``run`` runs one command in a cloud session on the checkout's HEAD and exits with the command's own code (125 when the
 cloud route itself fails or is refused, as ``docker run``'s 125 is its own): the session checks the head out, runs the
-command and pushes one empty commit whose message is ``exit <code>`` and the output's last lines to a branch this script
-polls (for ``--timeout`` seconds, ``RUN_WAIT`` by default), prints the lines and deletes the branch. It refuses tracked changes, a detached HEAD and a HEAD its branch's
+command and pushes one empty commit, whose subject is a Conventional Commit (``RUN_SUBJECT``) and whose body is
+``exit <code>`` and the output's last lines, to a branch this script polls (for ``--timeout`` seconds, ``RUN_WAIT`` by
+default), prints the lines and deletes the branch. It refuses tracked changes, a detached HEAD and a HEAD its branch's
 remote does not hold, never pushing for the user. ``check`` reports whether ``run`` can run, and changes nothing.
 
 Every session started here (``start``, ``run``, ``setup``'s proof) sends the checkout to Claude, so each is refused where
@@ -447,11 +448,18 @@ def task_text(task: str, branch: str, push_to: str = "") -> str:
 
 def commit_tree(parent: str, ref: str) -> str:
     """How a session makes its result commit: ``git commit`` would run the repository's ``commit-msg`` hook, which
-    rejects a message such as ``exit 0``; ``commit-tree`` runs no commit hook, and ``pre-push`` still runs."""
+    may reject the output's lines in the body (their length, say); ``commit-tree`` runs no commit hook, and ``pre-push``
+    still runs. A refusal is reported in the session, never worked around."""
     return (
         "Write the message to a file outside the checkout and build the commit with plumbing, not `git commit`:"
         f" `c=$(git commit-tree '{parent}^{{tree}}' -p {parent} -F <file>) && git push origin \"$c:refs/heads/{ref}\"`."
+        " If the commit or the push is refused, do not work around the refusal and do not ask: end with its output as"
+        " your last message."
     )
+
+
+PROOF_SUBJECT = "chore: cloud env check"  # a Conventional Commit, as a repository may require
+PROOF_EXIT = re.compile(r"exit (\d+)\s*$")
 
 
 def proof_task(commands: list[str], user: str) -> str:
@@ -459,8 +467,10 @@ def proof_task(commands: list[str], user: str) -> str:
     listing = "\n".join(f"- `{c}`" for c in commands) or "- (none)"
     return (
         f"Run each of these commands from the repository root, in order, and note each one's exit code:\n"
-        f"{listing}\n\nThen make one empty commit whose message is one line per command,"
-        f" `<command>: exit <code>`, and push it to origin as the branch {target}. {commit_tree('HEAD', target)}"
+        f"{listing}\n\nThen make one empty commit whose message is this, with one"
+        f" `<command>: exit <code>` line per command, in order:\n\n"
+        f"```text\n{PROOF_SUBJECT}\n\n<command>: exit <code>\n```\n\n"
+        f"Push it to origin as the branch {target}. {commit_tree('HEAD', target)}"
         " Change nothing else and open no pull request."
     )
 
@@ -549,8 +559,8 @@ def prove(
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
     """One cloud run of the definition's ``proof`` commands: the session pushes an empty commit to
-    ``claude-cloud-proof/<github user>`` whose message lists each exit code; poll that branch, print the codes,
-    delete it. 0 when every code is 0."""
+    ``claude-cloud-proof/<github user>`` whose body lists each exit code; poll that branch, print the codes,
+    delete it. 0 when it lists a code and every code is 0."""
     commands = definition.get("proof") or []
     if not commands:
         say("no proof commands in the definition: skipped")
@@ -561,12 +571,16 @@ def prove(
     message = handoff(
         proof_task(commands, user), ref, root, branch, run, say, PROOF_WAIT, sleep, clock
     )
-    bad = 0
+    codes = []
     for line in message.splitlines():
+        if not line.strip() or line.strip() == PROOF_SUBJECT:
+            continue
         say(f"proof: {line}")
-        found = re.search(r"exit (\d+)\s*$", line)
-        bad += bool(found and found.group(1) != "0")
-    return 1 if bad or not message else 0
+        if found := PROOF_EXIT.search(line):
+            codes.append(int(found.group(1)))
+    if not codes:
+        say("proof: the commit names no `<command>: exit <n>` line", err=True)
+    return 1 if any(codes) or not codes else 0
 
 
 def handoff(
@@ -603,7 +617,8 @@ def handoff(
             # ponytail: a session that pushes after this leaves {ref} on origin; a sweep of stale refs is the fix
             raise Refused(
                 f"the branch {ref} did not appear in {wait / 60:g} minutes: the session may"
-                " still be running, see claude.ai/code. Collect a late result with"
+                " still be running, or its result commit or push was refused (a repository hook, a"
+                " branch rule): see its last message at claude.ai/code. Collect a late result with"
                 f" `git fetch origin {ref} && git log -1 --format=%B FETCH_HEAD`"
             )
         if now - beat >= BEAT_EVERY:
@@ -618,7 +633,8 @@ def handoff(
 
 RUN_FAILED = 125  # run's own exit when the cloud route fails, as docker run's 125, so it never reads as the command's
 RUN_TAIL = 30  # output lines the session copies into the handoff commit
-RUN_EXIT = re.compile(r"^exit (\d+)\s*$")
+RUN_SUBJECT = "chore: cloud run result"  # a Conventional Commit, as a repository may require
+RUN_EXIT = re.compile(r"^exit (\d+)[ \t\r]*$", re.MULTILINE)
 
 
 def run_task(command: str, branch: str, head: str, ref: str) -> str:
@@ -627,9 +643,10 @@ def run_task(command: str, branch: str, head: str, ref: str) -> str:
         f"Check out commit {head} of branch {branch} (`git fetch origin {branch} && git checkout --detach {head}`)."
         f" From the repository root run this command exactly as written, and note its exit code and output:\n\n"
         f"{fence}sh\n{command}\n{fence}\n\n"
-        f"Then make one empty commit on top of {head} whose message is the line `exit <code>` (the command's own"
-        f" exit code), a blank line, and the last {RUN_TAIL} lines of the command's output copied verbatim. Push"
-        f" it to origin as the new branch {ref}. {commit_tree(head, ref)} Change nothing else, push nothing else"
+        f"Then make one empty commit on top of {head} whose message is this, `<code>` being the command's own exit"
+        f" code and `<output>` the last {RUN_TAIL} lines of its output copied verbatim:\n\n"
+        f"```text\n{RUN_SUBJECT}\n\nexit <code>\n\n<output>\n```\n\n"
+        f"Push it to origin as the new branch {ref}. {commit_tree(head, ref)} Change nothing else, push nothing else"
         " and open no pull request."
     )
 
@@ -699,13 +716,12 @@ def run_command(
         host = "LOOP_HOST_RUN=harness-not-allowed " if isinstance(e, NotAllowed) else ""
         say(f"claude-cloud run: run it on this host instead: {host}{command}", err=True)
         return RUN_FAILED
-    first, _, rest = message.partition("\n")
-    found = RUN_EXIT.match(first.strip())
+    found = RUN_EXIT.search(message)  # the first: a later one is the command's output
     if not found:
         say(f"claude-cloud run: the handoff commit names no `exit <n>` line:\n{message}", err=True)
         return RUN_FAILED
-    if rest.strip():
-        say(rest.strip("\n"))
+    if rest := message[found.end() :].strip("\r\n"):
+        say(rest)
     say(f"claude-cloud run: exit {found.group(1)}", err=True)
     return int(found.group(1))
 

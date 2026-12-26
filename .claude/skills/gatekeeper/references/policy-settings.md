@@ -19,6 +19,7 @@ it does, and what happens when it is off.
 
 ### in .gatekeeper.yml
 
+- `min_pack`: the oldest gatekeeper release that may judge by this file, at the top level; off, any version that knows the file's gate keys may.
 - `spec.auto`: the kinds of spec that pass with no owner approval; off, every spec waits for the owner.
 - `checks.required`: checks that must be green on the head though the forge requires none; off, only the checks the forge requires are held.
 - `land.require_trail`: `false` lets a person work outside the loop, and `land` then refuses a PR with no loop trail, leaving its author to merge it, while `check merge` exits 4 on it (1 while a risk rule holds it without a person's `approved:merge`); `true` (the default), every PR goes through the loop.

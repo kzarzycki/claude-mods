@@ -14,8 +14,9 @@ second occurrence of a mistake; a line that would not change behaviour goes.
   varies with the host.
 - A test is cheap: its budget is `timeouts.test_budget` in `.gatekeeper.yml` (and `timeouts.file_budget` for a file), checked
   against the nightly's durations. Build a fixture repo once per session and copy it into each test, stub `git` (and any other
-  process) a test does not check, and never sleep or wait on real time: inject the clock. A test that must spawn a process or
-  wait carries `@pytest.mark.slow`, and the reason.
+  process) a test does not check, and never sleep or wait on real time: inject the clock. A test that takes seconds carries
+  `@pytest.mark.slow` and the reason; a quick test that has to start a process stays in the PR's gate and says why it can't
+  use a stub.
 - Property tests co-locate beside the module's tests so `checks.changed` selects only PBTs covering changed code; keep PR
   properties deterministic (`pr` profile) under `timeouts.test_budget`, mark heavy stateful PBTs Nightly-only
   (`@pytest.mark.slow` or stack equivalent), and commit every shrunk counterexample as a permanent regression test.

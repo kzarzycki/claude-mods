@@ -41,7 +41,11 @@ def pytest_configure(config) -> None:
     seed = getattr(config.option, "hypothesis_seed", None)
     if seed is None:
         workerinput = getattr(config, "workerinput", None)
-        seed = workerinput["pbt_seed"] if workerinput and "pbt_seed" in workerinput else secrets.randbits(64)
+        seed = (
+            workerinput["pbt_seed"]
+            if workerinput and "pbt_seed" in workerinput
+            else secrets.randbits(64)
+        )
         config.option.hypothesis_seed = seed
     config._pbt_seed = seed
     config._pbt_profile = profile

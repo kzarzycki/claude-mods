@@ -10,7 +10,10 @@ Read-only: it prints and posts nothing. Data lives on GitHub (beside loop_metric
 
 Default output prints one table per repo for PRs merged in `--days` from `--since`, a row per verifier
 (`<family>/<tier>`) and `total`: findings by resolution (`ADDRESSED`/`WONT_FIX`/`INVALID`/unlabelled),
-`invalid%` (noise), `misses` (reverts of PRs whose final head had a satisfied verdict), and `passes/PR`.
+`invalid%` (noise), `misses` and `passes/PR`. A miss is a PR whose final head had a satisfied verdict and that a merged
+PR's body names on a `Reverts #<pr>` line, or that a merged PR's or a new issue's body names on an
+`After-merge failure of #<pr>` line (a failed After merge check, or a red nightly bisected to it). A PR counts once a
+period, however many lines name it.
 
 With `--breakdown`, appends four summary sections from the same fetched comments (zero extra API calls):
 - ROI: verified PRs with >=1 addressed blocker or major, plus addressed counts by severity.
@@ -20,8 +23,8 @@ With `--breakdown`, appends four summary sections from the same fetched comments
 
 With `--json`, prints the full structured metrics object keyed by repo.
 
-Quota, per repo: one search for merged PRs, one `pulls/<n>/reviews` and one `pulls/<n>/comments` call per merged PR
-(a page per 100), plus `pulls/<target>` and `pulls/<target>/reviews` per revert. Needs `gh`.
+Quota, per repo: one search for merged PRs, one for the issues naming a failure, one `pulls/<n>/reviews` and one `pulls/<n>/comments` call per merged PR
+(a page per 100), plus `pulls/<target>` and `pulls/<target>/reviews` per PR reverted or failed. Needs `gh`.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ SEVERITY = re.compile(
 )
 SATISFIED = re.compile(r"^\W*SATISFIED:\W*(yes|no)\b", re.IGNORECASE | re.MULTILINE)
 REVERTS = re.compile(r"^\W*Reverts #(\d+)", re.IGNORECASE | re.MULTILINE)
+FAILED = re.compile(r"^\W*After-merge failure of #(\d+)", re.IGNORECASE | re.MULTILINE)
 REASON = re.compile(r"^\W*(ADDRESSED|WONT_FIX|INVALID)\b", re.IGNORECASE)
 ORIGIN = re.compile(r"^\s*Origin:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 REPEAT = re.compile(r"^\s*Repeat count:\s*(\d+)\b", re.IGNORECASE | re.MULTILINE)
@@ -72,8 +76,9 @@ _REPRO_RE = re.compile(r"\b(?:repros?|independent repro|reproducer)\b", re.IGNOR
 
 
 def verifier_of(label: str) -> str:
-    """`codex/m1/med` for a signature; `claude` for `claude, same-family` (a qualifier is no tier)."""
-    return label.split(",")[0].strip()
+    """`codex/m1/med` for a signature; `claude` for `claude, same-family` (a qualifier is no tier, nor is the
+    ` · Session: <link>` a signature may end on, which would give each session a row of its own)."""
+    return re.split(r",| · ", label)[0].strip()
 
 
 def family_tier(verifier: str) -> tuple[str, str]:
@@ -138,6 +143,15 @@ def merged_prs(gh: Gh, repo: str, first: dt.date, last: dt.date) -> dict[int, di
         for item in found
         if (item.get("pull_request") or {}).get("merged_at")
     }
+
+
+def failure_bodies(gh: Gh, repo: str, first: dt.date, last: dt.date) -> list[str]:
+    """The bodies of the issues opened in the period that may name an After-merge failure (the search is fuzzy: FAILED decides)."""
+    query = f'repo:{repo} is:issue "After-merge failure of" in:body created:{first}..{last}'
+    return [
+        item.get("body") or ""
+        for item in pages(gh, "search/issues?q=" + query.replace(" ", "+"), "items")
+    ]
 
 
 def passes_of(gh: Gh, repo: str, number: int) -> list[dict[str, Any]]:
@@ -230,7 +244,8 @@ def collect(gh: Gh, repo: str, first: dt.date, last: dt.date) -> dict[str, Any]:
             {"prs": 0, "passes": [], "findings": 0, "misses": 0, **{r: 0 for r in REASONS}, "": 0},
         )
 
-    unmatched = 0
+    reverted: set[int] = set()
+    failed = {int(n) for b in failure_bodies(gh, repo, first, last) for n in FAILED.findall(b)}
     for number, pr in sorted(prs.items()):
         reviews = passes_of(gh, repo, number)
         owner = reviews[-1]["verifier"] if reviews else NONE
@@ -276,19 +291,22 @@ def collect(gh: Gh, repo: str, first: dt.date, last: dt.date) -> dict[str, Any]:
         if pr_caught_severe:
             roi["prs_with_addressed_blocker_or_major"] += 1
 
-        for target in {int(n) for n in REVERTS.findall(pr["body"])} - {number}:
-            head = gh(f"repos/{repo}/pulls/{target}")["head"]["sha"]
-            satisfied = [
-                r for r in passes_of(gh, repo, target) if r["satisfied"] and r["head"] == head
-            ]
-            if satisfied:
-                row(satisfied[-1]["verifier"])["misses"] += 1
-            else:
-                unmatched += 1
+        reverted |= {int(n) for n in REVERTS.findall(pr["body"])} - {number}
+        failed |= {int(n) for n in FAILED.findall(pr["body"])} - {number}
+
+    unmatched = {"reverts": 0, "failures": 0}
+    for target in sorted(reverted | failed):
+        head = gh(f"repos/{repo}/pulls/{target}")["head"]["sha"]
+        satisfied = [r for r in passes_of(gh, repo, target) if r["satisfied"] and r["head"] == head]
+        if satisfied:
+            row(satisfied[-1]["verifier"])["misses"] += 1
+        else:
+            unmatched["reverts" if target in reverted else "failures"] += 1
     return {
         "rows": rows,
         "merged": len(prs),
-        "unmatched_reverts": unmatched,
+        "unmatched_reverts": unmatched["reverts"],
+        "unmatched_failures": unmatched["failures"],
         "roi": roi,
         "by_severity": by_severity,
         "by_pass": by_pass,
@@ -460,7 +478,10 @@ def report(gh: Gh, repo: str, since: dt.date, days: int, *, breakdown: bool = Fa
     lines = [
         head,
         *table(data["rows"]),
-        f"reverts after no satisfied verdict {data['unmatched_reverts']}",
+        (
+            f"after no satisfied verdict: reverts {data['unmatched_reverts']}, "
+            f"After-merge failures {data['unmatched_failures']}"
+        ),
     ]
     if breakdown:
         lines.extend(breakdown_lines(data))

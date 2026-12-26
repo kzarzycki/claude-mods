@@ -73,7 +73,9 @@ skips and links that run (SKILL.md, A check runs only if it can fail because of 
 it is open, so a person or a lead bisects from a short list rather than the whole history (its docstring has the
 arguments, the deny-list check and the exit codes). A new red test that no merge on the list explains gets a skip marker with its issue (SKILL.md, Known-red tests) in the same change, so the next run is green and the fix stays tracked. That
 issue goes through the loop like any other: a lead bisects the listed merges, and the fix or the
-revert of the merge that broke main lands as a PR, never a push to main. A project's worker heads run narrowed
+revert of the merge that broke main lands as a PR, never a push to main. Once the merge is known, write
+`After-merge failure of #<pr>` on a line of its own in that issue's body, or in the fix's PR body: `verifier_metrics.py` counts it as
+a miss of the verifier that passed the PR (references/scripts.md). A project's worker heads run narrowed
 from the pack once its `.gatekeeper.yml` names its `checks.changed` command; what it adds itself is that
 command (its selector plus its cheap lint and type checks, one task), a merge queue's batch check
 of `affected-tests --base` where it has a queue, and the nightly workflow that runs the full suite

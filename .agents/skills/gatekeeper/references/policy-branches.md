@@ -33,6 +33,7 @@ branches:
   keys); a list or a scalar replaces the top-level value. The top-level sections are never changed.
 - An entry may set `spec`, `loop`, `checks`, `risk`, `verifier`, `plan`, `signoff` and `land`, each
   checked as its top-level section is, a removed key refused by `check setup` as it is there; any other section, a
-  nested `branches:` among them, is refused, never dropped as an unknown key is.
+  nested `branches:` among them, is refused, never dropped. An unknown key under an entry's `risk`, `land` or `checks` is refused for every
+  base, since the whole file is checked before any of it is used.
 - The file is read from `origin/<base>` as always, so the entry that judges a PR is its base's, never the PR's own
   edit. The entry that applied is said once per run on stderr.

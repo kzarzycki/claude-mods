@@ -12,7 +12,7 @@ python3 scripts/omnigent_telemetry.py [--days N] [--server URL] [--max-sessions 
 `scripts/omnigent_telemetry.py` is relative to this skill's folder; `scripts/activity_telemetry.py`
 holds the opt-in activity classifier, local item cache, time/cost attributor, and text/HTML
 renderers (read it when tuning classification rules or activity flag thresholds). `scripts/.gitignore` holds `__pycache__/`, so the bytecode a run writes stays out of a consumer's git. The window is the last
-`N` UTC days, today included (default 7), counted as `GET /v1/usage` counts its 7 and 30; each request carries the window, so the server builds only that, and the report waits up to 180 s for it.
+`N` UTC days, today included (default 7), counted as `GET /v1/usage` counts its 7 and 30; each request carries the window, so the server builds only that, and each attempt at it may take 180 s. A request that times out is retried five times (after 2, 5, 15, 30 and 60 s), so a server that never answers one costs about 20 min (6 × 180 s + 112 s) before the report leaves its sections out.
 Outside an Omnigent session on a machine with several logins,
 `--server URL` names the server the API sections are read from; without it they are left out
 with the reason. `--max-sessions N` (default 500) caps the sessions the telemetry call returns. It exits 0 whenever it prints a report. `--json` prints the report as data; `--html PATH`
