@@ -59,7 +59,7 @@
 # entry, `merge_conditions` gate the final merge, evaluated on the draft PR). `-conflict` is that difference: true on
 # every draft PR the queue builds, so it adds no check of its own.
 #
-# Refused without a queue run (engineering-loop SKILL.md, R6): a batch merges only on `check-success = queue-run`, a CI
+# Refused without a queue run (the gatekeeper skill's verbs.md, land): a batch merges only on `check-success = queue-run`, a CI
 # job that runs only on a `queue_branch_prefix` branch, after the required check, and passes only when the batch's test
 # step ran its selection (the unkeyed checks, the cross-change tests, and the affected tests of a PR with no record).
 # A path that skips that step (a renamed prefix, a drifted step-level `if`, a PR checked in place) leaves `queue-run`

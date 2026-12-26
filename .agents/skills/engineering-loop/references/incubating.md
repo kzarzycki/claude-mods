@@ -28,4 +28,4 @@ It lists each with its age in days, counted from the first time the label was pu
 For an epic whose body names a `Flag:` (not `none`) and a `Nightly:` command, it runs that command with the flag set to 1
 and comments a failure on the epic with the run link. It runs only a `Nightly:` line of the form `mise run <task>`,
 since an issue body is editable text. It comments `Still incubating` on an epic whose label, or whose last such comment
-by the bot, is `STALE_DAYS` (30) old. It blocks no PR: only its own run turns red. With no open epic it runs nothing.
+by the bot, is `incubating.stale_days` (default 30) days old. It blocks no PR: only its own run turns red. With no open epic it runs nothing.

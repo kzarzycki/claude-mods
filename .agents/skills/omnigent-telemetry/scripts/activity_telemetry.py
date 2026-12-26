@@ -148,7 +148,9 @@ def is_loop_session(s: dict[str, Any]) -> bool:
 
 def matches_pr(s: dict[str, Any], pr_num: int) -> bool:
     labels = s.get("labels") or {}
-    if str(labels.get("omni.pr") or "").strip().lstrip("#") == str(pr_num):
+    # one PR or several, comma-joined: `owner/name#7`, `#7` or `7`
+    refs = str(labels.get("omni.pr") or "").split(",")
+    if any(ref.strip().rpartition("#")[2] == str(pr_num) for ref in refs):
         return True
     title = s.get("title") or ""
     return bool(re.search(rf"(?:(?:#|\bpr[- ]?){pr_num}\b)", title, re.IGNORECASE))

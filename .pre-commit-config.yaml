@@ -101,14 +101,14 @@ repos:
       # agent:sync, since a guard that exits 0 unseen guards nothing (#246); without .gatekeeper.yml it stays quiet.
       - id: push_merge_guard
         name: push_merge_guard
-        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/engineering-hooks/hooks/push_merge_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "push_merge_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
+        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/guards-hooks/hooks/push_merge_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "push_merge_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
         language: system
         pass_filenames: false
         always_run: true
         stages: [pre-push]
       - id: hold_guard
         name: hold_guard
-        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/engineering-hooks/hooks/hold_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "hold_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
+        entry: bash -c 'unset $(git rev-parse --local-env-vars); f=.claude/hooks/guards-hooks/hooks/hold_guard.py; if [ ! -f "$f" ]; then [ -f .gatekeeper.yml ] || exit 0; echo "hold_guard found no $f, so this push goes unguarded; run mise run agent:sync and commit its output" >&2; exit 1; fi; exec python3 "$f" --git-pre-push'
         language: system
         pass_filenames: false
         always_run: true

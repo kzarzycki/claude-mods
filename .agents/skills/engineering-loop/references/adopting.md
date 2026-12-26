@@ -2,6 +2,8 @@
 
 ### Adopting the loop
 
+To start a repo on the ladder, the gatekeeper skill's `scripts/init.py` scaffolds `.gatekeeper.yml` and this skill's `scripts/init_loop.py --rung <2|3>` scaffolds `.agents/loop.yml` and a starter `.agents/loop.md`, both additively (`docs/progressive-adoption.md`, Scaffolding a rung); the files below are what a rung 3 project takes on top.
+
 Every agent reads `.agents/loop.md` on every step, like a system prompt, so it holds only what agents act on, with a reason only where it changes a decision; history and evidence go in the PR or issue that set the line.
 
 kzarzycki/project-templates holds the repo files the loop runs on, so the pack keeps no
@@ -17,7 +19,8 @@ repo's `project_type` into a scratch directory with `copier copy` and copy the r
 - `.github/workflows/`: CI, which runs every `check:` part on a head whose tree has no pass record, says which record it found on one that has, and still reports success (SKILL.md, A check runs only if it can fail because of the change, R1), and the `loop:approvals`
   workflow, which turns `mise run loop:approvals merge`'s exit into the `loop:approvals`
   commit status on the head (0 success, 1 failure, 3 pending, since a job's own result can't
-  hold a merge as pending), runs again when CI completes, and removes `approved:merge` on a
+  hold a merge as pending), runs again when CI completes and when a proof is recorded (the
+  gatekeeper's verbs-records.md, The gate's own statuses, has the triggers), and removes `approved:merge` on a
   push;
 - `.github/check-paths.yml`: each part's path filter;
 - the test runner's retry of a failed test, once (SKILL.md, Flaky tests);
@@ -40,7 +43,7 @@ repo's `project_type` into a scratch directory with `copier copy` and copy the r
   (`rulesets.py snapshot` writes them from a repo set up by hand): GitHub sends no alert when
   a ruleset is deleted, disabled, narrowed or given a bypass actor, so a project runs the check
   on a schedule, for example from its hygiene job.
-  Which settings live on GitHub and which in `.gatekeeper.yml`, with what each does when off: the gatekeeper's policy.md, § Where each setting lives.
+  Which settings live on GitHub and which in `.gatekeeper.yml`, with what each does when off: the gatekeeper's policy-settings.md, § Where each setting lives.
 
 **Which token the agents use.** What the token can do bounds what a misbehaving agent can undo.
 
@@ -70,7 +73,7 @@ harness hook. A commit runs the `lint:` tasks on the staged files (a cloud sessi
 reversible and a draft can't merge: `loop:approvals build` runs when the branch is cut, and
 `loop:approvals merge` on ready PRs in CI.
 
-A PR stays a draft until SKILL.md, Review trail on the PR's ready condition holds (a satisfied verdict with no core finding open, or the cap's exception), so CI skips its
+A PR stays a draft until SKILL.md, Review trail on the PR's ready condition holds (a satisfied verdict with no core finding open,), so CI skips its
 jobs on draft PRs (`if: ${{ !github.event.pull_request.draft }}` on each job) and lists
 `ready_for_review` in its `pull_request` types, so marking a PR ready starts them.
 Merge-queue (`merge_group`) runs have no draft.

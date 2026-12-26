@@ -82,7 +82,7 @@ apart. A change is what `git status` shows: an edit to a file git ignores can't 
 Exit 0 report posted, 1 the pass failed (the CLI failed, wrote no report, or the comment could not be posted), 2 a
 precondition is missing and nothing was touched, 3 a question posted, 4 the checkout needs a look, whatever else the
 pass did (a posted comment's URL is still printed).
-The carrier session runs it detached and polls, since a foreground command in the VM stops at 10 minutes.
+Run it detached and `wait-for --stall 0`: a VM's foreground command stops at 10 minutes.
 
 Standard library only, plus `gh`, `git` and `npm` (or `claude`, for `--harness claude`) in the VM and `codex` and
 the Claude Code login on the host, read through orchestrating-agents' `scripts/claude_environments.py`, the one
@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import difflib
 import hashlib
 import importlib.util
 import io
@@ -106,7 +107,6 @@ import socket
 import ssl
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -130,19 +130,34 @@ import verifier_pass
 from folding import fold
 
 VAR = "CODEX_AUTH_JSON"
-# agy's login (the Antigravity CLI): the base64 of a tar holding its two login files, put in the cloud environment by
-# the owner. Not seeded by this script: the owner's Google login is theirs to place.
-AGY_VAR = "AGY_OAUTH_JSON"
-# The two files, relative to the home directory; a tar member under any other path is refused.
+# agy's login (the Antigravity CLI) in a cloud VM is proxy auth: the environment opts in with this key in its definition
+# (`.claude/claude-cloud-environment.json`), the VM holds a placeholder login with no Google token, and the cloud proxy
+# puts the real bearer on agy's requests from the environment's network secrets, which a host refresher keeps fresh
+# (omnigent-agents' `agy_cloud_token.py`).
+AGY_OPT_IN = "agy_proxy_auth"
+DEFINITION = ".claude/claude-cloud-environment.json"
+# The login files, relative to the home directory: agy reads the first and also looks for the second.
 AGY_FILES = (
     ".gemini/antigravity-cli/antigravity-oauth-token",
     ".config/antigravity/credential-user-scope",
 )
+# The placeholder login, in the shape agy writes (a `token` object of Go's oauth2 shape) and a live probe with agy
+# 1.6.0 got a model reply with: an access token that authorises nothing, no `refresh_token` key (a placeholder one
+# makes agy refresh first and fail with `invalid_grant`) and an expiry far enough out that agy never refreshes it.
+AGY_PLACEHOLDER = {
+    "auth_method": "consumer",
+    "id_token_email": "proxy-auth@example.com",
+    "token": {
+        "access_token": "proxy-auth-placeholder",
+        "token_type": "Bearer",
+        "expiry": "2099-01-01T00:00:00Z",
+    },
+}
+# the second login file's placeholder, as the probe had it (no newline)
+AGY_PLACEHOLDER_SCOPE = "00000000000000000"
 AGY_INSTALL = "curl -fsSL https://antigravity.google/cli/install.sh | bash"
 # `agy -p` with no login runs until killed, so every run is bounded, under an hour's pass.
 AGY_PRINT_TIMEOUT = "3300s"
-# A login file is a few hundred bytes; a bigger tar or member is not one.
-AGY_MAX_BYTES = 64 * 1024
 HOSTS = ["chatgpt.com", "*.chatgpt.com", "auth.openai.com", "api.openai.com"]
 # ponytail: the refresh call mirrors the Codex CLI's own (codex-rs/login/src/auth/manager.rs: the endpoint, the
 # CLI's public client id, a JSON body), because the CLI only refreshes a token within 5 minutes of expiry and a
@@ -199,17 +214,12 @@ class Redactor:
         walk(auth)
 
     def seed(self, value: str) -> None:
-        """The seeded variable and the tokens it decodes to, whatever state it is in."""
+        """The seeded Codex variable and the tokens it decodes to, whatever state it is in."""
         self.add(value)
         try:
             decoded = json.loads(base64.b64decode(value))
             self.login(decoded)
         except ValueError:
-            pass
-        try:
-            for content in agy_login(value).values():
-                self.agy(content.decode("utf-8", "replace"))
-        except Refused:
             pass
 
     def __call__(self, text: str) -> str:
@@ -342,11 +352,11 @@ def refreshed(
 
 
 def environments_client():
-    """the omnigent-agents skill's claude.ai environment client (`claude_environments.py`), the one client of that API,
+    """the cloud-run skill's claude.ai environment client (`claude_environments.py`), the one client of that API,
     loaded by path from the skill beside this one, which the loop's package installs with it."""
-    path = installed("omnigent-agents") / "claude_environments.py"
+    path = installed("cloud-run") / "claude_environments.py"
     if not path.is_file():
-        raise Refused(f"{path} is missing: install the omnigent-agents skill beside this one")
+        raise Refused(f"{path} is missing: install the cloud-run skill beside this one")
     spec = importlib.util.spec_from_file_location(f"{__name__}_claude_environments", path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -478,11 +488,10 @@ def seed(
         except Refused as e:
             raise Refused(f"no usable Codex login: {where}; and {e}")
     headers = claude_headers()
-    snapshot = base64.b64encode(snapshot_text().encode()).decode()
     failed = []
     for env in envs or [configured_environment()]:
         try:
-            store(env, auth, headers, snapshot)
+            store(env, auth, headers)
         except (
             Refused,
             OSError,
@@ -496,9 +505,9 @@ def seed(
     return 1 if failed else 0
 
 
-def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
-    """Put the login's reader copy, OpenAI's hosts and the setup's loop config (`snapshot`, base64 of
-    `loop_config.py export`, which a pass in the VM writes to ~/.agents/loop.yml) into one cloud environment."""
+def store(env: str, auth: dict, headers: dict) -> None:
+    """Put the login's reader copy and OpenAI's hosts into one cloud environment, and drop the retired copy of a
+    loop.yml it may still carry."""
     url = f"{environments_client().base()}/v1/environment_providers/{env}"
     current = post_json(url, None, headers)
     config = current["config"]
@@ -507,8 +516,8 @@ def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
     config["environment"] = {
         **(config.get("environment") or {}),
         VAR: copy,
-        **({SNAPSHOT_VAR: snapshot} if snapshot else {}),
     }
+    config["environment"].pop(environments_client().RETIRED_VARIABLE, None)
     net = config.setdefault("network_config", {})
     net["allowed_hosts"] = sorted(set(net.get("allowed_hosts") or []) | set(HOSTS))
     post_json(
@@ -521,10 +530,30 @@ def store(env: str, auth: dict, headers: dict, snapshot: str = "") -> None:
     )
 
 
-# the cloud environment's setup script, where the repo's .agents/loop.yml names none in `cloud.setup_script`;
-# gatekeeper.py's active_setup_script makes the same choice
+# the cloud environment's setup script, where the repo's .agents/loop.yml names none in `cloud.setup_script`
 SETUP_SCRIPT = ".agents/scripts/cloud-setup.sh"
 LOOP_YML = ".agents/loop.yml"
+INCUBATING_SCRIPT_RE = re.compile(r"\(incubating\b|\bincubating:", re.IGNORECASE)
+
+
+def is_incubating_script(text: str) -> bool:
+    """True when the script's leading comment header marks it as an uncustomized incubating template."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#!"):
+            continue
+        if not line.startswith("#"):
+            return False
+        if INCUBATING_SCRIPT_RE.search(line):
+            return True
+    return False
+
+
+def script_diff(live: str, wanted: str, from_label: str, to_label: str) -> str:
+    """Unified diff between the live environment's init_script and the base branch's script."""
+    from_lines = [f"{line}\n" for line in live.rstrip("\n").splitlines()]
+    to_lines = [f"{line}\n" for line in wanted.rstrip("\n").splitlines()]
+    return "".join(difflib.unified_diff(from_lines, to_lines, fromfile=from_label, tofile=to_label))
 
 
 def base_ref(base: str | None = None) -> str | None:
@@ -542,10 +571,11 @@ def base_ref(base: str | None = None) -> str | None:
     return None
 
 
-def setup_script(script: str | None, base: str | None = None) -> tuple[str, str]:
+def setup_script(script: str | None, base: str | None = None) -> tuple[str | None, str | None]:
     """The setup script's path and its text on the base branch: --script, else the base's .agents/loop.yml
-    `cloud.setup_script`, else SETUP_SCRIPT. Only a checkout with no base branch at all reads the working file; a
-    script the base lacks is refused, never read from the working tree."""
+    `cloud.setup_script`, else SETUP_SCRIPT. Returns (None, None) when `cloud.setup_script` is explicitly set to
+    null or none (opted out) and no --script flag was given. Only a checkout with no base branch at all reads the
+    working file; a script the base lacks is refused, never read from the working tree."""
     ref = base_ref(base)
 
     def blob(path: str) -> str | None:
@@ -562,8 +592,11 @@ def setup_script(script: str | None, base: str | None = None) -> tuple[str, str]
         except config_module.ConfigError as e:
             raise Refused(str(e)) from None
         cloud = data.get("cloud") if isinstance(data, dict) else None
-        named = cloud.get("setup_script") if isinstance(cloud, dict) else None
-        script = named.strip() if isinstance(named, str) and named.strip() else None
+        if isinstance(cloud, dict) and "setup_script" in cloud:
+            named = cloud["setup_script"]
+            if named is None or (isinstance(named, str) and named.strip().lower() == "none"):
+                return None, None
+            script = named.strip() if isinstance(named, str) and named.strip() else None
     path = script or SETUP_SCRIPT
     if (text := blob(path)) is not None:
         return path, text
@@ -576,43 +609,104 @@ def same_script(a: str, b: str) -> bool:
     return a.rstrip("\n") == b.rstrip("\n")
 
 
-def env_sync(env: str | None, script: str | None, apply: bool, base: str | None = None) -> int:
-    """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied), 1 stale
-    (or an apply that did not read back), the Refused of a missing environment, login or script is exit 2.
+def env_sync(
+    env: str | None,
+    script: str | None,
+    apply: bool,
+    base: str | None = None,
+    diff: bool = False,
+    force: bool = False,
+    landed: list[str] | None = None,
+    landed_incomplete: bool = False,
+) -> int:
+    """Compare the environment's `init_script` with the base branch's setup script; 0 in sync (or applied, or opted
+    out via `cloud.setup_script: null|none`), 1 stale (or an apply that did not read back), the Refused of a missing
+    environment, login, script or guarded apply is exit 2.
 
     The base is `base`, else origin's HEAD, origin/main or main (the working file only in a checkout with none of
     them). The script is `script`, else the base's .agents/loop.yml `cloud.setup_script`, else SETUP_SCRIPT; one the
-    base lacks is refused. `apply` posts the base's file as `init_script` with
-    every other config key as it was (as `store` does), reads it back and confirms. `land` runs this after a
-    landing whose diff touches the script and never fails the landing on it. Only trailing newlines are ignored."""
-    path, wanted = setup_script(script, base)
+    base lacks is refused. Without `--apply`, a stale environment prints a unified diff before the summary line (and
+    `--diff` requests the same dry-run diff explicitly, refused with `--apply`). An uncustomized incubating template
+    script prints the diff without suggesting `--apply`, and `--apply` refuses it unless `--force` is passed. `apply`
+    posts the base's file as `init_script` with every other config key as it was (as `store` does), reads it back and
+    confirms. `land` runs this after a landing whose diff touches the script and never fails the landing on it. Only
+    trailing newlines are ignored.
+
+    `landed` (`--landed`, the files a landing changed, which `gatekeeper.py land` passes, since it reads no loop config,
+    #4755) checks only a landing that touched the active script, or whose file list the forge cut short
+    (`landed_incomplete`), and says nothing otherwise: an opted-out script, one the landing left alone or one the base
+    lacks exits 0 silently, and an incubating template is skipped with one line, before any environment call."""
+    if diff and apply:
+        raise Refused("--diff and --apply cannot be used together")
+    if landed is not None:
+        try:
+            path, wanted = setup_script(script, base)
+        except Refused:
+            return 0  # no setup script on the base: nothing the landing could have changed
+        if path is None or wanted is None or (path not in landed and not landed_incomplete):
+            return 0
+        if is_incubating_script(wanted):
+            print(
+                f"skipped env-sync ({path} is marked incubating; customize it or set cloud.setup_script: null in"
+                f" {LOOP_YML})"
+            )
+            return 0
+        print(f"{path} changed:")
+    else:
+        path, wanted = setup_script(script, base)
+    if path is None or wanted is None:
+        if apply:
+            raise Refused(
+                f"cloud.setup_script is disabled in {LOOP_YML}; pass --script to override"
+            )
+        print(f"skipped: cloud.setup_script is disabled in {LOOP_YML}")
+        return 0
     env = env or configured_environment()
     headers = claude_headers()
     url = f"{environments_client().base()}/v1/environment_providers/{env}"
     current = post_json(url, None, headers)
     config = current["config"]
-    if same_script(config.get("init_script") or "", wanted):
+    live = config.get("init_script") or ""
+    if same_script(live, wanted):
         print(f"in sync: {current['name']} ({env}) runs {path} as the base branch has it")
         return 0
-    command = shlex.join(
-        [
-            "python3",
-            str(Path(__file__).resolve()),
-            "env-sync",
-            "--env",
-            env,
-            "--script",
-            path,
-            *(["--base", base] if base else []),
-            "--apply",
-        ]
-    )
+    incubating = is_incubating_script(wanted)
     if not apply:
+        ref_label = base_ref(base) or "working-tree"
+        rendered = script_diff(
+            live, wanted, f"live:{current['name']} ({env})", f"{ref_label}:{path}"
+        )
+        if rendered:
+            print(rendered, end="" if rendered.endswith("\n") else "\n")
+        if incubating:
+            print(
+                f"environment setup differs: {current['name']} ({env}) runs another {path} than the base branch's,"
+                f" and {path} is marked incubating; not suggesting --apply"
+                f" (customize {path} or set cloud.setup_script: null in {LOOP_YML} to opt out)"
+            )
+            return 1
+        command = shlex.join(
+            [
+                "python3",
+                str(Path(__file__).resolve()),
+                "env-sync",
+                "--env",
+                env,
+                "--script",
+                path,
+                *(["--base", base] if base else []),
+                "--apply",
+            ]
+        )
         print(
             f"environment setup is stale: {current['name']} ({env}) runs another {path} than the base branch's;"
             f" apply it with: {command}"
         )
         return 1
+    if incubating and not force:
+        raise Refused(
+            f"{path} is marked incubating; customize it first or pass --force to overwrite {current['name']} ({env})"
+        )
     post_json(
         url,
         {
@@ -664,77 +758,68 @@ def ensure_codex() -> None:
         )
 
 
-def agy_login(seeded: str) -> dict[str, bytes]:
-    """The two login files in `$AGY_OAUTH_JSON` (a base64 tar), by path under the home directory. A member that is
-    not a plain file at one of those paths (absolute, `..`, a link, anything else) refuses the whole login."""
-    bad = (
-        f"${AGY_VAR} is not a base64 tar of the two agy login files ({describe(AGY_VAR, seeded)}): "
-        "put it in again"
-    )
-    files: dict[str, bytes] = {}
-    try:
-        if len(seeded) > AGY_MAX_BYTES * 4:
-            raise Refused(f"${AGY_VAR} is larger than two login files can be: put it in again")
-        blob = base64.b64decode(seeded, validate=True)
-        with tarfile.open(fileobj=io.BytesIO(blob)) as tar:
-            for member in tar.getmembers():
-                name = member.name.removeprefix("./")
-                if not member.isreg() or name not in AGY_FILES or name in files:
-                    raise Refused(
-                        f"${AGY_VAR} holds a tar member `{name[:80]}` that is not one of the two agy login files"
-                    )
-                if member.size > AGY_MAX_BYTES:
-                    raise Refused(
-                        f"${AGY_VAR} holds `{name}` of {member.size} bytes, over {AGY_MAX_BYTES}"
-                    )
-                files[name] = tar.extractfile(member).read()  # type: ignore[union-attr]
-    except (ValueError, tarfile.TarError):
-        raise Refused(bad) from None
-    if not files:
-        raise Refused(bad)
-    return files
-
-
 def agy_home(env: Mapping[str, str]) -> Path:
     return Path(env.get("HOME") or Path.home())
 
 
-def agy_route(env: Mapping[str, str]) -> tuple[str, str]:
-    """Where an agy verifier pass runs, the one choice every caller reads: `("same machine", "")` in a cloud VM that
-    holds an `agy` login (`$AGY_OAUTH_JSON`, or the token file), `("host", <one line>)` in a cloud VM without
-    one, and `("host", "")` outside the cloud, where a worker's own host runs the pass
+def agy_proxy_auth(root: Path | None = None) -> bool:
+    """Whether the checkout's environment definition opts in to agy proxy auth (`"agy_proxy_auth": true`). A
+    definition that is missing or unreadable opts in to nothing."""
+    if root is None:
+        found = run("git", "rev-parse", "--show-toplevel", check=False)
+        if found.returncode:
+            return False
+        root = Path(found.stdout.strip())
+    try:
+        definition = json.loads((root / DEFINITION).read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(definition, dict) and definition.get(AGY_OPT_IN) is True
+
+
+def agy_route(env: Mapping[str, str], root: Path | None = None) -> tuple[str, str]:
+    """Where an agy verifier pass runs, the one choice every caller reads: `("same machine", "")` in a cloud VM whose
+    environment opts in to proxy auth, or that already holds an agy login file; `("host", <one line>)` in a cloud VM
+    with neither; and `("host", "")` outside the cloud, where a worker's own host runs the pass
     (`omnigent_agent.py start --harness agy --host`)."""
     if env.get("CLAUDE_CODE_REMOTE") != "true":
         return "host", ""
-    if env.get(AGY_VAR) or (agy_home(env) / AGY_FILES[0]).is_file():
+    if agy_proxy_auth(root) or (agy_home(env) / AGY_FILES[0]).is_file():
         return "same machine", ""
     return "host", (
-        f"cloud_verifier: no agy login in this environment (${AGY_VAR} is not set): "
-        "falling back to a host verifier (`omnigent_agent.py start --harness agy --host <name>`)"
+        f"cloud_verifier: no agy login in this environment ({DEFINITION} has no `{AGY_OPT_IN}: true`"
+        " and no login file is here): falling back to a host verifier"
+        " (`omnigent_agent.py start --harness agy --host <name>`)"
     )
 
 
-def ensure_agy() -> None:
-    """Install `agy` when the VM lacks it and write the seeded login files where it reads them (never printed)."""
+def ensure_agy(root: Path | None = None) -> None:
+    """Install `agy` when the VM lacks it. With proxy auth, write the placeholder login where agy reads it (the
+    proxy adds the real token outside the VM); otherwise a login file already here is used and redacted."""
     home = agy_home(os.environ)
     os.environ["PATH"] = f"{home / '.local/bin'}{os.pathsep}{os.environ.get('PATH', '')}"
     if not shutil.which("agy"):
         run("bash", "-c", f"set -o pipefail; {AGY_INSTALL}")
-    if seeded := os.environ.get(AGY_VAR):
-        files = agy_login(seeded)
-        REDACT.add(seeded)
-        for name, content in files.items():
-            path = home / name
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path.unlink(missing_ok=True)
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+    path = home / AGY_FILES[0]
+    if agy_proxy_auth(root):
+        for name, content in zip(AGY_FILES, (json.dumps(AGY_PLACEHOLDER), AGY_PLACEHOLDER_SCOPE)):
+            for part in reversed((home / name).relative_to(home).parents[:-1]):
+                (home / part).mkdir(mode=0o700, exist_ok=True)  # a directory made here is 0700
+            (home / name).parent.chmod(0o700)
+            (home / name).unlink(missing_ok=True)
+            with os.fdopen(
+                os.open(home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w"
+            ) as out:
                 out.write(content)
-            REDACT.agy(content.decode("utf-8", "replace"))
-    for name in AGY_FILES:  # a login already in the VM is as secret as a seeded one
+        return
+    for name in AGY_FILES:  # a login already in the VM is a secret
         if (home / name).is_file():
             REDACT.agy((home / name).read_text(errors="replace"))
-    if not (home / AGY_FILES[0]).is_file():
-        raise Refused(f"no {AGY_FILES[0]} in this VM: put the login in ${AGY_VAR} again")
+    if not path.is_file():
+        raise Refused(
+            f"no {AGY_FILES[0]} in this VM and {DEFINITION} has no `{AGY_OPT_IN}: true`: opt the environment"
+            " in to agy proxy auth (references/cloud-worker.md), or run the pass on a host"
+        )
 
 
 def report_path(brief: str) -> Path | None:
@@ -951,7 +1036,7 @@ def repeat_ask(brief: str, ask: str) -> str:
     """The reason a question is not handed to the lead, else "". A brief carrying the lead's marked answer section
     (`## Answer to your question`, lead.md) says this pass already had a question answered, so a new one must name
     what the answer made necessary on a `New in the answer:` line (verifier.md): without it the verifier left runs
-    out of its first question, and each repeat costs another cloud run and heavy-slot hold."""
+    out of its first question, and each repeat costs another cloud run and wait in the host queue."""
     if ANSWERED.search(brief) and not NEW_IN_ANSWER.search(ask):
         return (
             "the brief carries the lead's answer to an earlier question, and the new question has no "
@@ -983,6 +1068,7 @@ def linked_report(final: str, root: Path) -> tuple[str, str] | None:
 
 
 RELAYED: list[str] = [""]  # the tail of what the last relayed CLI printed, for `child_usage`
+RAN: list[str] = [""]  # the model Codex's header named for that run, '' when it named none
 SERVER_URL = "OMNIGENT_SERVER_URL"  # the Omnigent server's base URL; off unless the deployment sets it: usage leaves the VM only then
 TOKENS = re.compile(r"(?:tokens used|total tokens)\D{0,12}([\d,]+)", re.IGNORECASE)
 COST = re.compile(r"(?:total )?cost\D{0,6}\$\s*([\d.]+)", re.IGNORECASE)
@@ -1007,11 +1093,8 @@ def agy_result(raw: str) -> tuple[str, dict | None]:
     """`agy -p --output-format json`'s stdout as (final message, usage). Not JSON, or JSON without a message, the
     raw text is the message, so a plain-text run still reads as before. The key names are an `agy` reviewer's
     reading of its structured output (`usage.total_tokens`), not checked against a run."""
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return raw, None
-    if not isinstance(doc, dict):
+    doc = json_object(raw)
+    if doc is None:
         return raw, None
     message = next(
         (doc[k] for k in ("result", "response", "text", "output") if isinstance(doc.get(k), str)),
@@ -1025,6 +1108,41 @@ def agy_result(raw: str) -> tuple[str, dict | None]:
     if isinstance(use.get("cost_usd"), (int, float)):
         got["cost_usd"] = float(use["cost_usd"])
     return message, got
+
+
+def json_object(raw: str) -> dict | None:
+    """`raw` as a JSON object, None when it is none."""
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def json_model(raw: str) -> str:
+    """The model a CLI's JSON result says ran: `claude -p`'s `modelUsage` entry with the most output (a small model
+    does its side tasks), else a `model` string; '' when it names none."""
+    doc = json_object(raw) or {}
+    usage = doc.get("modelUsage")
+    if isinstance(usage, dict) and usage:
+
+        def output(name: str) -> int:
+            entry = usage[name]
+            return entry.get("outputTokens") or 0 if isinstance(entry, dict) else 0
+
+        return max(usage, key=output)
+    return doc["model"] if isinstance(doc.get("model"), str) else ""
+
+
+def named_model(body: str, model: str, effort: str | None, harness: str) -> str:
+    """The report naming `model`, the harness default that ran: in its `Verifier:` line where that left it `?`,
+    else in a line of its own at the end."""
+    short = signature(model, effort, harness).split("/")[1]
+    name = {"claude": "cc"}.get(harness, harness)
+    body, found = re.subn(
+        rf"^(Verifier: {name}/)\?(?=/)", lambda m: m[1] + short, body, count=1, flags=re.MULTILINE
+    )
+    return body if found else f"{body.rstrip()}\n\nModel: {model} (the harness default)\n"
 
 
 def post_child_usage(usage: dict | None, parent: str | None = None, run: str | None = None) -> bool:
@@ -1058,7 +1176,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
     Claude its own login), its output relayed line by line through this process's redacted stdout and stderr, so a
     verifier can neither read the variable nor print a token. With `keep`, what it prints on stdout (`claude -p`'s
     final message) is also written there, and its stderr is relayed apart, so a warning never joins the report."""
-    env = {k: v for k, v in os.environ.items() if k not in (VAR, AGY_VAR)}
+    env = {k: v for k, v in os.environ.items() if k != VAR}
     if cmd[0] == "agy":
         env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"  # read the login files, no keyring
     child = subprocess.Popen(
@@ -1087,6 +1205,9 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
             to.write(line)
             to.flush()
             RELAYED[0] = (RELAYED[0] + line)[-4000:]
+            # the first such line is Codex's header, ahead of anything a command it ran prints
+            if not RAN[0] and (found := re.match(r"model: (\S+)", line)):
+                RAN[0] = found[1]
             if into is not None:
                 into.append(line)
 
@@ -1104,7 +1225,7 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
         )
     for thread in threads:
         thread.start()
-    RELAYED[0] = ""
+    RELAYED[0] = RAN[0] = ""
     code = child.wait()
     # a background descendant of the CLI can hold the pipe open long after it exits: wait only briefly for the tail
     for thread in threads:
@@ -1357,8 +1478,9 @@ def review(
         )
     if harness == "claude":
         # the VM is the sandbox, as for Codex below; the final message is what `-p` prints on stdout
-        cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format", "text"]
-        cmd += ["--model", model] if model else []
+        cmd = ["claude", "-p", "--permission-mode", "bypassPermissions", "--output-format"]
+        # with no model named, only the JSON result says which one ran
+        cmd += ["text", "--model", model] if model else ["json"]
     elif harness == "agy":
         # the VM is the sandbox; `agy -p` ignores stdin, so the brief is its prompt argument (#3052), and the final
         # message is what `-p` prints
@@ -1380,7 +1502,7 @@ def review(
         cmd += ["-c", f"model_reasoning_effort={effort}"] if effort else []
     # an earlier pass's file is not this pass's answer: one counts only when this pass wrote it
     before = {p: written(p) for p in (report, question) if p}
-    code, wrote, stuck, started, ended = 1, {}, "", None, None
+    code, wrote, stuck, started, ended, ran = 1, {}, "", None, None, ""
     try:
         started = time.time()
         code = (
@@ -1389,17 +1511,20 @@ def review(
             else codex_exec([*cmd, "-"], brief)
         )
         ended = time.time()
-        if (
-            harness == "agy"
-        ):  # JSON on stdout: the final message back into `final`, its usage posted
+        if not model:
+            ran = RAN[0] if harness == "codex" else json_model(text(final))
+        if harness == "agy" or (harness == "claude" and not model):
+            # JSON on stdout: the final message back into `final`, agy's usage posted
             message, found = agy_result(text(final))
             final.write_text(message)
             post_child_usage(
-                found and {"harness": harness, "model": model or "?", **found},
+                found and {"harness": harness, "model": model or ran or "?", **found},
                 run=f"{harness}/{started}",
             )
         else:
-            post_child_usage(child_usage(harness, model, RELAYED[0]), run=f"{harness}/{started}")
+            post_child_usage(
+                child_usage(harness, model or ran, RELAYED[0]), run=f"{harness}/{started}"
+            )
         print(f"{harness} exited {code} after {ended - started:.0f} s", flush=True)
         # read before the checkout back, which rewrites a report path that both commits track
         wrote = {
@@ -1445,6 +1570,8 @@ def review(
             )
             print(pass_line(pr, phases))
             return 4 if stuck else 1
+        if ran:
+            body = named_model(body, ran, effort, harness)
         event.url = send(pr, folded_report(body), phases)
         event.ended(body)
     except (Refused, OSError, ValueError) as e:  # not posted, so a failed pass
@@ -1455,7 +1582,9 @@ def review(
 
 
 # the lines a reader of the comment needs in view: the verdict, as omnigent_agent.py's verdict_outcome reads them
-VERDICT_LINES = re.compile(r"^(?:Head|VERDICT|SATISFIED|Risk|Logic change):.*$", re.MULTILINE)
+VERDICT_LINES = re.compile(
+    r"^(?:Head|VERDICT|SATISFIED|Risk|Logic change|Behaviour change):.*$", re.MULTILINE
+)
 
 
 def folded_report(body: str) -> str:
@@ -1693,10 +1822,13 @@ def thread_checkout(rpc: Rpc, thread: str, env: str, pr: int, repo: str, sha: st
     run = shlex.quote(f"{{ {script}; }} >{log} 2>&1; echo $? >{own}.tmp && mv {own}.tmp {done}")
     # an earlier attempt is stopped first, and only while its pid still runs a checkout of this PR: a finished one's
     # pid may since belong to another process. If it won't stop, this one doesn't start, so two never write at once.
+    # It has stopped once no process of its group, or the pid itself, is left but a zombie: `kill -0` counts a zombie,
+    # and a VM whose PID 1 never reaps orphans (a claude-cloud VM's) keeps one for good (#4204).
     stop = (
         f'p=$(cat {pid} 2>/dev/null); if test -n "$p" && ps -o args= -p "$p" 2>/dev/null | grep -q "\\.{d}\\.checkout\\."; '
         f'then kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; i=0; '
-        f'while kill -0 -- -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; do i=$((i+1)); '
+        f"while ps -A -o pgid= -o pid= -o stat= 2>/dev/null | "
+        f"awk -v p=\"$p\" '($1==p||$2==p)&&$3!~/^Z/{{f=1}}END{{exit !f}}'; do i=$((i+1)); "
         f'test $i -gt {int(CHECKOUT_STOP * 10)} && {{ echo "an earlier checkout (pid $p) did not stop"; exit 1; }}; '
         f"sleep 0.1; done; fi; "
     )
@@ -1956,7 +2088,6 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command with stdout and stderr redacted: a secret's value never reaches the output, even in a
     traceback, which is printed here (exit 1, as Python gives an uncaught one) rather than raised past the writer."""
     REDACT.seed(os.environ.get(VAR, ""))
-    REDACT.seed(os.environ.get(AGY_VAR, ""))
     out, err = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = wrapped = Redacting(out), Redacting(err)
     try:
@@ -1981,49 +2112,6 @@ def loop_config():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-# the setup's loop.yml for a cloud VM (`loop_config.py export`, base64), which `seed` puts in the environment and a
-# pass in the VM writes to ~/.agents/loop.yml: the file is what the resolver reads, never this variable
-SNAPSHOT_VAR = "AGENTS_LOOP_YML"
-SNAPSHOT_HEAD = "# loop_config.py export"
-
-
-def snapshot_text() -> str:
-    """The setup's loop config as `loop_config.py export` prints it, for the cloud environment; a config that does not
-    validate is refused, so a malformed one never reaches a VM."""
-    config_module = loop_config()
-    root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
-    try:
-        text, dropped = config_module.export(config_module.load_config(root))
-    except config_module.ConfigError as e:
-        raise Refused(f"loop config: {e}") from None
-    if dropped:
-        print(
-            f"cloud_verifier: left out of the VM's loop.yml: {', '.join(dropped)}", file=sys.stderr
-        )
-    return text
-
-
-def materialize_snapshot(home: Path | None = None) -> Path | None:
-    """Write `$AGENTS_LOOP_YML` (what `seed` stored) to ~/.agents/loop.yml in this VM, unless a loop.yml there is not
-    an earlier snapshot (a host's own setup is never overwritten). The path written, else None."""
-    if not (seeded := os.environ.get(SNAPSHOT_VAR)):
-        return None
-    try:
-        text = base64.b64decode(seeded, validate=True).decode()
-    except (ValueError, UnicodeDecodeError):
-        raise Refused(f"${SNAPSHOT_VAR} is not a base64 loop.yml: seed again on the host") from None
-    target = (home or Path.home()) / ".agents" / "loop.yml"
-    if target.is_file() and not target.read_text().startswith(SNAPSHOT_HEAD):
-        print(
-            f"cloud_verifier: {target} is this machine's own, so ${SNAPSHOT_VAR} is not written",
-            file=sys.stderr,
-        )
-        return None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text)
-    return target
 
 
 def pr_risk(pr: int | None) -> str | None:
@@ -2053,22 +2141,33 @@ def pr_risk(pr: int | None) -> str | None:
     return found[1] if found else None
 
 
+def refuse_unlisted(harness: str, config_module=None, config=None) -> None:
+    """Refuse a harness outside the loop config's `harnesses:` (`loop_config.harness_refusal`), as omnigent_agent.py
+    does for the sessions it creates."""
+    if config is None:
+        config_module = loop_config()
+        root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
+        try:
+            config = config_module.load_config(root)
+        except config_module.ConfigError as e:
+            raise Refused(f"loop config: {e}") from None
+    if why := config_module.harness_refusal(config, harness):
+        raise Refused(why)
+
+
 def configured(args: argparse.Namespace) -> None:
     """Fill the model and effort a pass was not given from the loop config's `agents.verifier` (`loop_config.py`: the
     layers over each other, `by_risk` by the PR's rating), on the pass's harness: the entry's own where it runs that
     harness, else its `fallback` entry on it. A config that does not parse or validate is refused (exit 2), never
-    passed over; a `verify` (the VM's pass) on which no model resolves is refused too, since the CLI's own default
-    would spend the quota on a model nobody chose."""
-    if args.command == "verify":
-        materialize_snapshot()
+    passed over. Where no model resolves none is passed, so the CLI runs its own default, and a line says so."""
     harness = getattr(args, "harness", None) or "codex"
     config_module = loop_config()
-    here = os.getcwd()
     root = run("git", "rev-parse", "--show-toplevel", check=False).stdout.strip() or None
     try:  # read even when the flags name everything: a malformed config fails closed whatever the flags
         config = config_module.load_config(root)
     except config_module.ConfigError as e:
         raise Refused(f"loop config: {e}") from None
+    refuse_unlisted(harness, config_module, config)
     if args.model and (args.effort or harness != "codex"):
         return
     got = config_module.resolve(config, "verifier", lambda: {"risk": pr_risk(args.pr)})
@@ -2078,10 +2177,7 @@ def configured(args: argparse.Namespace) -> None:
     if harness != "claude":  # the claude CLI takes no effort flag
         args.effort = args.effort or effort
     if args.command == "verify" and not args.model:
-        raise Refused(
-            f"no model resolves for {harness} in {here}: set agents.verifier.model (or a fallback entry on {harness})"
-            " in ~/.agents/loop.yml, which `seed` puts in the VM, or pass --model"
-        )
+        print("model: the harness default (no --model, and no config names one)", file=sys.stderr)
     if filled:
         print(
             f"model: {args.model or 'the harness default'}, effort: {args.effort or 'the harness default'}"
@@ -2136,7 +2232,28 @@ def command(argv: list[str] | None) -> int:
         help="the base branch's ref to read the script from; default: origin's HEAD, else origin/main",
     )
     y.add_argument(
+        "--diff",
+        action="store_true",
+        help="print the unified diff between live and base scripts without applying (default without --apply)",
+    )
+    y.add_argument(
         "--apply", action="store_true", help="post the base branch's file, then read it back"
+    )
+    y.add_argument(
+        "--force",
+        action="store_true",
+        help="allow --apply even when the base branch's script is marked incubating",
+    )
+    y.add_argument(
+        "--landed",
+        nargs="*",
+        metavar="PATH",
+        help="the files a landing changed: check only when they hold the active setup script, silently otherwise",
+    )
+    y.add_argument(
+        "--landed-incomplete",
+        action="store_true",
+        help="with --landed: the forge listed only part of the landing's files, so check whatever they hold",
     )
     v = sub.add_parser(
         "verify", help="run a Codex or Claude verifier pass on the PR and post its report (VM)"
@@ -2195,8 +2312,18 @@ def command(argv: list[str] | None) -> int:
         if args.command == "seed":
             return seed(args.env, args.min_days, args.host_min_days, args.host_refresh_days)
         if args.command == "env-sync":
-            return env_sync(args.env, args.script, args.apply, args.base)
+            return env_sync(
+                args.env,
+                args.script,
+                args.apply,
+                args.base,
+                diff=args.diff,
+                force=args.force,
+                landed=args.landed,
+                landed_incomplete=args.landed_incomplete,
+            )
         if args.command == "thread-exec":
+            refuse_unlisted("codex")
             code, said = thread_exec(
                 Rpc(host_token()),
                 args.thread,

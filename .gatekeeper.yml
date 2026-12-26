@@ -9,7 +9,7 @@ spec:
 
 checks:
   # the merge check `local-ci` runs on a clean checkout of the head
-  gate: mise run check:all
+  full: mise run check:all
 
 issue_lint:
   # how the gatekeeper holds an issue and its spec to the Issue & Spec Standard: off lints nothing, warn reports each
@@ -20,14 +20,29 @@ issue_lint:
 #   the skill that fills a stage this project changes, one key each, such as
 #   spec: brainstorming; a stage left out runs its default
 
+# What a change needs by level, lowest first: a change takes the highest level whose `when` holds or whose `label` is
+# on the PR or its issue, else the first.
 risk:
-  verifier: true
-  paths:
-    - .github/**
-    - CODEOWNERS
-    - .agents/loop.md
-    - .agents/loop.yml
-    - .gatekeeper.yml
+  levels:
+    - name: low
+      spec: policy
+      merge: gates
+    - name: high
+      label: risk:high
+      spec: policy
+      merge: gates
+      when:
+        verifier: true
+        paths:
+          - .github/**
+          - CODEOWNERS
+          - .agents/loop.md
+          - .agents/loop.yml
+          - .gatekeeper.yml
+    - name: critical
+      label: risk:critical
+      spec: policy
+      merge: approval
 
 # bot:
 #   renovate:   # deps:renovate's routine group, run on your token: see .agents/loop.md § Approvals
@@ -65,17 +80,3 @@ tracker:
     Verify: Verify
     Sign-off: Sign-off
     Done: Done
-
-# Converted from docs/agents/ (#252): the project's own settings the seed doesn't set.
-levels:
-  high:
-    spec: policy
-    merge: gates
-
-# Comments from the old policy block, kept as written:
-# the owner's standing approval (loop.md § Approvals)
-# the owner's standing approval covers merges (loop.md § Approvals)
-#   renovate:   # deps:renovate's routine group, run on your token: see loop.md § Approvals
-
-loop:
-  session_field_id: 50381584   # the `Session` issue field's REST id

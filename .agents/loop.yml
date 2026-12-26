@@ -15,8 +15,11 @@
 # placement: same machine      # where a gate or verifier runs: same machine, CI or auto
 # cloud:
 #   worker: claude-cloud       # the cloud agent workers run as; none: host workers
-#   gate: mise run check       # the gate task a cloud worker runs (default: .gatekeeper.yml's checks.gate)
+#   gate: mise run check       # the gate task a cloud worker runs (default: .gatekeeper.yml's checks.full)
 #   env: <environment>         # the claude-cloud environment this repo's sessions run in
 #   setup_script: .agents/scripts/cloud-setup.sh
 # ledger:
 #   path: docs/ledger.md       # the file that lists known limitations, one line each
+
+workflow:
+  session_field_id: 50381584   # the `Session` issue field's REST id

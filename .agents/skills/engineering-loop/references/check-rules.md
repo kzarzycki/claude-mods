@@ -14,32 +14,32 @@
   selects (Each rule by role). Nothing else reruns at land.
 - The nightly runs the full suite (Nightly). Main may stay broken until it does, since a break shows within a day
   and costs less than a full run on every PR.
-- Owner-only merges (`risk.critical_paths`, and a project's own owner-only paths) stay as references/approvals-and-merge.md, Policy keys and levels
+- Owner-only merges (the top `risk.levels` rule's `paths`, and a project's own owner-only paths) stay as references/approvals-and-merge.md, Policy keys and levels
   says: the owner's go is on the head that lands.
 
 ## Narrowed mode
 
-Narrowed mode is `.gatekeeper.yml`'s `checks.affected: <command>`. Its command is the whole narrowed check: the project's selector plus its cheap whole-repo lint and type checks, as one task (such as `mise run check-fast`), reading the base from the variable `checks.gate_base` names, else `GATE_BASE`. It selects from the diff against that base and from nothing else the pack provides: it runs on a clean checkout, often a fresh clone, a cloud VM or a CI runner, with only the base variable set. A selector that can't tell which tests a change touches (pytest-testmon without its local data file, or a `<rev>` git can't resolve, such as the all-zeros SHA of a new branch) falls back as SKILL.md, A check runs only if it can fail because of the change says. A stateful selector says in the project's `.agents/loop.md` how the project supplies its state (CI caching it keyed on the base commit, say). The worker runs it as `uv run <gatekeeper>/scripts/approvals.py affected-tests`, against the merge base with the branch's base; a merge queue's batch check runs `affected-tests --base <rev>` with the base tip the batch merges onto, so it selects over the batch's combined diff. `checks.gate`'s variable assignments do not apply to the narrowed command: a project writes any variable its checks need in `checks.affected` itself. Without `checks.affected`, a merge queue's batch check runs the full check instead of the selection. The pre-queue run is that same selection and nothing narrower: the worker's proof before `READY FOR VERIFIER` and the verifier's own run are `checks.affected` (`approvals.py affected-tests`), run in the queue's environment so that a root rule test the PR did not change, and a test that reads where it runs, fail before the PR is queued, never "the changed test files" (#2455; whether `check build` or `land` refuses a head with no recorded run is left to the project's policy).
+Narrowed mode is `.gatekeeper.yml`'s `checks.changed: <command>`. Its command is the whole narrowed check: the project's selector plus its cheap whole-repo lint and type checks, as one task (such as `mise run check-fast`), reading the base from the variable `checks.gate_base` names, else `GATE_BASE`. It selects from the diff against that base and from nothing else the pack provides: it runs on a clean checkout, often a fresh clone, a cloud VM or a CI runner, with only the base variable set. A selector that can't tell which tests a change touches (pytest-testmon without its local data file, or a `<rev>` git can't resolve, such as the all-zeros SHA of a new branch) falls back as SKILL.md, A check runs only if it can fail because of the change says. A stateful selector says in the project's `.agents/loop.md` how the project supplies its state (CI caching it keyed on the base commit, say). The worker runs it as `uv run <gatekeeper>/scripts/approvals.py affected-tests`, against the merge base with the branch's base; a merge queue's batch check runs `affected-tests --base <rev>` with the base tip the batch merges onto, so it selects over the batch's combined diff. `checks.full`'s variable assignments do not apply to the narrowed command: a project writes any variable its checks need in `checks.changed` itself. Without `checks.changed`, a merge queue's batch check runs the full check instead of the selection. The pre-queue run is that same selection and nothing narrower: the worker's proof before the verifier starts and the verifier's own run are `checks.changed` (`approvals.py affected-tests`), run in the queue's environment so that a root rule test the PR did not change, and a test that reads where it runs, fail before the PR is queued, never "the changed test files" (#2455; whether `check build` or `land` refuses a head with no recorded run is left to the project's policy).
 
-The risk of this model is a main that breaks between nightlies: a test the selector misses (a data file, config, a script run as a subprocess), or two PRs each green alone that break together where no queue tests them together. Its guard is the nightly's full suite and the issue it opens on red (Nightly). Without `checks.affected`, the worker runs `mise run test:changed`, and `approvals.py check build` says in one line that every gate runs the full check.
+The risk of this model is a main that breaks between nightlies: a test the selector misses (a data file, config, a script run as a subprocess), or two PRs each green alone that break together where no queue tests them together. Its guard is the nightly's full suite and the issue it opens on red (Nightly). Without `checks.changed`, the worker runs `mise run test:changed`, and `approvals.py check build` says in one line that every gate runs the full check.
 
-**Gate records.** `approvals.py local-ci --record` runs .gatekeeper.yml's `checks.gate` (default `mise run check:all`), or
+**Gate records.** `approvals.py local-ci --record` runs .gatekeeper.yml's `checks.full` (default `mise run check:all`), or
 each step of `checks.steps`, and records a clean, green run by tree and command: in the clone's git dir, and by a plain
 git push as the ref `refs/loop/gate/<tree>-<key>` (the branch `loop-gate/<tree>-<key>` where origin refuses a ref, as
 a cloud session's proxy does), so any host or cloud session reuses the pass with no host credential, and a red run
 records nothing. The loop runs it on a PR head only for the worker's one run on its final head (worker.md, Report) and
 the cases of Records a head still needs; a ready PR's CI reads that record by the head's tree (`gate-record <head>`),
 and `local-ci <pr>` at landing posts that pass rather than running the check again. A project's own gate script never
-writes a record: it is `checks.gate`, and this call runs it. The `gate` commit status only shows a pass on the PR, and no
+writes a record: it is `checks.full`, and this call runs it. The `gate` commit status only shows a pass on the PR, and no
 decision reads it, since anyone who can write a status may type one. A `checks.steps` step may name `paths`, globs of
 the files it reads, and its pass is then reused on any tree with the same inputs: a project whose docs no step reads
 gives every step `paths` that leave `docs/**` out, and a change to `paths` is high risk, since a wrong glob passes a
 step that never ran on what it reads. A project whose check reads environment variables (a tier, a scope) names them in
-.gatekeeper.yml's `loop.local_ci_env`, cleared for the run so a host's own setting never changes what a pass proves; the tier
-the merge needs goes in front of the command in `checks.gate`. The step kinds (`any`, `host`, `linux`, `on_demand`)
-and `paths`: the gatekeeper skill's policy.md, `steps`. How a pass is keyed, published, reused and pruned, the
-slot each step holds, the detached run and `local-ci --status <head>`, and what is refused: the gatekeeper skill's
-verbs.md, `check build`, `check merge`, `land` and the other verbs.
+.gatekeeper.yml's `checks.env`, cleared for the run so a host's own setting never changes what a pass proves; the tier
+the merge needs goes in front of the command in `checks.full`. The step kinds (`any`, `host`, `linux`, `on_demand`)
+and `paths`: the gatekeeper skill's policy-keys.md, `steps`. How a pass is keyed, published, reused and pruned, the
+prefix each step runs behind, the detached run and `local-ci --status <head>`, and what is refused: the gatekeeper skill's
+verbs-records.md, `check build`, `check merge`, `land` and the other verbs.
 
 **Acceptance checks.** Each scriptable Before merge line of a spec becomes a check committed in
 its PR, so a later change that breaks the example fails a run rather than a reader's memory.
@@ -74,7 +74,7 @@ it is open, so a person or a lead bisects from a short list rather than the whol
 arguments, the deny-list check and the exit codes). A new red test that no merge on the list explains gets a skip marker with its issue (SKILL.md, Known-red tests) in the same change, so the next run is green and the fix stays tracked. That
 issue goes through the loop like any other: a lead bisects the listed merges, and the fix or the
 revert of the merge that broke main lands as a PR, never a push to main. A project's worker heads run narrowed
-from the pack once its `.gatekeeper.yml` names its `checks.affected` command; what it adds itself is that
+from the pack once its `.gatekeeper.yml` names its `checks.changed` command; what it adds itself is that
 command (its selector plus its cheap lint and type checks, one task), a merge queue's batch check
 of `affected-tests --base` where it has a queue, and the nightly workflow that runs the full suite
 and calls `nightly.py red`. Until a project has that nightly, nothing runs its full suite, so it
@@ -86,8 +86,8 @@ the step runs, a clean checkout of the merge tree `land` will build (`git fetch 
 branch, then `git checkout --detach FETCH_HEAD`) and `approvals.py local-ci --record` there records and pushes the step's
 pass, so `land` reuses it by tree and command and runs no step again. `local-ci` plans from `origin/<base>`'s policy, the
 one `land` reads, never the checkout's own, so a PR cannot loosen its own gate: the plan holds the steps `land` will ask
-for, including one the PR moves or drops, and each pass is keyed on the base's `checks.steps` setting. A PR that changes
-`checks.steps` therefore gets passes under the old setting, and `land` finds them. To plan from the checkout's policy in a
+for, including one the PR moves or drops, and each pass is keyed on the step as the base writes it. A PR that changes
+`checks.steps` therefore gets passes under the old steps, and `land` finds them. To plan from the checkout's policy in a
 test or preview, set `GATEKEEPER_POLICY_FROM_WORKING_TREE=1`; a real run never does.
 
 ## Each rule by role
@@ -99,7 +99,7 @@ What SKILL.md, A check runs only if it can fail because of the change states in 
 - R2: where: the worker, PR CI, the queue, the verifier's pass on an instructions change (lead.md step 7). R3: the worker, the queue, the nightly-built map.
 - R4: where: worker fix rounds (`affected-tests --base <the last head its run passed on>`), the lead's stale-proof check before a pass, the verifier's later passes.
 - R5: where: CI job reruns, the merge queue's red entry, `land`, the nightly's red, the verifier, the flaky retry. A red run that listed no failed test id has no flake candidate; a rerun that ran no test prints why and is never "red again" (`rerun-tests`'s docstring).
-- R6: the local queue's `land` refuses a head with no record of the `checks.affected` run (`gate-record <head> -- <the narrowed command>`), naming the `affected-tests --record` that makes one; a project with no narrowed run (no `checks.affected`, or a `checks.steps` with two or more steps that are not `on_demand`) reads its gate's `local-ci --record` there, since its gate is the run that tests the PR. The queue merges only on a check its test step sets once it ran its selection, so a path that skips that step merges nothing and says why. A record of the gate alone proves no test, and without `checks.affected` every PR's own tests run. Without a per-test map the queue falls back to the entry's affected tests, saying so and why. GitHub's and Mergify's batch checks run the lines `approvals.py queue-select [<base>]` prints for the batch at HEAD, each to pass; the local queue runs no test. Batch size and wait are .gatekeeper.yml's `land` section (`batch_size`, `batch_wait_seconds`), from which `approvals.py queue-config` renders the queue's config.
+- R6: the local queue's `land` refuses a head with no record of the `checks.changed` run (`gate-record <head> -- <the narrowed command>`), naming the `affected-tests --record` that makes one; a project with no narrowed run (no `checks.changed`, or a `checks.steps` with two or more steps that are not `on_demand`) reads its gate's `local-ci --record` there, since its gate is the run that tests the PR. The queue merges only on a check its test step sets once it ran its selection, so a path that skips that step merges nothing and says why. A record of the gate alone proves no test, and without `checks.changed` every PR's own tests run. Without a per-test map the queue falls back to the entry's affected tests, saying so and why. GitHub's and Mergify's batch checks run the lines `approvals.py queue-select [<base>]` prints for the batch at HEAD, each to pass; the local queue runs no test. Batch size and wait are .gatekeeper.yml's `land` section (`batch_size`, `batch_wait_seconds`), from which `approvals.py queue-config` renders the queue's config.
 - R7: where: lead.md step 9's read of main's push run, and the nightly (Nightly).
 
 ## Flaky and known-red in detail

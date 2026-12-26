@@ -56,8 +56,9 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   changed for more than 3 days (24 hours for scratch a test run made, by prefix: `agent-task-bin-`,
   `project-template-test-`, `gate-slot-test-`, `agent-sync-home-`, `engineering-fixture-`,
   `code-mode-check-`, `playwright-artifacts-`, `cloud-verifier-`, `terraform-task-bin-`, `tmp.`,
-  `TemporaryDirectory.`), each removed with its size reported. macOS's own `com.apple.*` folders are
-  skipped without a line. A directory a live
+  `TemporaryDirectory.`), each removed with its size reported. macOS's own folders (`com.apple.*`, or any carrying the `restricted` flag that
+  System Integrity Protection guards) are skipped without a line. One in macOS's per-user `$TMPDIR` (`/var/folders/…/T`) that macOS refuses to
+  remove (`EPERM`) is kept and named without failing the round; any other failed remove fails it. A directory a live
   process holds, or one another user owns, is kept and named in the report; files and symlinks
   there are left alone. Scratch homes and proof directories belong under `$TMPDIR`, made with
   `T=$(mktemp -d)` and removed on exit (`trap 'rm -rf "$T"' EXIT`), never left under `/var/tmp`
@@ -106,6 +107,20 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   the zombies. A wrapper with no `--bridge-dir`, or whose directory exists, is left alone.
   The log shows ptys and zombies before and after, and `WARN` lines when zombies stay
   above 20 or ptys exceed 80% of the limit.
+
+- **Strays it only asks about** (`ASK:` lines, each once; nothing is stopped, since only the owner
+  knows whether it is wanted, and the script never runs `sudo`):
+  - a running Docker container up over 24 hours whose `com.docker.compose.project.working_dir`
+    label is under `$TMPDIR`, `/tmp` or `/private/var/folders`, which a test that skipped its
+    teardown leaves holding the Docker VM's memory. The log names its compose dir and uptime, the
+    question its start time (the uptime changes every run, so the question would never dedupe).
+    Skipped quietly when no Docker daemon answers;
+  - an empty Omnigent tmux server: a `tmux -S .../omnigent-terminal-*/tmux.sock` process of this
+    user with ppid 1 and no child process, so no pane is left. It stays a question, since nothing
+    in the pack shows Omnigent never reattaches to one; the answer is `tmux -S <sock> kill-server`;
+  - an `fseventsd` (macOS) whose memory footprint is over `--fseventsd-gb` (default 4), read with
+    `top -l 1 -pid <pid> -stats mem` because it counts compressed memory, which `ps` RSS leaves out.
+    The question advises `sudo killall fseventsd` or a reboot.
 
 - **Idle sessions**, at most once a day (`~/.local/state/agent-hygiene/swept`; the other
   rounds of the day skip it): every unarchived Omnigent session idle (not updated) for over a
@@ -170,7 +185,7 @@ log line naming the server) instead. It
 posts in five cases, each question or finding once (`~/.local/state/agent-hygiene/asked`),
 at most 30 per message:
 
-- **Questions:** what it kept but may not be wanted (above). Nothing is deleted on a
+- **Questions:** what it kept but may not be wanted (above), the strays included. Nothing is deleted on a
   question; a yes means a manual removal, or a wider disposable rule in the script.
   `--hold-asks` prints them as `ASK:` lines instead.
 - **Low disk:** when `/` still has under 20 GB free (`--floor-gb`), a warning at most once
@@ -182,7 +197,8 @@ at most 30 per message:
   0, 1 or 2, or exits 1 with no finding makes the run exit 1. A checkout a finding names is first
   brought up to date, then the doctor runs again: a finding that clears is logged, not told.
   With a clean tree it is installed from its committed lock (its `agent-sync` or `agent:sync`
-  mise task with `--frozen` when its `mise.toml` has one, else `apm install --frozen`), after a
+  mise task with `--frozen` when its `mise.toml` is there and the checkout's own config defines
+  one, inline, included or as a file task, never a parent folder's or the global one; else `apm install --frozen`, through `mise exec` when `mise which apm` resolves it), after a
   fast-forward to origin's default branch (`git merge --ff-only`, not `git pull`, which follows the
   branch's own upstream) when it is on that branch with no local commits. A checkout that runs
   services (a process has it open or names it, or a systemd or launchd unit names its path, also
@@ -192,7 +208,8 @@ at most 30 per message:
   `generated_at` would dirty the tree and block the next pull, and puts back any committed agent
   file it changed (`.claude`, `.agents`, `.codex`, `AGENTS.md`, `CLAUDE.md`, `.apm`), since
   committed copies change only in a bump PR: that change is itself a finding, as is a failed
-  install and a checkout with neither the task's `mise` nor `apm` on `PATH`.
+  install, a checkout where `mise tasks ls` fails (nothing is installed there) and one with neither
+  a sync task of its own nor `apm` (via `mise` or on `PATH`).
 - **Forwarders without their target:** a forwarder script in the home skill install
   (`~/.agents/skills`, `~/.claude/skills`; one that says it "only forwards to another skill's
   script") whose target skill is not installed beside it exits naming that skill. The run then

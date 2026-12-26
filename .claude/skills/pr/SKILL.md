@@ -21,6 +21,8 @@ Write the PR body in this template, with no preamble, brief prose, and the domai
 - **Before:** <screenshot/output/failing test run>
   **After:** <screenshot/output/passing test run>
 
+Spec deviations: none
+
 ## Merge Danger
 
 **Door:** <one-way or two-way>
@@ -31,6 +33,8 @@ Write the PR body in this template, with no preamble, brief prose, and the domai
 
 <optional: potential ramifications of merge>
 ```
+
+Keep `Spec deviations:` a plain line at the start of its own line, never bold or bulleted, since a gate may read it from the body. It is `none` or each deviation from the spec as last approved, with a link to the owner's decision, so an amendment the owner re-approved is `none`. A rewrite of the body keeps it.
 
 Close the issue the PR finishes with a `Closes #<issue>` line (a slice of an epic closes its own sub-issue, never the epic). `Part of #<n>` alone shows the PR in no issue's Development panel, since GitHub links only closing keywords.
 

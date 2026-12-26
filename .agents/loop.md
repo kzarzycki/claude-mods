@@ -27,30 +27,30 @@ Only people approve; the rest is the standing policy in `.gatekeeper.yml`, which
 approval for every spec and every merge, so the loop doesn't stop for a label
 on work the owner already approved:
 
-- `spec.auto: true` approves every spec by policy, epics included. A spec
+- `spec.auto: true` and `spec: policy` on each level approve every spec, epics included. A spec
   opened by an account without write access still waits for the owner, since
   the pack keeps that rule.
-- `levels.high` `{spec: policy, merge: gates}` lands a high-risk PR on its
-  gates. A PR rates high when `risk:high` is on it or its issue, the `risk`
-  rule matches, or the verifier's cap was reached unsatisfied (the
+- The `high` row of `risk.levels`, `{spec: policy, merge: gates}`, lands a high-risk PR on its
+  gates. A PR rates high when `risk:high` is on it or its issue, the row's `when`
+  matches, or the verifier's cap was reached unsatisfied (the
   engineering-loop skill's SKILL.md, Approvals and proof, has the full rule).
   The rating still shows as `risk:high`, and the pack still requires a
   default-tier verifier verdict for it, so standing approval doesn't skip review.
 - `critical` keeps the pack's default, the owner's own go on the head. No
-  `risk.critical_paths` are set, so nothing rates critical today.
+  paths rate critical, so only the `risk:critical` label does.
 
 Withdrawing the standing approval is one edit to `.gatekeeper.yml`, through
 this loop.
 
-The `risk` rule decides what shows as `risk:high`. `verifier: true` rates a
+The `high` row's `when` decides what shows as `risk:high`. `verifier: true` rates a
 change high when a verifier pass said anything but `Risk: low`, until a later
 `Scope: full` pass from the same verifier family (Claude or Codex) says
 `Risk: low`; each family's history counts on its own, and a low pass on only a
 delta since then leaves it high. The paths rate high on their own: CI's workflows and rulesets under
 `.github/`, `CODEOWNERS`, this file, `.agents/loop.yml` and `.gatekeeper.yml`, since each decides what
-the gates require and who approves. `risk` also takes `labels` (such as
-`size:XL` or `area:<name>`, one per line) and `always: true`. `cap: <n>` under
-`loop` changes the verifier's pass cap from the skill's default, and a `plan`
+the gates require and who approves. A `when` also takes `labels` (such as
+`size:XL` or `area:<name>`, one per line) and `always: true`. `workflow.max_passes` in
+`.agents/loop.yml` changes the verifier's pass cap from the skill's default, and a `plan`
 section with `labels` asks for the owner's approval of a matching plan.
 Required reviews go in branch protection, which the loop obeys. The repo has no
 `CODEOWNERS`: GitHub would ask its owners to review every PR the loop opens.

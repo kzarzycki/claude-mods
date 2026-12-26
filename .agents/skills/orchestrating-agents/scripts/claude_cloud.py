@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""orchestrating-agents/scripts/claude_cloud.py: the cloud launcher's former path, which the `omnigent-agents`
+"""orchestrating-agents/scripts/claude_cloud.py: the cloud launcher's former path, which the `cloud-run`
 skill's scripts/claude_cloud.py is now. Kept for one release line, so a project pinned to engineering keeps its
 commands: it runs that script with the same arguments, input and exit code, after one deprecation line on stderr. It
 goes away with the release that drops engineering's dependencies on the packages split out of it."""
@@ -13,7 +13,7 @@ if __name__ != "__main__":
 
 from _installed import installed
 
-skill = "omnigent-agents"
+skill = "cloud-run"
 target = installed(skill) / "claude_cloud.py"
 print(
     f"orchestrating-agents/scripts/claude_cloud.py is deprecated: run the `{skill}` skill's scripts/{target.name}",

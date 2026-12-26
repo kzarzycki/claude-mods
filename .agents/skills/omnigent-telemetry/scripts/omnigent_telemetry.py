@@ -3,7 +3,7 @@
 
     python3 scripts/omnigent_telemetry.py [--days N] [--max-sessions N] [--json] [--html PATH]
 
-- ``GET /v1/usage/telemetry?since=&until=&max_sessions=``: daily cost, models, sessions (labels, turns,
+- ``GET /v1/usage/telemetry?since=&until=&max_sessions=`` (every page: ``next_cursor``, or ``has_more`` with ``offset``): daily cost, models, sessions (labels, turns,
   tool calls, usage by model, sub-agent and fork counts) and scheduled tasks, as the server counted
   them. A section it cut at ``max_sessions`` comes back in ``truncated`` and is shown as a gap, never
   as zeros.
@@ -14,7 +14,8 @@
 
 Login and token refresh are ``omnigent-agents``' ``omnigent_agent.py``, a sibling skill in this
 package. There is no SQL and no database credential. The window is the last N UTC days, today
-included. Exit 0 whenever a report is printed. Stdlib only.
+included. Exit 0 for a complete report; a source that failed (HTTP 422, a timeout) still prints what answered, with its
+sections named in ``left_out``, an ERROR banner on stderr, and exit 1. Stdlib only.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 sys.dont_write_bytecode = True  # no __pycache__ left in the sibling skill's folder
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,15 +72,52 @@ API_SECTIONS = (
 # --- sources ---------------------------------------------------------------------------------
 
 
+MAX_PAGES = (
+    200  # pages one window may take: a server that never ends its pages is an error, not a hang
+)
+
+
+def telemetry_pages(client: Omnigent, since: int, until: int, max_sessions: int) -> dict:
+    """Every page of ``GET /v1/usage/telemetry`` for the window, merged. A page that names ``next_cursor`` is followed
+    with ``&cursor=``; one with ``has_more`` and no cursor, with ``&offset=`` (the sessions seen so far). A response
+    with neither is the only page, as an unpaginated server sends it. The first page's daily cost, models, tasks and
+    sidebar stand (later pages repeat them); sessions are added in order, once each; ``truncated`` entries are united.
+    A page that fails raises ``Fail``: a half-read window is no report."""
+    base = f"/v1/usage/telemetry?since={since}&until={until}&max_sessions={max_sessions}"
+    merged: dict | None = None
+    seen: set[str] = set()
+    query, tried = "", set()
+    for _ in range(MAX_PAGES):
+        got = client.call("GET", base + query, timeout=USAGE_SECONDS)
+        if not isinstance(got, dict):
+            raise Fail("the telemetry response is not a JSON object")
+        if merged is None:
+            merged = {**got, "sessions": [], "truncated": []}
+        for s in got.get("sessions") or []:
+            if not isinstance(s, dict) or s.get("id") not in seen:
+                merged["sessions"].append(s)
+                seen.add(s.get("id") if isinstance(s, dict) else "")
+        merged["truncated"] += [
+            t for t in got.get("truncated") or [] if t not in merged["truncated"]
+        ]
+        cursor = got.get("next_cursor")
+        if cursor:
+            query = f"&cursor={quote(str(cursor), safe='')}"
+        elif got.get("has_more"):
+            query = f"&offset={len(merged['sessions'])}"
+        else:
+            return merged
+        if query in tried:
+            raise Fail(
+                f"GET /v1/usage/telemetry: page {query[1:]} came back twice: the pagination does not advance"
+            )
+        tried.add(query)
+    raise Fail(f"GET /v1/usage/telemetry: still more pages after {MAX_PAGES}: narrow --days")
+
+
 def fetch_telemetry(client: Omnigent, since: int, until: int, max_sessions: int) -> dict:
-    """``GET /v1/usage/telemetry`` for the window, as the report's rows. No row is computed here."""
-    got = client.call(
-        "GET",
-        f"/v1/usage/telemetry?since={since}&until={until}&max_sessions={max_sessions}",
-        timeout=USAGE_SECONDS,
-    )
-    if not isinstance(got, dict):
-        raise Fail("the telemetry response is not a JSON object")
+    """``GET /v1/usage/telemetry`` for the window (every page, telemetry_pages), as the report's rows. No row is computed here."""
+    got = telemetry_pages(client, since, until, max_sessions)
     sessions = got.get("sessions") or []
     for s in sessions:
         s["usage"] = s.get("usage") or {}
@@ -951,6 +990,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.html:
         Path(args.html).write_text(page(r))
     print(json.dumps(r, indent=2) if args.json else text(r), end="" if not args.json else "\n")
+    failed = {k: why for k, why in left_out.items() if k in API_SECTIONS or k.endswith("(API)")}
+    if (
+        failed
+    ):  # loud: a report with a section missing is not a clean run (422, timeout, a dead server)
+        print("ERROR: the report is incomplete, a source failed:", file=sys.stderr)
+        for why in dict.fromkeys(failed.values()):
+            print(f"  {why}", file=sys.stderr)
+        return 1
     return 0
 
 
