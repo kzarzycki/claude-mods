@@ -111,7 +111,7 @@ detached run's wrapper tells the session that started it (e.g. ``LOOP_NOTIFY="py
 <this script> relay --from gate <session>"``) and that session can end its turn instead of waiting. ``run`` and ``wait`` fail, naming
 the paths, when a host child reports with a tracked change in its workspace that ``run`` did not see
 at the start (a standalone ``wait``: any). ``status`` prints one line per session:
-its state, queued inputs and last assistant message (``(none)`` before its first).
+its state and queued inputs, then the time of its latest item and its last assistant message (``(none)`` before its first).
 ``report`` prints a file through the session's file API, from any host: an absolute ``<path>`` is
 read on the session's host, a relative one in its workspace.
 A directory prints its entries one per line; exit 4 for a missing file, 1 for any other failure.
@@ -195,7 +195,7 @@ file (a proof log, the previous report) beside its report there before its brief
 saying it left the far worktree's tracked changes unchecked, since the file API runs no git.
 ``start`` waits for room on the host the new session's load lands on: ``--host``'s, else this one,
 for a cloud start too, whose bridge runs there; another host is read through a live session on it. ``AGENT`` is a registered
-agent's name or id; a name several agents hold starts the newest when their records and configs match
+agent's name or id; a name several agents hold starts the newest when their records, configs and permission modes match
 apart from identity and bookkeeping (copies of one spec), else fails, listing their ids. A ``GET`` is retried on a timeout or reset; a ``POST`` never is. ``start`` refuses a
 brief with an empty backtick span (a name an unquoted heredoc ran). Every brief or message argument is a
 file or the text itself: one naming no file is the text when it holds whitespace, else exit 2;
@@ -213,6 +213,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import math
 import os
@@ -226,8 +227,10 @@ import socket
 import ssl
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import zlib
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -240,15 +243,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import tomllib
 
-# A role file is a `<role>.md` at the top of an installed skill folder whose frontmatter says `role: <role>`. Its
-# keys are all this backend knows of a role, so it names no skill that ships one:
+# A role file is a `<role>.md` at the top of an installed skill folder (or under its `roles/` folder) whose frontmatter
+# says `role: <role>`. Its keys are all this backend knows of a role, so it names no skill that ships one:
 #   phase       the `omni.phase` label of its sessions
-#   tools       the built-in tools the role calls. A lean role's (``LEAN_ROLES``) Claude session gets only these, with no
+#   tools       the built-in tools the role calls. A lean role's (``lean``) Claude session gets only these, with no
 #               user MCP servers, whose schemas and listings it would otherwise re-read every turn; Omnigent's own and
 #               plugins' servers stay. The loop config's `agents.<role>.tools` names more, or `full`. Any other role keeps
 #               every tool and server
-#   one-per-pr  one session of it runs per PR (#1806)
-#   reviews     it reviews a PR: `--pr` names that PR, not a report channel
+#   lean        a PR's throwaway child role: its Claude sessions launch lean (with ``tools``), and a merge or a taken
+#               result may finish them
+#   leads       a lead role: targeted by ``broadcast --leads``, checked for off-request warnings and STILL WORKING
+#   manager     a standing manager role: kept by ``sweep``, and allowed to start an agy session on an orchestration host
+#   one-per-pr  one session of it runs per PR (#1806), and a newer one on the same PR replaces an idle kept one
+#   reviews     it reviews a PR: `--pr` names that PR, not a report channel; stopped sessions release their workspace
 #   label-only  a `--role` name that only labels the session; the brief carries nothing of the file
 FRONTMATTER = re.compile(r"\A---\n(.*?)^---\n", re.DOTALL | re.MULTILINE)
 
@@ -294,9 +301,10 @@ def role_files() -> dict[str, Path]:
     """Each installed role's file by its name, the nearest one winning."""
     found: dict[str, Path] = {}
     for root in skill_roots():
-        for path in sorted(root.glob("*/*.md")):
-            if path.stem not in found and frontmatter(path).get("role") == path.stem:
-                found[path.stem] = path
+        for pattern in ("*/*.md", "*/roles/*.md"):
+            for path in sorted(root.glob(pattern)):
+                if path.stem not in found and frontmatter(path).get("role") == path.stem:
+                    found[path.stem] = path
     return found
 
 
@@ -322,14 +330,10 @@ def roles_with(key: str) -> tuple[str, ...]:
     return tuple(name for name, path in role_files().items() if declares(frontmatter(path), key))
 
 
-# the roles whose sessions are a PR's throwaway children: their Claude sessions launch lean, and a merge or a taken
-# result may finish them. A `tools` key alone makes no role one of them (a lead declares it and keeps everything)
-LEAN_ROLES = ("worker", "verifier")
-
-
 def lean(role: str | None) -> bool:
-    """Whether ``--role`` launches lean: a lean role whose frontmatter names its ``tools``."""
-    return bool(role) and Path(str(role)).stem in LEAN_ROLES and "tools" in role_fields(role)
+    """Whether ``--role`` launches lean: a role declaring ``lean`` whose frontmatter names its ``tools``."""
+    fields = role_fields(role)
+    return declares(fields, "lean") and "tools" in fields
 
 
 def loop_skill() -> str:
@@ -421,6 +425,7 @@ TRANSIENT = (
     ssl.SSLEOFError,
     socket.gaierror,  # name resolution on an overloaded host
 )
+NO_ROUTE = (404, 405)  # a server whose release lacks the route
 TRANSIENT_HTTP = (502, 503, 504)  # a proxy or server that cannot serve right now
 # A 503 revive waits these out: a cold-starting runner answers it until its session is initialized (#5052)
 REVIVE_BACKOFF = (15.0, 30.0)
@@ -1899,6 +1904,11 @@ MIN_AVAILABLE_MB = float(os.environ.get("OMNIGENT_MIN_AVAILABLE_MB") or 1536)
 # operator's word on every host.
 CLOUD_MIN_AVAILABLE_MB = float(os.environ.get("OMNIGENT_CLOUD_MIN_AVAILABLE_MB") or 250)
 CLOUD_MIN_SET = bool(os.environ.get("OMNIGENT_CLOUD_MIN_AVAILABLE_MB"))
+# Joining an already-running shared runner (``shared_worker: true``) adds only ~25 MB instead of a
+# dedicated bridge and runner (~150 MB), so admit it on a lower floor (#5423).
+SHARED_CLOUD_MIN_AVAILABLE_MB = float(
+    os.environ.get("OMNIGENT_SHARED_CLOUD_MIN_AVAILABLE_MB") or 100
+)
 # start waits this long for room, then fails; a queue runner sets it longer
 CAPACITY_WAIT_SECONDS = float(os.environ.get("OMNIGENT_CAPACITY_WAIT_SECONDS") or 600)
 # A running session whose newest history item is older than this is stuck. A long foreground
@@ -1943,7 +1953,7 @@ The owner authorized this task; do it now, without asking for a go-ahead. This f
 {role}A long run follows @LOOP@'s verifier.md, A long or locked run is detached, whatever your role.
 Write your final report to {report}, once, when done: keep any progress notes in another file, since the report path is read as your answer.
 A message that adds no task (a relay, a notice, a correction) is answered in the turn's ending line only: the report changes only through work on the task, and an acknowledgement never replaces an earlier report's results.
-Never address the owner. If you need a decision the brief, the spec and the repo do not settle, write the question to {report}.question, reply with only that path, and stop: the answer comes as your next message.
+Never address the owner, and never call `sys_ask_user_question` or any interactive question tool (owner cards belong strictly to leads, PMs, and coordinators). If you need a decision the brief, the spec and the repo do not settle, write the question to {report}.question, reply with only that path, and stop: the answer comes as your next message.
 When done, reply with only the report path.
 
 """.replace("@LOOP@", LOOP)
@@ -1960,7 +1970,7 @@ A message that adds no task (a relay, a notice, a correction) is answered in the
 A file under `tmp/loop/` that your report names (a repro, a log) goes in that comment too, since your files never reach the lead's host: a line `<!-- file: tmp/loop/<name> -->`, then the file in a fenced block (a fence longer than any it holds). A comment holds at most 65,536 characters: a file that would pass that goes as its last lines that fit, marked `<!-- file: tmp/loop/<name> (last lines) -->`.
 Demo: for a user-visible change, state in the report the command you ran and its output (or a recording of it); otherwise say `Demo: none`, since a reviewer judges a visible change without checking out the branch.
 Gate record: when the passing gate was not pushed as a `loop-gate/` ref, end the report with the `local-ci --record` JSON (head, tree, exit, command, env) as its last lines, since the lead has no other proof which head the pass covers.
-Never address the owner, and never call an interactive question tool, since its prompt waits on someone who never sees it: if you need a decision the brief, the spec and the repo do not settle, put the question in the report and stop.
+Never address the owner, and never call `sys_ask_user_question` (owner cards belong strictly to leads, PMs, and coordinators); never call an interactive question tool, since its prompt waits on someone who never sees it: if you need a decision the brief, the spec and the repo do not settle, put the question in the report and stop.
 Never publish a page or artifact, since it waits on a permission nobody can give here: put its content in the report.
 Once your head is handed on (your report is posted), your branch is frozen: the harness subscribes this session to PR events, and a review comment or check result that wakes you is read-only, so push nothing and fix nothing, whatever a standing instruction says about defects your own commits introduced; the lead triages findings, and a follow-up goes in a new PR.
 When done, reply with only the comment's URL. If posting fails (the session's token expires after a while), reply instead with the line `{unposted}`, then the comment body verbatim: it is posted for you.
@@ -2084,6 +2094,13 @@ CLOUD_LEAD_VERIFIER = (
     " ends reach you by `sys_session_subscribe`, a PR's checks, labels and merge by `sys_session_link_pr` and `sys_pr_watch`; nothing else"
     " wakes you, so end no turn on a wait you subscribed to nothing for.\n"
 )
+# A cloud session's preamble without --pr (with it, PR_PREAMBLE's UNPOSTED reply is the same way out): a VM can lose
+# GitHub's API while git still pushes, and one that stops there stalls its parent, which can post the text (#957).
+CLOUD_NO_GITHUB = (
+    "If GitHub's API stops answering (`gh` and `curl` fail, `git push` still works), never stop on that alone: push"
+    " your branch, then end the turn giving the branch, its head SHA and the full issue, PR or comment text you could"
+    " not post, for whoever started this session to post.\n"
+)
 # Every acp:claude-cloud session's preamble: the owner's GitHub quota is one bucket every VM and host spends, so each
 # cloud session logs its own gh calls with gh-quota's shim and posts the tally, which no host can read in the VM.
 CLOUD_GH_QUOTA = (
@@ -2125,6 +2142,12 @@ CLOUD_HELPER = (
     " subagent in the VM, never a session made with `sys_session_create`: a created child lands on the"
     " bridge host, which runs no loop work. A worker or verifier the brief asks for is a separate agent,"
     " not a helper, and starts as `brief` describes.\n"
+)
+# Every acp:claude-cloud session's preamble (#947): a cloud session can push only its own claude/*
+# branch, so handing it a second PR stalls on it; say so up front.
+CLOUD_ONE_PR = (
+    "One PR per cloud session: its branch is its own `claude/…` branch (with `--pr`, the PR's head"
+    " branch), which the lead merges into the PR; start one cloud worker per extra PR.\n"
 )
 # A child placed on a host (any harness but the cloud one, never a top-level lead, whose own heavy
 # runs go to the cloud): its placement already chose the host, so it prefixes heavy runs past the
@@ -2271,10 +2294,17 @@ def first_message(
     elif not top_level:
         preamble = preamble.removesuffix("\n") + HOST_RUN_NOTE + "\n"
     role_inline = cloud if inline_role is None else inline_role
+    pin = ""
+    if not cloud and not top_level and not pr and role and Path(role).stem == "verifier":
+        pin = (
+            f"Report path: {report} — write your final report to this exact path,"
+            " never to `<workspace>/tmp/loop/` unless that is this path.\n\n"
+        )
     return (
         preamble.format(
             report=report, pr=pr, unposted=UNPOSTED, role=role_line(role, role_inline, cloud)
         )
+        + pin
         + brief
     )
 
@@ -2375,8 +2405,8 @@ def cloud_preamble(
     preamble: str, pr: int | None, brief: str = "", lead: bool = False, one_command: bool = False
 ) -> str:
     """``preamble`` for an ``acp:claude-cloud`` session: its detach sentence replaced by
-    ``CLOUD_RUN_LINE``, ``CLOUD_NOTE``, ``CLOUD_HELPER``, ``CLOUD_BRANCHES``, ``CLOUD_NO_PUSH``, ``CLOUD_GH_QUOTA`` and
-    ``pack_line(brief)`` (with ``CLOUD_LEAD_VERIFIER`` before ``CLOUD_NO_PUSH`` for a ``lead``) before its closing blank line, and without ``pr`` each report-file line in its ``CLOUD_REPLIES`` form."""
+    ``CLOUD_RUN_LINE``, ``CLOUD_NOTE``, ``CLOUD_HELPER``, ``CLOUD_ONE_PR``, ``CLOUD_BRANCHES``, ``CLOUD_NO_PUSH``, ``CLOUD_GH_QUOTA`` and
+    ``pack_line(brief)`` (with ``CLOUD_LEAD_VERIFIER`` before ``CLOUD_NO_PUSH`` for a ``lead``) before its closing blank line, and without ``pr`` ``CLOUD_NO_GITHUB`` and each report-file line in its ``CLOUD_REPLIES`` form."""
     if not pr:
         for old, new in CLOUD_REPLIES.items():
             preamble = preamble.replace(old, new)
@@ -2384,7 +2414,9 @@ def cloud_preamble(
     return (
         preamble.removesuffix("\n")
         + CLOUD_NOTE
+        + ("" if pr else CLOUD_NO_GITHUB)
         + CLOUD_HELPER
+        + CLOUD_ONE_PR
         + CLOUD_BRANCHES
         + (CLOUD_LEAD_VERIFIER if lead else "")
         + CLOUD_NO_PUSH
@@ -2789,10 +2821,11 @@ class Omnigent:
         *,
         owner: bool = False,
         timeout: float | None = None,
-    ) -> dict:
+        raw: bool = False,
+    ) -> Any:
         """One request, each attempt allowed ``timeout`` seconds (``HTTP_SECONDS``); a ``GET`` is retried on a ``TRANSIENT`` error or a ``TRANSIENT_HTTP``
         status. A ``POST`` never is: it may have taken effect. A write to an ``APPROVAL_GATED``
-        path is refused unless the owner makes it (``owner=True``)."""
+        path is refused unless the owner makes it (``owner=True``). ``raw`` returns the body's bytes, not its JSON."""
         if method != "GET" and not owner and APPROVAL_GATED.match(path):
             raise Fail(
                 f"{method} {path}: an approval-gated write is the owner's to make (owner=True);"
@@ -2813,7 +2846,7 @@ class Omnigent:
             )
             try:
                 with urlopen(req, timeout=HTTP_SECONDS if timeout is None else timeout) as resp:
-                    return json.load(resp)
+                    return resp.read() if raw else json.load(resp)
             except HTTPError as e:
                 if e.code == 401 and not refreshed:
                     self._token, refreshed = "", True  # expired mid-run: refresh once
@@ -2848,6 +2881,43 @@ class Omnigent:
 
     def agent_id(self, name: str) -> str:
         return str(self.record(name)["id"])
+
+    def permission_mode_of(self, agent_id: str) -> str | None:
+        """The ``executor.config.permission_mode`` agent ``agent_id``'s downloaded spec declares (the outermost
+        ``config.yaml`` in ``GET /v1/agents/{id}/download``'s archive, since a sub-agent may carry its own), ``""`` when
+        it declares none, or None when the server has no such route (``NO_ROUTE``): neither the record nor ``/config``
+        carries the mode, and the server refuses a ``--permission-mode`` the spec declares no default for."""
+        try:
+            blob = self.call("GET", f"/v1/agents/{quote(agent_id, safe='')}/download", raw=True)
+        except Fail as e:
+            if e.status in NO_ROUTE:
+                return None
+            raise
+        where = f"agent {agent_id}'s downloaded spec"
+        try:
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+                configs = [
+                    m
+                    for m in tar.getmembers()
+                    if m.isfile() and posixpath.basename(m.name) == "config.yaml"
+                ]
+                if not configs:
+                    return ""
+                outermost = min(configs, key=lambda m: posixpath.normpath(m.name).count("/"))
+                text = (
+                    (tar.extractfile(outermost) or io.BytesIO()).read().decode("utf-8", "replace")
+                )
+        except (tarfile.TarError, EOFError, OSError, zlib.error) as e:
+            raise Fail(
+                f"agent {agent_id}: unreadable spec download ({type(e).__name__}: {e})"
+            ) from e
+        try:
+            node = LOOP_CONFIG.parse(text, f"{where}, {outermost.name}")
+        except LOOP_CONFIG.ConfigError as e:
+            raise Fail(str(e)) from e
+        for key in ("executor", "config", "permission_mode"):
+            node = node.get(key) if isinstance(node, dict) else None
+        return "" if node is None else str(node)
 
     def harness(self, name: str) -> str:
         return str(self.record(name).get("harness") or "")
@@ -2894,12 +2964,13 @@ class Omnigent:
         caller's own (``scope=user``, which ``GET /v1/agents`` leaves out), every page of each.
         An alias names the server's native agent, though the UI registers user copies of it.
         Each upload of one spec registers another agent under
-        its name, and an agent record has no host, so copies whose record and config
-        (``GET /v1/agents/{id}/config``) match apart from identity and bookkeeping (``IDENTITY``)
+        its name, and an agent record has no host, so copies whose record, config
+        (``GET /v1/agents/{id}/config``) and spec's permission mode match apart from identity and bookkeeping (``IDENTITY``)
         can't be told
         apart: the name resolves to the highest ``version``, then the newest by ``created_at``
         (a re-registered older definition has the later ``created_at`` but not the higher version). The record carries policies,
-        skills and terminals, the config instructions and model, so both are compared. Agents
+        skills and terminals, the config instructions and model, the spec the permission mode, so all three are
+        compared; a server with no download route has the first two compared, and stderr says so. Agents
         that differ are refused, listing their ids, rather than picked by order, and so is a
         server agent sharing its name with a user agent, since only a user agent has a config
         (the server's answers 404)."""
@@ -2935,15 +3006,29 @@ class Omnigent:
         if len(named) > 1 and on_server:
             raise Fail(f"agents {', '.join(named)} are all called {name}: give the agent's id")
         if len(named) > 1:
+            configs = {i: self.call("GET", f"/v1/agents/{i}/config") for i in named}
             specs = [
                 [
-                    {k: v for k, v in d.items() if k not in IDENTITY}
-                    for d in (a, self.call("GET", f"/v1/agents/{i}/config"))
+                    *({k: v for k, v in d.items() if k not in IDENTITY} for d in (a, configs[i])),
+                    self.permission_mode_of(i),
                 ]
                 for i, a in named.items()
             ]
-            if any(spec != specs[0] for spec in specs):
-                raise Fail(f"agents {', '.join(named)} are all called {name}: give the agent's id")
+            unread = any(spec[-1] is None for spec in specs)
+            differ = any(spec != specs[0] for spec in specs)
+            if differ or unread:
+                modes = ", ".join(
+                    f"{i} (version {a.get('version') or configs[i].get('version') or '?'},"
+                    f" permission mode {'unknown' if spec[-1] is None else spec[-1] or 'none'})"
+                    for (i, a), spec in zip(named.items(), specs)
+                )
+                if differ:
+                    raise Fail(f"agents {modes} are all called {name}: give the agent's id")
+                print(
+                    f"agents {modes} are all called {name} and this server serves no spec to"
+                    " compare permission modes: starting the newest; give an id to pick another",
+                    file=sys.stderr,
+                )
         return max(
             named.values(),
             key=lambda a: (a.get("version") or 0, a.get("created_at") or 0, str(a.get("id"))),
@@ -3394,7 +3479,7 @@ class Omnigent:
 
         def holds(s: dict) -> bool:
             role = (s.get("labels") or {}).get("omni.role")
-            return role != "verifier" or str(s.get("status")) in RUNNING
+            return role not in roles_with("reviews") or str(s.get("status")) in RUNNING
 
         return [s for s in live_sessions(self, host_id) if same(s.get("workspace")) and holds(s)]
 
@@ -4968,7 +5053,7 @@ def off_request(og: Omnigent, sid: str, text: str) -> str:
     if not ISSUE_REF.search(text):
         return ""  # names no issue: nothing to warn about, and no session read
     try:
-        if (og.info(sid).get("labels") or {}).get("omni.role") != "lead":
+        if not _is_lead(og.info(sid)):
             return ""
         brief = next((text_of(i) for i in og.first_items(sid, 5) if i.get("role") == "user"), "")
         repo = workspace_repo(og, sid)
@@ -5229,8 +5314,7 @@ def broadcast_targets(
         found = {
             str(s["id"]): s
             for s in page.get("data", [])
-            if float(s.get("updated_at") or 0) >= since
-            or (leads and (s.get("labels") or {}).get("omni.role") == "lead")
+            if float(s.get("updated_at") or 0) >= since or (leads and _is_lead(s))
         }
     for sid in include:
         if sid not in found:
@@ -5593,15 +5677,38 @@ def whole_mb(text: str) -> int:
     return value
 
 
-def min_available_mb(name: str, cloud: bool = False) -> float:
+def shared_runner_up(record: dict | None) -> bool:
+    """Whether a ``GET /v1/hosts`` ``record`` reports a shared runner a cloud start can join (#5423):
+    ``shared_runner_running`` decides when present as a bool; otherwise ``shared_worker is True``."""
+    if not isinstance(record, dict):
+        return False
+    running = record.get("shared_runner_running")
+    if isinstance(running, bool):
+        return running
+    return record.get("shared_worker") is True
+
+
+def min_available_mb(name: str, cloud: bool = False, record: dict | None = None) -> float:
     """The memory a start on host ``name`` needs free, the one place that decides it (``--needs-mb`` aside): a cloud
-    start's is ``OMNIGENT_CLOUD_MIN_AVAILABLE_MB`` when set, else its row's ``cloud_min_mb``, else
-    ``CLOUD_MIN_AVAILABLE_MB`` (#1671, #3413); a host start's is its row's
-    ``min_mb`` under its OMNIGENT_MIN_AVAILABLE_MB_<HOST> override, else ``MIN_AVAILABLE_MB``."""
-    if cloud:
-        row_mb = host_row(name).get("cloud_min_mb")
-        return CLOUD_MIN_AVAILABLE_MB if CLOUD_MIN_SET or row_mb is None else float(row_mb)
+    start's is ``OMNIGENT_CLOUD_MIN_AVAILABLE_MB`` when set, else ``OMNIGENT_CLOUD_MIN_AVAILABLE_MB_<HOST>``, else its
+    ``GET /v1/hosts`` ``record``'s ``cloud_min_mb``, else its row's ``cloud_min_mb``, else
+    ``SHARED_CLOUD_MIN_AVAILABLE_MB`` when ``shared_runner_up(record)``, else ``CLOUD_MIN_AVAILABLE_MB``
+    (#1671, #3413, #5423); a host start's is its row's ``min_mb`` under its ``OMNIGENT_MIN_AVAILABLE_MB_<HOST>``
+    override, else ``MIN_AVAILABLE_MB``."""
     key = re.sub(r"\W", "_", name.upper())
+    if cloud:
+        if CLOUD_MIN_SET:
+            return CLOUD_MIN_AVAILABLE_MB
+        env_mb = os.environ.get(f"OMNIGENT_CLOUD_MIN_AVAILABLE_MB_{key}")
+        if env_mb:
+            return float(env_mb)
+        rec_mb = (record or {}).get("cloud_min_mb")
+        if isinstance(rec_mb, (int, float)) and not isinstance(rec_mb, bool) and rec_mb >= 0:
+            return float(rec_mb)
+        row_mb = host_row(name).get("cloud_min_mb")
+        if row_mb is not None:
+            return float(row_mb)
+        return SHARED_CLOUD_MIN_AVAILABLE_MB if shared_runner_up(record) else CLOUD_MIN_AVAILABLE_MB
     min_mb = os.environ.get(f"OMNIGENT_MIN_AVAILABLE_MB_{key}") or host_row(name).get("min_mb")
     return MIN_AVAILABLE_MB if min_mb is None else float(min_mb)
 
@@ -5616,7 +5723,9 @@ def host_limits(
     max_load = (record or {}).get("max_load")
     if max_load is None:
         max_load = os.environ.get(f"OMNIGENT_MAX_LOAD_{key}") or row.get("max_load")
-    return min_available_mb(name, cloud), None if max_load is None else float(max_load)
+    return min_available_mb(name, cloud, record=record), None if max_load is None else float(
+        max_load
+    )
 
 
 def host_listing(og: Omnigent, host_id: str, folder: str, what: str) -> list[str]:
@@ -8900,7 +9009,63 @@ def wait(
         and (line := side_branch(info, pr, repo_of(info)))
     ):
         print(f"session {sid}: {line}", file=sys.stderr)
+    if pr:
+        report_text = (
+            report.read_text(encoding="utf-8", errors="replace") if report.is_file() else ""
+        )
+        reported_text = f"{said}\n{report_text}" if report_text else said
+        if mismatch := reported_head_mismatch(
+            reported_text, repo_of(info), pr, str(info.get("git_branch") or "")
+        ):
+            raise Fail(f"session {sid}: {mismatch}")
     return str(report)
+
+
+REPORTED_HEAD = re.compile(
+    r"(?im)^[\s*_#>-]*(?:DONE:|READY(?:\s+FOR\s+VERIFIER)?:)(?P<line>[^\n]*)"
+)
+COMMIT_SHA = re.compile(r"\b((?=[0-9a-f]*[0-9])[0-9a-f]{7,40})\b", re.IGNORECASE)
+
+
+def reported_head_mismatch(said: str, repo: str, pr: int, session_branch: str = "") -> str:
+    """When a ``DONE:`` or ``READY`` line in ``said`` names a commit SHA that isn't PR ``repo#pr``'s open head,
+    return a refusal naming the PR head and the branch holding the reported SHA (#947); else ``""``.
+    Lines naming ``merged`` are ignored, and an unreadable PR lookup returns ``""`` rather than failing a watch."""
+    candidates: list[str] = []
+    for m in REPORTED_HEAD.finditer(said or ""):
+        line = m.group("line")
+        if re.search(r"\bmerged\b", line, re.IGNORECASE):
+            continue
+        cleaned = re.sub(r"https?://\S+", "", line)
+        if matches := [sm.group(1).lower() for sm in COMMIT_SHA.finditer(cleaned)]:
+            candidates = matches
+            break
+    if not candidates:
+        return ""
+    try:
+        pull = json.loads(gh("api", f"repos/{repo}/pulls/{pr}"))
+        if str(pull.get("state") or "").lower() != "open":
+            return ""
+        head_ref, head_sha = str(pull["head"]["ref"]), str(pull["head"]["sha"]).lower()
+    except (Fail, ValueError, KeyError, TypeError):
+        return ""
+    if any(head_sha.startswith(sha) or sha.startswith(head_sha) for sha in candidates):
+        return ""
+    found_sha = candidates[-1]
+    branches: list[str] = []
+    try:
+        raw = json.loads(gh("api", f"repos/{repo}/commits/{found_sha}/branches-where-head"))
+        if isinstance(raw, list):
+            branches = [str(b["name"]) for b in raw if isinstance(b, dict) and b.get("name")]
+    except (Fail, ValueError, KeyError, TypeError):
+        pass
+    if not branches and session_branch and session_branch != head_ref:
+        branches = [session_branch]
+    held = f" (held by {', '.join(branches)})" if branches else ""
+    return (
+        f"reported head {found_sha[:12]}{held} is not PR {repo}#{pr}'s head"
+        f" {head_ref} at {head_sha[:12]}"
+    )
 
 
 def side_branch(info: dict, pr: int, repo: str) -> str:
@@ -10085,19 +10250,20 @@ def clear_closed_pr_events(repo: str, pr: int, workspace: object) -> None:
 
 
 def held_by(session: dict) -> str:
-    """The ``PR_LABEL`` that holds ``session`` until its PR closes: a worker's, never a verifier's, whose
+    """The ``PR_LABEL`` that holds ``session`` until its PR closes: never a reviewing role's, whose
     label only groups its spend by PR (#945) and which ends with its verdict."""
     labels = session.get("labels") or {}
-    return "" if labels.get("omni.role") == "verifier" else str(labels.get(PR_LABEL, ""))
+    return "" if labels.get("omni.role") in roles_with("reviews") else str(labels.get(PR_LABEL, ""))
 
 
 def replaced(og: Omnigent, sid: str, info: dict) -> bool:
-    """Whether ``sid``, a ``--pr`` worker, was replaced: live workers (``omni.role`` ``worker``, as ``sid`` is) made after
-    it hold every PR its ``PR_LABEL`` lists, which is how ``start --pr`` replaces one; a proof run on the PR is no
-    replacement. A session with no PR label, or whose lists can't be
-    read, is not known to be replaced."""
+    """Whether ``sid``, a ``--pr`` session of a non-reviewing ``one-per-pr`` role, was replaced: live sessions of the
+    same role made after it hold every PR its ``PR_LABEL`` lists, which is how ``start --pr`` replaces one; a proof run
+    on the PR is no replacement. A session with no PR label, or whose lists can't be read, is not known to be
+    replaced."""
     label, made = held_by(info), float(info.get("created_at") or 0)
-    if not label or not made or (info.get("labels") or {}).get("omni.role") != "worker":
+    role = (info.get("labels") or {}).get("omni.role")
+    if not label or not made or role not in roles_with("one-per-pr"):
         return False
     try:
         page = og.call("GET", "/v1/sessions?kind=any&limit=1000")
@@ -10108,7 +10274,7 @@ def replaced(og: Omnigent, sid: str, info: dict) -> bool:
         for s in page.get("data", [])
         if str(s.get("id")) != sid
         and not s.get("archived")
-        and (s.get("labels") or {}).get("omni.role") == "worker"
+        and (s.get("labels") or {}).get("omni.role") == role
         and float(s.get("created_at") or 0) > made
         for ref in label_refs(held_by(s))
     }
@@ -10168,7 +10334,7 @@ def earlier_verifier_session(
     found = [
         s
         for s in page.get("data", [])
-        if (labels := s.get("labels") or {}).get("omni.role") == "verifier"
+        if (labels := s.get("labels") or {}).get("omni.role") in roles_with("reviews")
         and label in label_refs(labels.get(PR_LABEL, ""))
         and labels.get(HEAD_LABEL) == head
         and str(s.get("status")) not in FAILED_STATUSES
@@ -10242,14 +10408,15 @@ def withdraw(og: Omnigent, sid: str, card: str = "") -> list[str]:
 def pr_workers(og: Omnigent, pr: int | None = None) -> list[str]:
     """The live sessions labelled with a PR (``PR_LABEL``), of PR number ``pr`` when given, that a merge may
     finish: never the caller (``own_id()``, the session that ran ``land``, which the detached reap inherits through
-    its environment) and never a session whose ``omni.role`` is outside the ``LEAN_ROLES`` (a lead, a manager),
+    its environment) and never a session whose ``omni.role`` is outside the ``lean`` roles (a lead, a manager),
     whatever its PR labels (#2794). A session with no role is a child and stays in."""
     page = og.call("GET", "/v1/sessions?kind=any&limit=1000")
     found = []
     caller = own_id()
+    lean_roles = roles_with("lean")
     for s in page.get("data", []):
         role = str((s.get("labels") or {}).get("omni.role") or "")
-        if str(s.get("id")) == caller or role not in ("", *LEAN_ROLES):
+        if str(s.get("id")) == caller or role not in ("", *lean_roles):
             continue
         labelled = pr_labels(held_by(s))
         named = getattr(pr, "repo", "")
@@ -10270,11 +10437,11 @@ KEEP_LABEL = "omni.keep"  # set by ``start --keep``: the session stays open once
 
 
 def cloud_child(og: Omnigent, info: dict) -> bool:
-    """Whether ``info`` is a cloud child whose VM ends with its result (#2052): an ``acp:claude-cloud`` worker or
-    verifier (``omni.role``), or a child session with no role (a ``claude-cloud-run`` gate). A lead, a manager (any
-    other role) and a top-level session with no role are none: they live past one result."""
+    """Whether ``info`` is a cloud child whose VM ends with its result (#2052): an ``acp:claude-cloud`` session of a
+    ``lean`` role (``omni.role``), or a child session with no role (a ``claude-cloud-run`` gate). Any other role and a
+    top-level session with no role are none: they live past one result."""
     role = str((info.get("labels") or {}).get("omni.role") or "")
-    if role not in ("", *LEAN_ROLES) or not (role or info.get("parent_session_id")):
+    if role not in ("", *roles_with("lean")) or not (role or info.get("parent_session_id")):
         return False
     return cloud_session(og, info)
 
@@ -10346,8 +10513,8 @@ def standing_claim(comments: list[dict]) -> str:
 
 
 def _is_lead(info: dict) -> bool:
-    """Whether a session is a lead: labelled ``omni.role=lead``."""
-    return (info.get("labels") or {}).get("omni.role") == "lead"
+    """Whether a session is a lead: its ``omni.role`` declares ``leads``."""
+    return (info.get("labels") or {}).get("omni.role") in roles_with("leads")
 
 
 def handed_over(repo: str, pr: int, sid: str) -> bool:
@@ -10604,10 +10771,6 @@ def finish_delivered(
 SWEEP_IDLE_SECONDS = (
     86400  # a session idle this long is swept: archived unless a keep rule holds it
 )
-MANAGER_ROLES = (
-    "cos",
-    "pm",
-)  # a standing manager (the chief of staff, a project's manager): told by the round, never swept
 
 
 def keep_list(path: Path | None) -> set[str]:
@@ -10726,7 +10889,7 @@ def sweep(
             continue
         if info.get("archived"):  # a parent's finish took it in this sweep
             continue
-        if (info.get("labels") or {}).get("omni.role") in MANAGER_ROLES:
+        if (info.get("labels") or {}).get("omni.role") in roles_with("manager"):
             lines.append(f"{name}: kept (a standing manager)")
             continue
         if why := hold_of(info):
@@ -10893,8 +11056,22 @@ def stuck_minutes(info: dict, items: list[dict]) -> int | None:
     return int(quiet // 60) if quiet > STUCK_SECONDS else None
 
 
+def latest_item(items: list[dict]) -> str:
+    """The line saying when the newest dated item of a history arrived, so an old last message beside a running turn
+    doesn't read as its state (#953); ``""`` when none has a date."""
+    dated = [float(i["created_at"]) for i in items if i.get("created_at")]
+    if not dated:
+        return ""
+    at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(max(dated)))
+    return f"\nlatest item: {at}"
+
+
 def observe(
-    og: Omnigent, sid: str, idle_since: dict[str, tuple], baseline: bool = False
+    og: Omnigent,
+    sid: str,
+    idle_since: dict[str, tuple],
+    baseline: bool = False,
+    seen_state: dict[str, Any] | None = None,
 ) -> tuple[tuple, str]:
     """A session's state as a comparable key (``running``, ``blocked``, ``failed`` or ``ended``,
     with what makes this occurrence distinct) and the line that reports it.
@@ -10906,12 +11083,15 @@ def observe(
     """
     info = og.info(sid)
     items = og.items(sid)
+    if seen_state is not None:
+        seen_state["info"] = info
+        seen_state["items"] = items
     status = "idle" if ended_on_monitor(info, items) else str(info.get("status"))
     last = last_message(items)
     head = f"{sid} {info.get('title') or ''}".rstrip()
     if queued := len(info.get("pending_inputs") or []):
         head += f" ({queued} queued input{'s' if queued > 1 else ''})"
-    tail = f"\nlast message: {last_said(items)}"
+    tail = f"{latest_item(items)}\nlast message: {last_said(items)}"
     lid = last.get("id") if last else None
     if info.get("archived"):
         return ("archived",), f"{head}: archived{tail}"
@@ -10967,7 +11147,8 @@ def watch(
         changes = []
         for sid in ids:
             # idle at the start, empty turn or not, is the baseline, not a turn ending later
-            key, line = observe(og, sid, idle_since, baseline=first)
+            state: dict[str, Any] = {}
+            key, line = observe(og, sid, idle_since, baseline=first, seen_state=state)
             before = seen.get(sid, None if first else ("running",))
             # ponytail: a native Claude session reads idle while quiet mid-turn, and its last
             # message then is one from the middle of the turn, so an end counts once it holds.
@@ -10987,9 +11168,21 @@ def watch(
                 and (before is not None or key[0] == "blocked")
             ):
                 changes.append(line)
+                if key[0] == "ended":
+                    info = state["info"]
+                    refs = pr_labels((info.get("labels") or {}).get(PR_LABEL, ""))
+                    if len(refs) == 1:
+                        repo_name, pr_num = refs[0]
+                        if mismatch := reported_head_mismatch(
+                            last_said(state["items"]),
+                            repo_name,
+                            pr_num,
+                            str(info.get("git_branch") or ""),
+                        ):
+                            raise Fail(f"session {sid}: {mismatch}")
                 if key[0] == "failed":  # a failure ``wait`` never saw cools its pool too
                     with contextlib.suppress(Fail):
-                        if cooled := record_session_cooldown(og.info(sid), og.items(sid)):
+                        if cooled := record_session_cooldown(state["info"], state["items"]):
                             print(cooled, file=sys.stderr)
         if changes:
             return changes
@@ -11190,11 +11383,8 @@ def record_collected(og: Omnigent, sid: str, report: Path, pr: int, far: bool) -
 
 
 def is_manager(role: str | None) -> bool:
-    """Whether a start is for a manager role: a role file whose stem is in `MANAGER_ROLES` or `manager`."""
-    if not role:
-        return False
-    stem = Path(str(role)).stem.lower()
-    return stem in MANAGER_ROLES or stem == "manager"
+    """Whether a start is for a manager role: its role file declares ``manager``."""
+    return declares(role_fields(role), "manager")
 
 
 def refuse_orchestration_host(
@@ -11730,7 +11920,8 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--author",
             choices=AGENTS,
-            help="model family that wrote the diff; a verifier of the same family needs --same-family",
+            help="model family that wrote the diff; a verifier of the same family needs --same-family; without --role"
+            " the child takes the verifier role",
         )
         p.add_argument(
             "--author-model",
@@ -12236,11 +12427,31 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="once it ends, run $LOOP_NOTIFY <outcome> (unset: nothing)",
     )
+
+    class OnePr(argparse.Action):
+        """Refuse a second --pr on one command (#947): argparse's default store drops the first silently."""
+
+        def __call__(
+            self,
+            parser: argparse.ArgumentParser,
+            namespace: argparse.Namespace,
+            values: Any,
+            option_string: str | None = None,
+        ) -> None:
+            first = getattr(namespace, self.dest, None)
+            if first is not None:
+                parser.error(
+                    f"one {option_string} per session: got {first} and {values};"
+                    " start one cloud worker per extra PR"
+                )
+            setattr(namespace, self.dest, values)
+
     for p in dict.fromkeys(sub.choices.values()):  # an alias names the same parser
         if p.prog.split()[-1] in ("run", "start", "send", "wait"):
             p.add_argument(
                 "--pr",
                 type=pr_ref,
+                action=OnePr,
                 help="a cloud worker's PR (N, or owner/repo#N from outside a checkout): it reports as a comment there, which wait writes to the report path",
             )
         if p.prog.split()[-1] in ("run", "send", "wait"):
@@ -12439,6 +12650,10 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             ok, line = capacity(cpu=not args.cloud)
             print(line)
             return 0 if ok else 1
+        if args.cmd in ("run", "start") and args.author and args.role is None:
+            # only a verifier has an author to name; without the role its report has no format the gate reads (#948)
+            args.role = resolve_role("verifier")
+            print(f"--author without --role: a verifier, role file {args.role}", file=sys.stderr)
         if args.cmd in ("run", "start", "brief") and args.role is not None:
             args.role = resolve_role(args.role)
             if not declares(role_fields(args.role), "label-only"):
@@ -12970,6 +13185,17 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
                 f"{report} is outside the child's workspace {workspace}; use tmp/loop/ in the worktree"
             )
         if args.cmd == "send":
+            # A cloud session pushes only its own branch, so handing it a second PR stalls (#947).
+            if args.pr and cloud_session(og, session):
+                held_prs = label_refs((session.get("labels") or {}).get(PR_LABEL, ""))
+                if held_prs:
+                    target_ref = f"{pr_repo(*pr_where(og, args.pr, workspace, host))}#{args.pr}"
+                    if other := [r for r in held_prs if r != target_ref]:
+                        raise Fail(
+                            f"--pr {target_ref}: cloud session {args.session} already owns"
+                            f" {', '.join(other)} (one PR per cloud session; start one cloud"
+                            " worker per extra PR)"
+                        )
             # A report older than the question the follow-up answers, else than the send, is the
             # turn before's. The question first: a rerun after the first send died must not take
             # the report that answer already produced as the old one.
@@ -13099,6 +13325,7 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
         # The aliases are native harnesses.
         if not remote and args.agent not in AGENTS and og.harness(args.agent) == CLOUD_HARNESS:
             refuse_unpinned(workspace, args.cloud_env)  # before the head moves
+            cloud_ref = args.cloud_ref
             if args.pr:
                 named = getattr(args.pr, "repo", "")
                 move_head(workspace, args.pr, named) if named else move_head(workspace, args.pr)
@@ -13106,8 +13333,15 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
                 named = getattr(args.pr, "repo", "")
                 tip = pr_head(args.pr, workspace, named) if named else pr_head(args.pr, workspace)
                 brief += expected_head_note(args.pr, tip)
+                if not cloud_ref and not launch_shaped(workspace):
+                    # move_head leaves a working-tree checkout alone; send the PR's branch directly (#947)
+                    cloud_ref = (
+                        pr_branch(args.pr, workspace, named)
+                        if named
+                        else pr_branch(args.pr, workspace)
+                    )
             # after the move: a --pr start's ref is the PR's branch
-            cloud_args = cloud_target(workspace, args.remote_url, args.cloud_ref, args.cloud_env)
+            cloud_args = cloud_target(workspace, args.remote_url, cloud_ref, args.cloud_env)
         elif (
             not remote
             and args.agent not in AGENTS

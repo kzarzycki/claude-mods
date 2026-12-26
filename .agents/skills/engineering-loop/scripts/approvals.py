@@ -15,10 +15,23 @@ import sys
 if __name__ != "__main__":
     raise ImportError(f"{__file__} only forwards to another skill's script: import that script")
 
-from _installed import installed
+from _installed import found, installed
 
 # `brief` and `release` decide nothing, so they left the gatekeeper for the loop's own script
 skill = "engineering-loop" if sys.argv[1:2] in (["brief"], ["release"]) else "gatekeeper"
+if skill == "gatekeeper" and (
+    sys.argv[1:2] == ["approve"] or sys.argv[1:3] == ["record", "approval"]
+):
+    import subprocess
+
+    guards_dir = found("guards")
+    guard = guards_dir / "approve_guard.py" if guards_dir is not None else None
+    if guard is not None and guard.is_file():
+        done = subprocess.run(
+            [sys.executable, str(guard), "--check-role", *sys.argv[1:]], check=False
+        )
+        if done.returncode:
+            sys.exit(done.returncode)
 target = installed(skill) / ("loop.py" if skill == "engineering-loop" else "gatekeeper.py")
 print(
     f"engineering-loop/scripts/approvals.py is deprecated: run the `{skill}` skill's scripts/{target.name}",

@@ -282,15 +282,35 @@ def base_only_passes(pull: dict[str, Any], number: int) -> set[int]:
     }
 
 
+def merged_after_satisfied(pull: dict[str, Any]) -> tuple[int, str] | None:
+    """When the newest pass is satisfied (with no blocker or major open) and every commit the PR adds since its commit is
+    a merge of the base branch, conflict resolutions included (#5116), return ``(pass_number, commit)``; else None."""
+    verdicts = gatekeeper.passes(pull)
+    if isinstance(verdicts, str) or not verdicts:
+        return None
+    last = max(n for _, n, _ in verdicts)
+    latest = [(commit, lines) for commit, n, lines in verdicts if n == last]
+    if not all(gatekeeper.held(lines) for _, lines in latest):
+        return None
+    since = latest[-1][0]
+    if since == pull["headRefOid"].lower():
+        return None
+    walked = gatekeeper.base_merges(pull, since)
+    if isinstance(walked, str) or not walked:
+        return None
+    return last, since
+
+
 def over_budget(pull: dict[str, Any], number: int, loop: str | None) -> str | None:
     """Why pass `number` may not start: past `workflow.max_passes` plus one scoped pass, the lead stops or redirects
     (narrow the change and file the rest as a follow-up issue, escalate for a go, or park or close the PR) instead of
     spending another pass. Passes the family policy cannot land (unlandable_passes) and passes on a commit the head
     no longer contains (a force-push, as Renovate does onto a reused PR, replaced the change they reviewed) are not
-    counted, nor are passes on a head that only takes the base in (base_only_passes), which still needs its verdict; the
+    counted, nor are passes on a head that only takes the base in (base_only_passes) or a re-check after a satisfied
+    pass when every added commit is a merge of the base (merged_after_satisfied), which still need their verdict; the
     numbering stays as it is."""
     budget = max_passes()
-    if number <= budget + 1:
+    if number <= budget + 1 or merged_after_satisfied(pull) is not None:
         return None
     every, kept = contained_passes(pull)
     free = base_only_passes(pull, number)
@@ -1803,6 +1823,12 @@ def brief(
             )
             + " and rerun its repros"
         )
+        if not angle and (merged := merged_after_satisfied(seen)):
+            done_pass, since = merged
+            lines.append(
+                f"- Merge re-check: every commit since pass {done_pass} ({since[:7]}) is a merge of"
+                f" {pull['baseRefName']}; scope this pass to the merge and its conflict resolution"
+            )
         # the findings themselves, since the previous report stays on the lead's host and a cloud verifier can't read it
         if prior := gatekeeper.previous_findings(seen, number - 1):
             repeats = repeat_counts(seen, number - 1)

@@ -22,6 +22,16 @@ At start every verb warns on stderr, once, when this script's checkout is behind
 fetch) and the script differs there: the count and `git pull`. The policy's `checks.pack_staleness: refuse` makes
 it a refusal (exit 1).
 
+`check build`, `check merge`, `land`, `auto-land`, every `record` kind and `affected-tests --record` first match the
+packs installed in the checkout with its `apm.lock.yaml` (#5281). Installed skills are usually git-ignored, so switching
+branches changes the lock and leaves the other branch's gatekeeper in place. Each skill file the lock lists for the
+pack's packages must be there with the hash the lock records; else the verb exits 1, naming the files and `apm install`
+(or the repo's agent sync), with nothing judged or recorded. So does a lock that can't be read, one that records no
+hashes, and a git-ignored gatekeeper under `.agents`, `.claude` or `.codex` that the lock doesn't name. Nothing is
+matched with no `apm.lock.yaml`, in the pack's own repo, or for a skills folder that holds none of the lock's files (a fresh
+worktree or a CI checkout that runs the gatekeeper from elsewhere). Hooks and other authors' packages aren't matched.
+A gatekeeper older than this check can't refuse, so the check holds only between branches that both pin one that has it.
+
 Run anywhere in the checkout: it reads `.gatekeeper.yml` from `origin/<base>` (the ref `land` builds its merge on), so a PR can't loosen its own gate. The checkout's copy is read only with no `origin` ref (one stderr line says so), with `GATEKEEPER_POLICY_FROM_WORKING_TREE` set, by `queue-config` and `timeouts`, by `local-ci` and `affected-tests` where `origin/<base>` has no `.gatekeeper.yml` yet (the PR that adds it, saying so once), and by `check setup`'s Mergify drift check, which reads it after its base-policy check; where the base's copy is read (`project()`), a differing copy in the working tree gets a stderr line and the base's is used. The policy is the whole file, pure YAML (policy.md); ".gatekeeper.yml's"
 setting below means the policy's. The project's `mise run loop:approvals
 <point> [pr]` task runs `check`, and its `loop:land <pr>` task, where it has one, runs `land`; the loop and CI call

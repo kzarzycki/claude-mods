@@ -29,9 +29,9 @@ none: the host `--host` names, else this one. A `claude-cloud` start is judged t
 alone (no `max_sessions` cap, and it isn't counted toward one), since its bridge is all that runs on the host and its work runs
 in the VM: its line reads `cloud start, cpu not judged, …`, and on another host only
 `/proc/meminfo` is read. A start is admitted when the memory it needs is free on that host: 250 MB for a cloud start (the bridge adds about
-150 MB), 1536 MB for a local agent, and the line reads `needs 250 MB, 7900 MB available`. `--needs-mb N` on `start`, `run` and
-`claude-cloud-run` replaces the need for a task that knows better. `OMNIGENT_CLOUD_MIN_AVAILABLE_MB` or a host row's `cloud_min_mb`
-overrides a cloud start's need, `OMNIGENT_MIN_AVAILABLE_MB[_<HOST>]` or `min_mb` a local one's. On macOS, memory pressure warn refuses
+150 MB; 100 MB when joining an already-running shared runner reported by `GET /v1/hosts`, `OMNIGENT_SHARED_CLOUD_MIN_AVAILABLE_MB`), 1536 MB for a local agent, and the line reads `needs 250 MB, 7900 MB available`. `--needs-mb N` on `start`, `run` and
+`claude-cloud-run` replaces the need for a task that knows better. `OMNIGENT_CLOUD_MIN_AVAILABLE_MB`, `OMNIGENT_CLOUD_MIN_AVAILABLE_MB_<HOST>`, a `GET /v1/hosts` record's `cloud_min_mb`, or a host row's `cloud_min_mb`
+overrides a cloud start's need (in that order), `OMNIGENT_MIN_AVAILABLE_MB[_<HOST>]` or `min_mb` a local one's. On macOS, memory pressure warn refuses
 a start that needs more than 512 MB, critical refuses every start. `capacity --cloud` judges a cloud start. They print `<host> over capacity, waiting: …` and fail after
 `OMNIGENT_CAPACITY_WAIT_SECONDS` (default 600), since sessions on an overloaded host time out and
 fail; a queue that would rather wait sets it longer. A host that had to wait has room only on two readings in a row,

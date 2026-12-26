@@ -885,6 +885,8 @@ GATEKEEPER_MOVED: dict[str, str] = {
 }
 
 
+# a `min_pack` value, as gatekeeper.py's RELEASE reads it; a test holds the two to the same pattern (#5246)
+RELEASE = re.compile(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?")
 # policy-file flags the gatekeeper refuses when present but empty (`auto_land:`, `auto_land: ~`)
 GATEKEEPER_NOT_EMPTY = {"land": ("auto_land",)}
 
@@ -908,6 +910,11 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
             errors += [f"{where}: {key}: {GATEKEEPER_MOVED[key]}"] if strict else []
         elif key == "branches":
             errors += _target_errors(value, where, strict)
+        elif key == "min_pack":  # no section: the oldest gatekeeper that may judge
+            if not RELEASE.fullmatch(str(value)):
+                errors.append(
+                    f"{where}: min_pack: must be a release such as `0.38.0`, not {value!r}"
+                )
         elif key == "tracker" and value == "local":  # tickets are files (the gatekeeper's ask.py)
             continue
         elif key not in GATEKEEPER_SCHEMA:

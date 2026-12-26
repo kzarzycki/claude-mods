@@ -781,6 +781,94 @@ def environments(run, found, idle_days, procs):
                 run.say(f'removed env {env}: freed {(free() - before) / GB:.2f} GB')
 
 
+BUILD_IDLE_DAYS = 3  # regenerable build output untouched for longer than this in an idle checkout
+BUILD_OUTPUT = {
+    'build', 'dist', '.gradle', '.kotlin', '.cxx', '.next', '.turbo', 'target', 'DerivedData',
+    'coverage', '.build', 'test-results', 'playwright-report', 'snapshot_failures',
+    '.pytest_cache', '.mypy_cache', '.ruff_cache', '__pycache__',
+}
+
+
+def is_build_dir(path):
+    """Whether directory ``path`` matches a regenerable build or cache output rule."""
+    if path.name in BUILD_OUTPUT or path.parts[-2:] == ('static', 'web-ui'):
+        return True
+    return head(path / 'CACHEDIR.TAG', len(CACHE_TAG)) == CACHE_TAG
+
+
+def dir_last_change(path):
+    """Newest mtime of ``path`` and entries inside it (non-symlink), else 0."""
+    try:
+        newest = path.lstat().st_mtime
+    except OSError:
+        return 0
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if info.st_mtime > newest:
+                        newest = info.st_mtime
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+    return newest
+
+
+def stale_builds(run, found, procs, idle_days=BUILD_IDLE_DAYS):
+    """Remove stale ignored build output directories inside checkouts with no live process (#952)."""
+    cutoff = time.time() - idle_days * 86400
+    for root in found:
+        if not root.is_dir():  # its worktree was removed above
+            continue
+        status = git(root, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=normal')
+        if not status:
+            continue
+        candidates = []
+        for entry in status.split('\0'):
+            if not entry.startswith('!! ') or not entry.endswith('/'):
+                continue
+            path = root / entry[3:].rstrip('/')
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if is_build_dir(path):
+                candidates.append(path)
+            elif (
+                path.name == 'static'
+                and (web_ui := path / 'web-ui').is_dir()
+                and not web_ui.is_symlink()
+            ):
+                candidates.append(web_ui)
+        if not candidates:
+            continue
+        why = in_use(root, procs)
+        for path in candidates:
+            if why:
+                run.say(f'skip build {path}: {why}')
+                continue
+            newest = dir_last_change(path)
+            if newest > cutoff:
+                run.say(f'skip build {path}: changed {(time.time() - newest) / 86400:.0f} days ago')
+                continue
+            if run.dry:
+                run.say(f'would remove build {path}')
+                continue
+            before = free()
+            try:
+                shutil.rmtree(path)
+            except OSError as error:
+                run.failed = True
+                run.say(f'FAIL build {path}: {error}')
+                continue
+            run.say(f'removed build {path}: freed {(free() - before) / GB:.2f} GB')
+
+
 TEMP_IDLE_DAYS = 3  # a scratch directory nothing changed in for longer than this is a straggler
 TEST_IDLE_HOURS = 24  # ... and one a test run made (a known prefix below), after this many hours
 # what the account's own test runs and helpers leave under $TMPDIR (#3418); `tmp.` is a bare `mktemp -d` on macOS
@@ -1411,6 +1499,7 @@ def main():
             found = checkouts(args.dev.resolve())
             worktrees(run, found, args.dev.resolve(), procs, asks)
             environments(run, found, args.idle_days, procs)
+            stale_builds(run, found, procs)
         temp_dirs(run, procs)
     drifted = drift(run, procs)
     looping = supervisors(run)

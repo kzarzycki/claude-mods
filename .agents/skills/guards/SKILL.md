@@ -13,6 +13,7 @@ heavy-run, secret and approve guards) is the `guards-hooks` package's, which dep
 - `scripts/smart_read.py`: the smart reader (below), which the `mega_file_guard` hook names in its refusal.
 - `scripts/condense_output.py`: the output condenser (below).
 - `scripts/leak_guard.py`: the leak guard (below); `--hook` is the `guards-hooks` wrapper's mode.
+- `scripts/approve_guard.py`: refuses `approve` and `record approval` for `AGENT_ROLE=worker|verifier|land`; `--hook` is the `guards-hooks` wrapper's mode and `--check-role <args...>` checks CLI arguments directly for non-Claude harnesses (#5113).
 - `scripts/push_merge_guard.py` and `scripts/hold_guard.py`: the two push guards; `scripts/_guard_common.py` is the
   shell parser and repo discovery they share (stdlib only, Python 3.9+, so git's hook runs them with no `uv`).
 

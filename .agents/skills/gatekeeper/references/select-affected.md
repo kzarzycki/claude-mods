@@ -107,7 +107,7 @@ The command runs like `graph_command` and prints JSON with these keys and no oth
 
 ```json
 {
-  "commit": "4f2c9e1a7b0d",
+  "commit": "<commit sha>",
   "generated_at": "2026-01-31T03:00:00Z",
   "files": {"lib/money.x": ["tests/cart_test.x", "tests/invoice_test.x"]}
 }

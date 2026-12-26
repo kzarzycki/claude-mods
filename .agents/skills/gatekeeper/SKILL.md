@@ -30,7 +30,8 @@ Exit codes, for every verb: `0` allowed or done; `1` refused, with one line per 
 proof; `3` waiting (pending checks, a forge state not computed yet): run it again; `4`, from
 `check merge` only, a PR outside the loop under `land.require_trail: false` that no risk rule holds:
 the project's `loop:approvals` status maps it to success, since its author merges it their way,
-and `land` still refuses it (references/verbs-check.md, `required: false`). The
+and `land` still refuses it (references/verbs-check.md, `required: false`). A refusal that the installed packs are not
+the ones `apm.lock.yaml` pins means the checkout switched branches: run `apm install` there and try again (verbs.md). The
 script's docstring is the manual: every proof each verb checks and every record it writes.
 
 A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `check merge` alike, with a line naming the
@@ -129,8 +130,9 @@ How many checks a host runs at once is not the gatekeeper's: it runs each check 
 
 The policy is the project's `.gatekeeper.yml`, pure YAML at the repo root, and only the gatekeeper reads it
 (the agent runner's `loop_config.py check` validates it in pre-commit). It refuses, naming
-the key, a section or key it doesn't know and a value of the wrong type, so a mistyped
-setting is never read as a rule nobody wrote. [policy.md](policy.md) has every key, with an
+the key, a value of the wrong type, a misspelt key, a top-level section it doesn't know and an unknown key under
+`risk`, `land` or `checks`, so neither a typo nor a newer pack's rule is dropped unread: update the pack (policy.md, A
+policy newer than the gatekeeper; an unknown key elsewhere only warns). [policy.md](policy.md) has every key, with an
 example file, and `SCHEMA` in `gatekeeper.py` is the same list as code. Label names come
 from its `tracker:` section (references/policy-keys.md, `tracker`); the loop's operational settings are `.agents/loop.yml`'s
 (references/policy-land-needs.md, Operational settings).

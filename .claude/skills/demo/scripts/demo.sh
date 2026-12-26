@@ -123,7 +123,8 @@ if [ "$rest" = 1 ]; then
   fi
   cp "${files[@]}" "$work/"
   git -C "$work" add -A
-  git -C "$work" commit -q --allow-empty -m "demo for PR #$pr at ${head:0:7}"
+  # The orphan media-only branch has no .pre-commit-config.yaml; let repos with pre-commit hooks commit to it.
+  PRE_COMMIT_ALLOW_NO_CONFIG=1 git -C "$work" commit -q --allow-empty -m "demo for PR #$pr at ${head:0:7}"
   git -C "$work" push -q origin "HEAD:refs/heads/$branch"
   sha="$(git -C "$work" rev-parse HEAD)"
   slug="$(gh api "repos/{owner}/{repo}" --jq .full_name)"

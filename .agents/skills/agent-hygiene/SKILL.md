@@ -96,6 +96,11 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
   A kept worktree's log line names every path and reason that holds it.
 - **Environments:** `.venv` and `node_modules` beside their manifest, in a checkout under
   `~/dev` with no process in it and no change for 14 days (`--idle-days`).
+- **Stale build output:** ignored build and cache directories (`build`, `dist`, `target`,
+  `.build`, `DerivedData`, `.gradle`, `.kotlin`, `.cxx`, `.next`, `.turbo`, `coverage`,
+  `test-results`, `playwright-report`, `snapshot_failures`, `.pytest_cache`, `.mypy_cache`,
+  `.ruff_cache`, `__pycache__`, `static/web-ui`, or one holding `CACHEDIR.TAG`) in a checkout
+  under `~/dev` with no process in it and nothing inside changed for 3 days.
 - **Looping supervisors:** `omnigent-supervise-*` systemd user units that are not active, or
   restarted over 3 times and started within the last hour. `Restart=always` hides a unit that
   exits at once, so its manager sees only silence. They go to the chief of staff with each
