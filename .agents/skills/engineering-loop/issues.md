@@ -2,14 +2,14 @@
 
 The loop's issue conventions, the same in every project and on every tracker. How each
 is done on a tracker is its realization file, read in place: the `github-tracker` skill's github.md for
-GitHub, with the issue-batch protocol `to-tickets` and `wayfinder` publish through. The
+GitHub, with the issue-batch protocol a split manifest and `wayfinder` publish through. The
 project's `.gatekeeper.yml` names the tracker in `adapters.tracker` (`github` by default) and adds only its own facts in
-its `tracker:` section (the `gatekeeper` skill's policy.md, `tracker`: components, extra categories and labels,
+its `tracker:` section (the `gatekeeper` skill's policy-keys.md, `tracker`: components, extra categories and labels,
 renames, board columns); what must never be posted there is `.agents/loop.md`'s `## Never on GitHub`.
 
 On GitHub an issue is filed, edited and specced with `github-tracker`'s `scripts/issue.py` (github.md), which lints
 what it writes, and `uv run <gatekeeper>/scripts/gatekeeper.py lint-issue <n>` checks an issue against the rules here: the
-labels below, and a spec's canonical headings by its size (the `gatekeeper` skill's verbs.md, `lint-issue`). The
+labels below, and a spec's canonical headings by its size (the `gatekeeper` skill's verbs-lint-issue.md, `lint-issue`). The
 linter is the format's check, so fix what it reports rather than police the format by reading.
 
 ## States
@@ -20,7 +20,10 @@ that acts on the state it finds.
 
 - **No state label:** an intent that needs triage: the owner's loose idea, bug or
   feedback, an agent's first write for a request, or what a PR leaves unfixed.
-- **`needs-owner`:** waiting for the owner: a decision research can't settle (the
+- **An open ask, or `loop:hold`:** waiting for the owner. Live work that can't go on opens an ask with the
+  gatekeeper's `ask.py` (its references/ask.md); an issue nobody works on until the owner decides is parked with
+  `loop:hold`, the Owner backlog. `needs-owner` is the GitHub ask store's own label, which only `ask.py` and a recorded
+  approval change, never you, since a label with no ask outlives its need. Either waits for: a decision research can't settle (the
   questions are a comment), a step only they can take, or their approval of a spec or
   plan .gatekeeper.yml's policy does not cover.
 - **`approved:spec`:** ready: the spec is written into that same issue and approved
@@ -31,7 +34,7 @@ that acts on the state it finds.
 
 The `triage` skill's categories map as bug = `kind:bug` and enhancement = `kind:enhancement`,
 and its roles as needs-triage = no state label, needs-info =
-`needs-owner`, ready-for-agent = `approved:spec`, which only the owner adds (a spec the
+an open ask or `loop:hold`, ready-for-agent = `approved:spec`, which only the owner adds (a spec the
 policy covers needs no label, since the gate reads the policy): a `ready-for-agent` label that
 `to-spec` or `to-tickets` would set is not added, since a label without its approval would
 read as approved.
@@ -58,9 +61,9 @@ read as approved.
   are the approval and the label means nothing).
 - **Risk**, `risk:high` on an issue or PR: the rating, saying its consequences are high (money,
   data, security, another team's contract); what a high change needs at merge, by default the
-  owner's go, is .gatekeeper.yml's `levels` (references/approvals-and-merge.md, Policy keys and levels). A person sets it, or the lead at
+  owner's go, is .gatekeeper.yml's `risk.levels` (references/approvals-and-merge.md, Policy keys and levels). A person sets it, or the lead at
   triage, and `approvals.py` adds it to a PR when .gatekeeper.yml's `risk` rule matches
-  or a path `risk.critical_paths` names is touched. It names consequences, not urgency: how soon a
+  or a path the top `risk.levels` rule names is touched. It names consequences, not urgency: how soon a
   thing matters is the tracker's priority (its realization file says where it lives), which the
   gate never reads.
 - **Queue**, `loop:queued` on a PR: `land` added it when it put the PR in GitHub's merge queue, and
@@ -102,7 +105,7 @@ The assignee says whose issue it is; who is working on it shows in its board col
   closes too, naming that PR and its branch, since each build runs its own verifier, gate
   and queue.
 - When building starts and no one is assigned, the loop assigns the approver, and the PR
-  gets its issue's assignee (`check build` does both, github.md, Assignee).
+  gets its issue's assignee (`loop.py claim --pr` does both, github.md, Assignee).
 - Parked or dropped, the loop removes only an assignment it made; a claim the owner made
   stays.
 - Agents are never assignees, since the column, not the assignee, says which agent is on it.
@@ -129,7 +132,7 @@ under its epic.
 The test is whether closing the spec's issue without it would be dishonest.
 
 - **Within the issue's own acceptance:** the issue stays open, the PR says `Part of #n` and closes a new sub-issue of #n that holds the part done (`check build` refuses a PR with no `Closes`), and a comment on the issue names what remains (a comment, since an edit to the spec needs approving again).
-- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `needs-owner`, found outside the spec's diff): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Epics): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise it stands alone. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
+- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `loop:hold`, found outside the spec's diff): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Epics): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise it stands alone. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
 - **Its cause is in another repo** (a shared skill, a tool, a project template): two issues. In the repo that owns the cause, a generic one: problem, cause, fix and acceptance, the case described so it holds anywhere; when that repo is more public than this one, it names none of this project's names, products, customers, tickets or links. Here, one for this project's side: what happened, the plan (adopting the fix, a workaround meanwhile), and a link to the generic issue. Links point from the less public repo to the more public one, never back.
 
 ## Board
@@ -142,7 +145,7 @@ report it and carry on.
 | Column | The ticket is here when | Moved by |
 |---|---|---|
 | `Intent` | filed, no state label | whoever files it |
-| `Needs owner` | it has `needs-owner` | whoever parks it |
+| `Needs owner` | an open ask or `loop:hold` waits on it | whoever opens or parks it |
 | `Ready` | it has `approved:spec`, or .gatekeeper.yml's policy covers its spec | the spec step, or the owner approving |
 | `Build` | its draft PR is open | the lead |
 | `Verify` | the verifier has the PR | the lead |

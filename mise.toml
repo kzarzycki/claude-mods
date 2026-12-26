@@ -606,7 +606,8 @@ description = "Fails on a secret not in the baseline."
 # ponytail: the engineering pack's gatekeeper.py writes an OpenSSH key's armour line as text,
 # which reads as a private key, and an APM-managed file can't carry the pragma. This one line is
 # excluded until the pack marks it (kzarzycki/agent-skills#1502).
-run = '''scripts/files-or-repo --text --skip "^(apm\.lock\.yaml|\.copier-answers\.yml)$" detect-secrets-hook --exclude-lines '^ *\["-----BEGIN OPENSSH PRIV.TE KEY-----", \*lines, ' --'''
+# The second excluded line is the made-up commit sha in the pack's select-affected.md example.
+run = '''scripts/files-or-repo --text --skip "^(apm\.lock\.yaml|\.copier-answers\.yml)$" detect-secrets-hook --exclude-lines '^ *\["-----BEGIN OPENSSH PRIV.TE KEY-----", \*lines, ' --exclude-lines '^ *"commit": "4f2c9e[1]a7b0d",$' --'''
 
 [tasks."lint:commit-msg"]
 description = "Fails on a commit message that isn't a Conventional Commit; given none, checks the branch's commits since base."

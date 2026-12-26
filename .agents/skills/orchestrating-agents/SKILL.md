@@ -1,9 +1,43 @@
 ---
 name: orchestrating-agents
-description: Start, message, wait on, watch, list and close agent sessions through one backend (native subagents, Omnigent or herdr-link), with reports as files and questions as files. Use when starting a child agent such as a worker, verifier or lead, waiting on or collecting the agents you started, or choosing which backend runs them. Running or repairing an Omnigent install itself is operating-omnigent's.
+description: Start, message, wait on, watch, list and close agent sessions through one backend (native subagents, Omnigent or herdr-link), with reports as files and questions as files. Use when starting a child agent such as a worker, verifier or lead, waiting on or collecting the agents you started, or choosing which backend runs them. Operating or repairing a runner backend itself belongs to that backend's operations skill.
 ---
 
 # Orchestrating agents
+
+## Five runtime seams
+
+Every orchestration backend implements the same five runtime seams (with honest graceful
+degradation where a local runtime lacks an always-on server):
+
+1. **`spawn`** (start, message, list, close): create a child session with its role brief,
+   send follow-ups, enumerate live sessions, and close finished ones.
+2. **`await`**: deliver a child's completion, question, or failure back to whoever started
+   it (this covers both direct `wait` calls and the legacy child-observing `watch` verb in
+   existing backend docs).
+3. **`watch`**: wake the caller on external events outside any child session (PR checks
+   settling, queue evictions, merges, or timers) — distinct from child completion (`await`).
+4. **`place`**: match a step's required capabilities (OS, tool, cloud environment) against
+   available local, remote, or cloud hosts.
+5. **`session_url`** *(optional)*: expose a canonical URL for the running session via
+   `LOOP_SESSION_URL` (with `OMNIGENT_SESSION_URL` as the Omnigent-specific export) when
+   the runtime hosts durable sessions; local-only CLIs leave it unset.
+
+| Seam | Native Claude / T3code | Plain Herdr (CLI / managed sessions) | Omnigent (host & cloud) |
+|---|---|---|---|
+| `spawn` | Harness background subagents (same family) | Managed CLI sessions (Claude Code, Codex, etc.) | Host & cloud sessions across harnesses |
+| `await` | In-session subagent notification (ends if parent exits) | Live session peer/completion tracking while host runs | Server-side subscriptions, host and cloud alike: `subscribe: true` on `sys_session_create`, else `sys_session_subscribe` |
+| `watch` | Foreground wait or manual resume (closed local CLI cannot wake offline) | Foreground wait or user-triggered resume | Server-side `sys_pr_watch` (checks, labels such as `loop:dequeued`, reviews, merge, close) and `sys_reminder_set` timers |
+| `place` | Single local host (`~/.agents/loop.local.yml` `host:`) | Local host(s) managed by Herdr | Capability-matched placement across hosts (`GET /v1/hosts`; `required_capabilities` on `sys_session_create`) and cloud envs |
+| `session_url` | None — cannot satisfy a policy requiring a session URL | Optional (`LOOP_SESSION_URL` when hosted) | Canonical per-session URL (`OMNIGENT_SESSION_URL` / `LOOP_SESSION_URL`) |
+
+Both a conversational orchestrator (an agent lead) and an external deterministic workflow
+engine can drive these same five seams, sharing the same role briefs, enforcement checks,
+adapters, and durable forge state (claims, approvals, verdicts, and labels live on the
+forge, not in local supervisor files). An always-on server adapter upgrades `await` and
+`watch` without changing any caller's workflow or role briefs; a closed local CLI cannot
+receive background wakeups hours later, so it falls back cleanly to foreground waits or
+resuming on the next user turn.
 
 ## Backend
 
@@ -13,7 +47,9 @@ a pin in the project's instructions (under the engineering loop, loop.md's line
 the session you run in, read from its environment (`OMNIGENT=1` is omnigent,
 `HERDR_ENV=1` is herdr); else native. Then read that backend's file:
 [backends/native.md](backends/native.md), the `omnigent-agents` skill (in the `omnigent`
-package) or [backends/herdr-link.md](backends/herdr-link.md). Only that line names a backend: an
+package), or for Herdr with MCP link tools [backends/herdr-link.md](backends/herdr-link.md)
+(plain Herdr users running Claude Code or other CLIs drive sessions with Herdr's CLI
+directly under the same five seams above). Only that line names a backend: an
 instruction about which CLI or model to use is not one, and never turns a child into a
 separate process outside the backend, since nothing then lists, watches or closes it. This skill's
 `scripts/omnigent_agent.py`, the Omnigent driver's former path, runs the `omnigent-agents`
@@ -24,8 +60,7 @@ it, **wait** for its report, **watch** children nothing waits on, **list** them 
 **close** them; Omnigent's also **approves** a child's pending approval prompt
 (`approve`), on whatever authority the project's instructions give, and **broadcasts** one
 message to many sessions at once (`broadcast`); a short read-only check or setup step on another host runs over SSH through `ssh --why` (never what the rule *Host work* lists), which turns the host's SSH
-check into an owner card; a long-lived supervisor runs as a user
-service that restarts it and survives a reboot (`supervise --registry <file> --install --log <file>`). A `scripts/` path is relative to this skill's folder; run it with
+check into an owner card. A `scripts/` path is relative to this skill's folder; run it with
 `python3` (standard library only).
 
 ## Rules
@@ -52,7 +87,7 @@ service that restarts it and survives a reboot (`supervise --registry <file> --i
   --notify` with `LOOP_NOTIFY` set); or you wait on it in the same turn (`wait-for --log <log>
   --pid <pid file>`, called again on `still running`, or a cloud subagent's result). Never end a
   turn waiting on a bare pid, a log or, in a cloud session, a subagent, since nothing re-invokes
-  you when it ends; Omnigent's supervisor nudges a lead that does.
+  you when it ends.
 - **Whoever starts a child collects it.** Keep a wait or a watch on each child you start,
   read its report before you report yourself, and close it once its report is in; never
   end your own work while one is still out, since its report then reaches nobody.
@@ -63,11 +98,10 @@ service that restarts it and survives a reboot (`supervise --registry <file> --i
   and start a fresh child only once that resume fails, or where the backend keeps nothing to
   resume (a herdr-link peer gone from its list). A follow-up pass with a new brief (a fix round,
   a merge of the base) is a fresh child, since its brief changed, not a dead one.
-- **A taken result archives its session, at one point.** `run`, `wait`, the supervisor's relay of a
-  child's `DONE` report or failure, a followed lead's `DONE` once a lead waiting on it (`--after`) is told, and `reap` all
+- **A taken result archives its session, at one point.** `run`, `wait` and `reap` all
   finish a session through the script's `finish_delivered`, so none has its own rule. A session stays
   open when it is kept (`--keep`, a `--pr` worker whose PR is open, an open question card, a pending prompt, background work);
-  a lead that no lead waits on (one a followed lead started included) is archived by `reap <session>` from
+  a lead is archived by `reap <session>` from
   whoever started it, once it has its result; a named `reap` also finishes a session carrying `omni.keep`. An unarchive covers a follow-up.
   A run that ended failed, cancelled or errored counts as finished too; an `omnigent.keep` label holds
   nothing, since only an open card keeps a session; and archiving a parent finishes its children, bar one

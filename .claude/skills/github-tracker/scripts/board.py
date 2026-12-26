@@ -14,12 +14,14 @@ the `board` section of .gatekeeper.yml's `tracker:`'s settings block maps it to 
 (`Build = "In progress"`), several loop columns to one board column allowed. A name that is
 no loop column is taken as a board column. Adds the issue to the board when it is not there yet,
 then sets its Status. Ids are looked up by name on every call: GitHub changes option ids whenever a field is edited.
+A move to `Ready` is refused while the issue's spec is not approved, since agents and the owner may share an account, so
+a column proves nobody's approval; no move adds a label.
 Exit 1 with gh's reason or the valid columns; the labels, not the board, are an issue's state, so a failed move never
 blocks a ticket. Needs the `project` token scope (`gh auth refresh -s project`).
 
 `column` prints the loop's column: the later of the one its board column shows (the earliest loop column mapped to it) and the one its labels give (engineering-loop's issues.md, Board:
-`needs-owner` is `Needs owner`, `approved:spec` is `Ready`, neither is `Intent`), since the labels are the state and a
-board move may have failed. A board column no loop column maps to and the loop does not name is printed as is. `Sign-off` is a landed change
+`needs-owner` or `loop:hold` is `Needs owner`, `approved:spec` is `Ready`, neither is `Intent`), since the labels are the state and a
+board move may have failed. `Ready` on the board alone, with no approved spec, is not printed. A board column no loop column maps to and the loop does not name is printed as is. `Sign-off` is a landed change
 whose issue stays open for the owner's check in use (`Implements #n`), so it comes after `Verify` and before `Done`.
 
 `field` sets another single-select field of an issue's or PR's item the same way, by the field's and the option's
@@ -31,6 +33,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,12 +47,14 @@ from _installed import installed
 sys.path.insert(0, str(installed("gatekeeper")))
 # the label names and the docs' reading, defined once
 from approvals import (
+    HOLD,
     NEEDS_OWNER,
     POLICY,
     READY,
     Refused,
     one_repo,
     read,
+    spec_unapproved,
     toplevel,
     tracker_settings,
 )
@@ -174,13 +179,27 @@ def tracker_file() -> str | None:
 
 def labelled(labels: set[str]) -> str:
     """The column an issue's state labels give."""
-    return "Needs owner" if NEEDS_OWNER in labels else "Ready" if READY in labels else "Intent"
+    return (
+        "Needs owner" if labels & {NEEDS_OWNER, HOLD} else "Ready" if READY in labels else "Intent"
+    )
 
 
-def column_of(repo: dict[str, Any], mapped: dict[str, str] | None = None) -> str:
+def shows_ready(column: str, mapped: dict[str, str]) -> bool:
+    """Whether a move to `column`, a loop's or a board's name, sets the loop's `Ready`: a board column several loop
+    columns share reads as the earliest of them."""
+    if column in COLUMNS:
+        return column == "Ready"
+    return next((name for name in COLUMNS if mapped.get(name, name) == column), None) == "Ready"
+
+
+def column_of(
+    repo: dict[str, Any],
+    mapped: dict[str, str] | None = None,
+    unapproved: Callable[[], str | None] = lambda: None,
+) -> str:
     """The later of the loop column the issue's Status on the repo's board shows and the one its labels give. A board
     column several loop columns share shows the earliest of them; a Status no loop column maps to (`mapped`, mapping())
-    and the loop does not name wins."""
+    and the loop does not name wins. `Ready` that only the board shows counts unless `unapproved` says why not."""
     boards = repo["projectsV2"]["nodes"]
     status = next(
         (
@@ -195,7 +214,13 @@ def column_of(repo: dict[str, Any], mapped: dict[str, str] | None = None) -> str
     shown = [column for column in COLUMNS if mapped.get(column, column) == status]
     if status and not shown:
         return status
-    return max(shown[0] if shown else labels, labels, key=COLUMNS.index)
+    column = max(shown[0] if shown else labels, labels, key=COLUMNS.index)
+    return labels if column == "Ready" != labels and unapproved() else column
+
+
+def approved_or_refused(issue: int) -> None:
+    if why := spec_unapproved(issue):
+        raise Refused(why)
 
 
 def main(argv: list[str]) -> int:
@@ -210,18 +235,21 @@ def main(argv: list[str]) -> int:
             repo = _graphql(COLUMN, owner="{owner}", name="{repo}", issue=int(argv[1]))[
                 "repository"
             ]
+            column = column_of(repo, mapped, lambda: spec_unapproved(int(argv[1])))
         except Refused as exc:
             print(exc, file=sys.stderr)
             return 1
         except subprocess.CalledProcessError as exc:
             print(exc.stderr.strip(), file=sys.stderr)
             return 1
-        print(column_of(repo, mapped))
+        print(column)
         return 0
     if len(argv) == 4 and argv[0] == "field" and argv[1].isdigit():
         try:
+            if argv[2] == "Status" and shows_ready(argv[3], mapping(tracker_file())):
+                approved_or_refused(int(argv[1]))
             set_field(int(argv[1]), argv[2], argv[3])
-        except (ValueError, subprocess.CalledProcessError) as exc:
+        except (ValueError, Refused, subprocess.CalledProcessError) as exc:
             print(getattr(exc, "stderr", "").strip() or exc, file=sys.stderr)
             return 1
         return 0
@@ -229,7 +257,10 @@ def main(argv: list[str]) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     try:
-        move(int(argv[0]), mapping(tracker_file()).get(argv[1], argv[1]))
+        mapped = mapping(tracker_file())
+        if shows_ready(argv[1], mapped):
+            approved_or_refused(int(argv[0]))
+        move(int(argv[0]), mapped.get(argv[1], argv[1]))
     except (ValueError, Refused, subprocess.CalledProcessError) as exc:
         print(getattr(exc, "stderr", "").strip() or exc, file=sys.stderr)
         return 1

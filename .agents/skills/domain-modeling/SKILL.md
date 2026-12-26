@@ -9,7 +9,7 @@ Sharpen the project's domain language while you design, and write it down as it 
 
 ## Where it lives
 
-A single-context repo keeps `GLOSSARY.md` at the root and ADRs in `docs/adr/`. A root `GLOSSARY-MAP.md` means several contexts: it points to each context's own `GLOSSARY.md`, which has a `docs/adr/` beside it for that context's decisions, while the root `docs/adr/` holds system-wide ones. Work in the context the topic belongs to, and ask when that is unclear. Create a file or directory only when you have its first entry to write.
+A repo with a single [bounded context](https://martinfowler.com/bliki/BoundedContext.html), in the DDD sense, keeps `GLOSSARY.md` at the root and ADRs in `docs/adr/`. A root `GLOSSARY-MAP.md` means several contexts: it points to each context's own `GLOSSARY.md`, which has a `docs/adr/` beside it for that context's decisions, while the root `docs/adr/` holds system-wide ones. Work in the context the topic belongs to, and ask when that is unclear. Create a file or directory only when you have its first entry to write.
 
 ## During the session
 

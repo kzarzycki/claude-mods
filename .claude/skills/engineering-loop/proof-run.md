@@ -1,13 +1,13 @@
 # Proof run
 
 A brief the lead fills in and sends to a child placed as SKILL.md, Where work runs says
-(a cloud child by default: `run --pr <n>`, references/cloud-worker.md, Cloud worker) when a verifier asks for its runs because the host's heavy slot was not free, or its sandbox refused a run (verifier.md,
+(a cloud child by default: `run --pr <n>`, references/cloud-worker.md, Cloud worker) when a verifier asks for its runs because the host's queue was not free, or its sandbox refused a run (verifier.md,
 A run the sandbox refuses). The child returns the logs; the verifier reads them as its own. The undo
 and redo commands are the ones verifier.md, Mutation-check the new tests gives for its
 patches, copied from the verifier's question, since the template would drift from that
 paragraph if it named them itself. A verifier's question lists every run its pass needs, and the
 brief takes them all: one list, answered together on one machine that can make each (on a
-host, in one heavy-slot hold), not one brief per run.
+host, in one wait in the queue), not one brief per run.
 
 ```text
 Check out PR #<n> at <head> (`git fetch origin pull/<n>/head && git checkout --detach <head>`)

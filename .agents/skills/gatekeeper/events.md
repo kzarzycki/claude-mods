@@ -60,7 +60,7 @@ The intervals are the kinds' starting values: the code that writes a kind may se
   Each poll reads the local ref, then origin's, and takes the later `at`.
 - `clear <branch>`: removes the branch's refs of every kind here and on origin. `land` runs it in a detached process
   120 s after a PR merges, so a `wait` polling slower than that, or started later, finds no ref and runs to its timeout
-  (exit 3). `omnigent_agent.py reap` runs it too for the head branch of each merged or closed PR whose worker it
+  (exit 3). The agent runner's `reap` runs it too for the head branch of each merged or closed PR whose worker it
   finishes, from that worker's checkout, so a PR closed unmerged leaves no ref behind.
 
 ## Degraded
@@ -86,8 +86,8 @@ exits 0, so an event reports a step and is never part of it. A native lead in th
 
 `emit` pushes `refs/loop/<kind>/<branch>` first and, where origin refuses it (a cloud session's proxy takes only
 branches), pushes the same commit as the branch `loop-event/<kind>/<branch>` (a probe from a cloud VM found the bare
-prefix pushes, as `claude/loop-event/` does). The `loop-refs.yml` workflow moves that branch to the `refs/loop/`
-name and deletes it within seconds (#2821), so a host's events and a cloud session's both end as refs. `read`, `wait` and
+prefix pushes, as `claude/loop-event/` does). The `loop-refs.yml` workflow (shipped in this skill; `check setup` warns when a repo lacks it) moves that branch to the `refs/loop/`
+name and deletes it on a 15-minute schedule (#2821, #3712), so a host's events and a cloud session's both end as refs. `read`, `wait` and
 `clear` take both prefixes, and `read` lists them in its one `ls-remote`: each maps to the same
 `refs/loop-remote/<kind>/<branch>` mirror, one event per kind and branch, the later `at` winning where both forms
 exist. The proxy refuses a branch delete too, so only a host's `clear` (run by `land` and `reap`) removes one that the workflow has not moved.

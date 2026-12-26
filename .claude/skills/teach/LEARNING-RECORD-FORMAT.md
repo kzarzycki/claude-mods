@@ -21,4 +21,4 @@ Write one when:
 - a misconception was corrected, which predicts stumbles on related topics;
 - the mission shifted; update `MISSION.md` too.
 
-Not for material that was merely covered, terms already in `GLOSSARY.md`, or a session log.
+Not for material that was merely covered, or a session log.

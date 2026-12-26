@@ -92,7 +92,7 @@ owner's own (an issue, a comment, a PR body, a reply) opens with the line `> ðŸ¤
 readers can tell the agent's words from the person's own; words the person dictated
 verbatim go after the block, outside it. On the owner's own repo every word is an agent's,
 so the line is dropped; `approvals.py` still skips it in old comments. The records
-`approvals.py` posts (`Approved:`, `Assigned:`, `Local check passed`, the verifier's review)
+`approvals.py` and `loop.py` post (`Approved:`, `Assigned:`, `Local check passed`, the verifier's review)
 keep their format, since their first lines already say who wrote them and the gate parses
 them. A `## Spec` or `## Plan` comment may open with the marker: `approvals.py` skips that
 leading line when it reads the heading.
@@ -101,7 +101,9 @@ leading line when it reads the heading.
 
 `uv run <this skill's folder>/scripts/labels.py` syncs the repo's labels with issues.md, Labels; `--dry-run`
 prints the same plan and writes nothing. The project's `mise run setup:github` runs it; run
-it by hand, `--dry-run` first, only to resync between setups. Its docstring says what it does, in order. The calls it makes:
+it by hand, `--dry-run` first, only to resync between setups. Its docstring says what it does, in order. `--create-only`
+creates and updates the listed labels and never renames, folds or deletes: a repo's workflow can run it when `.gatekeeper.yml`
+changes (this repo's `labels-create-only.yml` does), leaving folds to a manual run. The calls it makes:
 
 - Rename in place, so every open and closed issue and PR keeps the label and its timeline
   shows no remove and add: `gh api -X PATCH 'repos/{owner}/{repo}/labels/<old>' -f new_name=<new>`
@@ -134,11 +136,11 @@ reads another checkout. Run `--sync` after changing the tracker's `components` o
 ## Assignee
 
 The calls behind issues.md, Assignee. `uv run <this skill's folder>/scripts/approvals.py check build <pr>` (a number no PR has is read as the issue, like `--issue`) refuses
-an issue assigned to anyone but the account it runs as, and, once every build proof holds,
+an issue assigned to anyone but the account it runs as. Once it passes, `uv run <engineering-loop>/scripts/loop.py claim --pr <pr>`
 assigns the approver (who added `approved:spec`, read from the issue's timeline) where no
 one is and the PR its issue's assignees. Before assigning it comments `Assigned: @<login>`
 on the issue as the record that the loop made the assignment; when that comment is refused
-it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (the gatekeeper's SKILL.md). When you park an issue (`needs-owner`) or drop
+it says so and leaves the issue unassigned. Under Omnigent the record also names the lead's session (`Session: <link>`) and sets the issue's optional `Session` field (engineering-loop's references/agent-tracking.md). When you park an issue (`loop:hold`) or drop
 it, run `uv run <engineering-loop>/scripts/loop.py release <issue>`: it removes an assignee that record
 names, unless someone assigned them again after the loop did, and keeps any other. Assign by hand
 only a person: `gh issue edit <number> --add-assignee <login>`.
@@ -167,8 +169,8 @@ from the remote.
 
 ## Board
 
-A GitHub Projects board linked to the repo (the `github-project-board-setup` skill of the
-`utilities` plugin creates one, with an Epics view and the Parent issue and Sub-issues
+A GitHub Projects board linked to the repo (the `github-project-board-setup` skill of this
+`github` package creates one, with an Epics view and the Parent issue and Sub-issues
 progress fields shown). `uv run <this skill's folder>/scripts/board.py <issue> <column>` adds the
 issue when it is missing and sets its column, so the board's built-in workflows stay off, as
 they are on a board created through the API, except "Item closed", which sets the column
@@ -181,7 +183,8 @@ shows whose each ticket is. Where the project ranks work, the board's `Priority`
 field holds it, since it takes one value per item, in its options' order, where an item can carry
 several labels; the gate never reads it. `uv run <this skill's folder>/scripts/board.py column <issue>` prints the later of the
 loop column the issue's board column shows and the one its labels give, so an issue with `approved:spec` reads
-`Ready` even when its move failed or the repo has no board. Both take and print the loop's names.
+`Ready` even when its move failed or the repo has no board. A move to `Ready` is refused, and `Ready` on the board is
+not printed, while the issue's spec is not approved: a column approves nothing, since agents may share the owner's account. Both take and print the loop's names.
 The board's `Risk` single-select field (`Low`, `Medium`, `High`) holds a PR's risk beside its `risk:high`
 label, one value where labels could show two. `check merge` sets it, adding the PR to the board: `High` beside
 the label, else the verifier's `Risk:` word, so whoever makes the risk call sets it; a field already at `High`
@@ -213,6 +216,26 @@ nothing maps and the loop does not name prints as is. Without the section nothin
 Every set of issues an engineering skill produces is one publication batch. It is
 fingerprinted and resumable so that an interrupted run neither duplicates nor loses an
 issue.
+
+### Input: the split manifest
+
+A split stage's skill writes a split manifest: a JSON file with `version` 1 and `items`, each a
+`title`, a `spec` and `blocked_by` titles. It is the batch, and the apply step never edits it. Run
+`uv run <this skill's folder>/scripts/issue_batch.py github <manifest> [--label <name>]...` from
+the checkout: it refuses a bad file before anything is rendered (unreadable, another `version`, a
+missing or non-string field, a duplicate title, a blocker that names no item, a cycle) and
+otherwise prints the canonical batch below as JSON, with `batch_sha256` and each issue's marker and
+marked body, so don't derive the hash or the order by hand. Each item becomes one issue:
+
+- `title` is the issue's title and identity; `spec` is its body byte-for-byte; `blocked_by` is its
+  blockers.
+- `labels` come from the caller, one list for every issue (the project's label map, the loop's
+  issues conventions), since the manifest holds none: each `--label` is one. With none, every
+  issue is labelled `ready-for-agent`.
+- The caller also names the parent issue (the epic), which each issue joins as a sub-issue in the
+  relationships phase.
+
+A flow engine applies the same file with its own checks instead.
 
 ### Canonical batch
 

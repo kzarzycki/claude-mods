@@ -7,24 +7,30 @@
 
     uv run loop_config.py show   [--repo DIR] [--setup FILE] [--role ROLE [--size S] [--risk R]] [--model ID] [--effort E] [--harness H] [--env NAME]
     uv run loop_config.py check  [--repo DIR] [--setup FILE] [FILE...]
-    uv run loop_config.py export [--repo DIR] [--setup FILE]
+    uv run loop_config.py harnesses [--repo DIR] [--setup FILE]
 
 Layers, lowest first: the built-in defaults (no model id), `~/.agents/loop.yml` (the setup), `~/.agents/loop.local.yml`
-(this machine), `<repo>/.agents/loop.yml` (the repo), `<repo>/.agents/loop.local.yml` (this checkout), then flags.
+(this machine), `<repo>/.agents/loop.yml` (the repo), `<repo>/.agents/loop.local.yml` (this checkout; a linked worktree
+reads its main checkout's below its own, key by key), then flags.
 `setup: <file>` in the checkout's file, or `--setup`, replaces the setup file for that checkout. `show` prints the
-effective config with each leaf's source, `check` validates every file strictly, the repo's .gatekeeper.yml too
-(exit 1; pre-commit runs it), `export` prints the setup
-file without its `host:` block or secret-looking values, for a cloud VM's `~/.agents/loop.yml`. omnigent-agents' SKILL.md has the
-schema; the Python API is `load_config`, `resolve`, `for_harness`, `cloud_env`, `watched_files`, and `load_gatekeeper`
-(the repo's .gatekeeper.yml from origin/<base>, GATEKEEPER_SCHEMA).
+effective config with each leaf's source, `check` validates every file strictly, the repo's .gatekeeper.yml too,
+and where `workflow.stage_skills.test` names a property-based testing skill, that the repo's PR CI workflows keep its
+deterministic 'pr' profile (exit 1; pre-commit runs it), while every other read skips a key it has never heard of with
+one stderr line (#4790); `harnesses` prints the allowed harnesses. omnigent-agents' references/loop-config.md has the schema; the Python API is `load_config`, `resolve`,
+`for_harness`, `cloud_env`, `stage_skills`, `watched_files` and `load_gatekeeper` (the repo's .gatekeeper.yml from origin/<base>,
+GATEKEEPER_SCHEMA, with `target_policy` resolving its `branches:` for a base branch).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
+import fnmatch
+import importlib.util
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -32,41 +38,36 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-HARNESSES = ("claude", "claude-cloud", "codex", "agy")
+HARNESSES = ("claude", "claude-cloud", "codex", "agy", "agy-cloud")
+# what `harnesses:` may name, each with the harness ids that run on its login (Claude's cloud mode is `claude`'s); an
+# Omnigent ACP id (`acp:claude-cloud`) is read without its prefix
+HARNESS_IDS = {
+    "claude": ("claude", "claude-native", "native-claude", "claude-sdk", "claude_sdk", "claude-cloud"),
+    "codex": ("codex", "codex-native", "native-codex", "codex-cloud"),
+    "agy": (
+        "agy", "agy-native", "agy-cloud", "antigravity", "antigravity-native", "native-antigravity",
+        "google-antigravity",
+    ),
+}  # fmt: skip
 BACKENDS = ("native", "omnigent", "herdr-link")
 ROLES = ("lead", "worker", "verifier", "helper")
 SIZES = ("XS", "S", "M", "L", "XL")
 RISKS = ("low", "medium", "high", "critical")
 ATTRS = ("harness", "model", "effort", "autocompact", "tools", "session", "fallback")
 # the layers, lowest first; `defaults` names no model, so with nothing set the harness's own config decides
-LAYERS = ("defaults", "setup", "machine", "repo", "checkout", "flag")
+# `main checkout` is there only in a linked worktree, which has no copy of the gitignored local file (#4991)
+MAIN = "main checkout"
+LAYERS = ("defaults", "setup", "machine", "repo", MAIN, "checkout", "flag")
 DEFAULTS: dict[str, Any] = {}
 SETUP_FILE = Path(".agents") / "loop.yml"
-# the variable a cloud environment carries the setup's export in (base64), which the VM writes to ~/.agents/loop.yml
-SNAPSHOT_VAR = "AGENTS_LOOP_YML"
 LOCAL_FILE = Path(".agents") / "loop.local.yml"
-# repo policy keys: they belong in the repo policy file, never in an operational loop.yml
+# repo policy keys: they belong in the repo policy file, never in an operational loop.yml (`loop:` there holds only the
+# operational keys SCHEMA's `loop` names, LOOP_OPERATIONAL)
 POLICY_KEYS = (
     "spec", "levels", "loop", "land", "risk", "select", "timeouts", "breakglass", "bot", "incubating",
-    "signoff", "issue_lint", "tracker", "forge", "adapters", "practice", "plan", "policy", "checks", "mutate",
-    "verifier",
+    "signoff", "issue_lint", "tracker", "forge", "adapters", "plan", "policy", "checks", "mutate",
+    "verifier", "bot_lanes", "branches",
 )  # fmt: skip
-SECRET_PREFIXES = (
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "ghu_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "sk-",
-    "xox",
-    "eyJ",
-    "AKIA",
-)
-# an untagged token: 40+ characters of base64 or hex with no hyphen, holding lower case, upper case and digits; a model
-# id (`vendor/family-tier-date`) has hyphens, so a long one stays
-LONG_SECRET = re.compile(r"(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])[A-Za-z0-9+/_=]{40,}")
 REPO_SLUG = re.compile(r"[\w.-]+/[\w.-]+")
 
 
@@ -154,21 +155,71 @@ def _limit(least: float, strictly: bool) -> Callable[[str, Any], str | None]:
     return check
 
 
+def _globs(where: str, value: Any) -> str | None:
+    """A list of non-empty branch globs (`loop.ignore_branches`)."""
+    if not isinstance(value, list):
+        return f"{where}: must be a list of branch globs, like [spike/*]"
+    for n, item in enumerate(value):
+        if not (isinstance(item, str) and item.strip()):
+            return f"{where}[{n}]: {item!r} is no branch glob: write a non-empty name or glob"
+    return None
+
+
+# the host keys the resources package took over (#4757), each with its new home: refused in every layer, even blank,
+# with one line naming it, since no backward compatibility is kept for them (MIGRATING.md)
+MOVED_TO_RESOURCES = {
+    "heavy_wrapper": "GATEKEEPER_RUN_PREFIX (agent-limits sets it to heavy when ~/.agents/resources.yml has `queue`)",
+    "min_available_mb": "~/.agents/resources.yml `queue.memory.min_available_mb`",
+    "max_swap_used_mb": "~/.agents/resources.yml `queue.memory.max_swap_used_mb`",
+    "load_wait_seconds": "nothing: a memory wait ends once the runs ahead finish, so remove it",
+}
+
+
+def _moved(home: str) -> Any:
+    """A check that refuses its key, whatever its value, naming where the setting went."""
+
+    def check(where: str, _value: Any) -> str:
+        return f"{where} is gone (#4757): moved to {home}; see MIGRATING.md"
+
+    check.always = True  # type: ignore[attr-defined]
+    return check
+
+
+def _harnesses(where: str, value: Any) -> str | None:
+    """`harnesses`: a non-empty list of HARNESS_IDS' names, refused even blank: no list is never "allow all"."""
+    if isinstance(value, list) and value and all(v in tuple(HARNESS_IDS) for v in value):
+        return None
+    return f"{where}: {value!r} is not a non-empty list of {', '.join(HARNESS_IDS)}"
+
+
+_harnesses.always = True  # type: ignore[attr-defined]
+
+
 # this machine's own facts (`host:`), read only from ~/.agents/loop.local.yml: what it offers, whether automatic
-# placement may pick it, and its capacity limits; with Omnigent its host record says the same
+# placement may pick it, and its load ceiling; with Omnigent its host record says the same
 HOST: dict[str, Any] = {
     "name": _text,  # in place of the hostname
     "capabilities": _capabilities,
     "placement": ("auto", "manual"),  # manual: only a run that names it
     "max_load": _limit(0, True),  # the 1-minute load average ceiling
-    "min_available_mb": _limit(0, True),
-    "max_swap_used_mb": _limit(0, False),
-    "load_wait_seconds": _limit(0, False),
-    "heavy_wrapper": _text,  # a command prefix for heavy runs, split as a shell splits it
+    **{key: _moved(home) for key, home in MOVED_TO_RESOURCES.items()},
 }
 
 
 FALLBACK = {"harness": HARNESSES, "model": _text, "effort": _text}
+
+
+def _practice_test(where: str, value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return None
+    if isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value):
+        return None
+    return f"{where}: must be a non-empty string or a non-empty list of non-empty strings"
+
+
+# the loop's stages a `workflow.stage_skills` entry names a skill for (#4681; `.gatekeeper.yml`'s `practice:` before)
+STAGES = ("intent", "spec", "spec_challenge", "split", "plan", "build", "review", "test", "land")
+STAGE_SKILLS = {**dict.fromkeys(STAGES, _text), "test": _practice_test}
 ENTRY: dict[str, Any] = {
     "harness": HARNESSES,
     "model": _text,
@@ -178,7 +229,14 @@ ENTRY: dict[str, Any] = {
     "session": _text,
     "fallback": ("list", FALLBACK),
 }
-ROLE = {**ENTRY, "by_size": ("map", SIZES, ENTRY), "by_risk": ("map", RISKS, ENTRY)}
+# `agents.verifier.cross_family: preferred` (#4632): a developer's own opt-in, in their loop.yml, to try a verifier of
+# another model family first among the harnesses that file names, falling back to the author's own with no gate proof
+ROLE = {
+    **ENTRY,
+    "by_size": ("map", SIZES, ENTRY),
+    "by_risk": ("map", RISKS, ENTRY),
+    "cross_family": ("preferred", "off"),
+}
 SCHEMA: dict[str, Any] = {
     "setup": _text,
     # the backend that starts and watches the loop's agents (orchestrating-agents)
@@ -189,7 +247,7 @@ SCHEMA: dict[str, Any] = {
     "cloud": {
         # the cloud agent workers run as (`claude-cloud`), or `none` for host workers
         "worker": _text,
-        # the gate task a cloud worker runs (empty: `checks.gate` in .gatekeeper.yml)
+        # the gate task a cloud worker runs (empty: `checks.full` in .gatekeeper.yml)
         "gate": _text,
         # where a cloud worker's PR is verified: `worker session`, `codex thread`, or both in order
         "verifier": _text,
@@ -202,7 +260,24 @@ SCHEMA: dict[str, Any] = {
     "ledger": {"path": _text},
     # this machine's own facts: ~/.agents/loop.local.yml only (validate refuses it in any other file)
     "host": HOST,
+    # the harnesses the developer allows (allowed_harnesses): never the committed repo file (validate refuses it there)
+    "harnesses": _harnesses,
+    # a loop.yml's `loop:` holds no key: every `loop.` key is the repo policy's (.gatekeeper.yml), and the one it held,
+    # `ignore_branches`, moved to the guards' own file (MOVED_LOOP_KEYS)
+    "loop": {},
+    # the loop's workflow (#4681): `stage_skills` names the skill that fills a stage (the loop's SKILL.md,
+    # Practice), a skill name each, `test` a name or a list of names; an unnamed stage runs the loop's default
+    "workflow": {"stage_skills": STAGE_SKILLS},
 }
+# keys that left `loop:` for a file of their own (#4756), each refused by a strict read (and skipped by an ordinary
+# one, #4964), naming where it is now
+MOVED_LOOP_KEYS = {
+    "cap": ".agents/loop.yml's `workflow.max_passes` (#4832), the loop's pass budget",
+    "ignore_branches": ".agents/guards.yml's `ignore_branches` (and .agents/guards.local.yml); the guards package reads it",
+}
+LOOP_OPERATIONAL = tuple(
+    MOVED_LOOP_KEYS
+)  # what the two refusals below pull out of `loop:` before the rest is checked
 
 
 class Required(dict):
@@ -213,8 +288,25 @@ class Required(dict):
         self.required = required
 
 
-def _check(node: Any, value: Any, where: str, errors: list[str]) -> None:
-    if value is None:  # a key with nothing after it (`agents:`) sets nothing
+# the unknown keys a lenient read has already named on stderr, one line per file and key per process
+_SKIPPED: set[str] = set()
+
+
+def _skip(where: str) -> None:
+    """Name an unknown key a lenient read leaves out, once per process: a newer pack's key in an older pack's read."""
+    if where not in _SKIPPED:
+        _SKIPPED.add(where)
+        print(
+            f"loop_config: {where}: unknown key skipped (a newer pack's?); `loop_config.py check` refuses it",
+            file=sys.stderr,
+        )
+
+
+def _check(node: Any, value: Any, where: str, errors: list[str], strict: bool = True) -> None:
+    """`value` against `node`, appending each problem to `errors`. Not `strict`, an unknown key of a map is removed
+    from `value` in place and named once on stderr, never refused."""
+    # a key with nothing after it (`agents:`) sets nothing, save a key that is gone (_moved), refused even blank
+    if value is None and not getattr(node, "always", False):
         return
     if callable(node):
         if error := node(where, value):
@@ -227,7 +319,7 @@ def _check(node: Any, value: Any, where: str, errors: list[str]) -> None:
             if item is None:  # an empty list item (`- `, `[null]`) is no entry, never a skipped one
                 errors.append(f"{where}[{n}]: must be a map, not empty")
                 continue
-            _check(node[1], item, f"{where}[{n}]", errors)
+            _check(node[1], item, f"{where}[{n}]", errors, strict)
     elif isinstance(node, tuple) and node[:1] == ("map",):
         if not isinstance(value, dict):
             errors.append(f"{where}: must be a map")
@@ -237,9 +329,13 @@ def _check(node: Any, value: Any, where: str, errors: list[str]) -> None:
             if isinstance(keys, tuple) and key not in keys:
                 errors.append(f"{where}.{key}: not one of {', '.join(keys)}")
             elif isinstance(keys, re.Pattern) and not keys.fullmatch(str(key)):
-                errors.append(f"{where}.{key}: not an owner/repo name")
+                errors.append(
+                    f"{where}.{key}: not an owner/repo name"
+                    if keys is REPO_SLUG
+                    else f"{where}.{key}: not a name of the form {keys.pattern}"
+                )
             elif inner is not None:
-                _check(inner, item, f"{where}.{key}", errors)
+                _check(inner, item, f"{where}.{key}", errors, strict)
     elif isinstance(node, tuple):
         if value not in node:
             errors.append(f"{where}: {value!r} is not one of {', '.join(node)}")
@@ -247,45 +343,103 @@ def _check(node: Any, value: Any, where: str, errors: list[str]) -> None:
         if not isinstance(value, dict):
             errors.append(f"{where}: must be a map")
             return
-        for key, item in value.items():
-            if key not in node:
+        for key, item in list(value.items()):
+            if key not in node and not strict:
+                _skip(f"{where}.{key}")
+                del value[key]
+            elif key not in node:
                 near = difflib.get_close_matches(str(key), list(node), n=1)
                 hint = f" (did you mean {near[0]}?)" if near else f" (known: {', '.join(node)})"
                 errors.append(f"{where}.{key}: unknown key{hint}")
             else:
-                _check(node[key], item, f"{where}.{key}", errors)
+                _check(node[key], item, f"{where}.{key}", errors, strict)
         for key in getattr(node, "required", ()):
             if value.get(key) is None:
                 errors.append(f"{where}: lacks {key}")
 
 
-def validate(data: Any, where: str, layer: str) -> dict[str, Any]:
-    """`data` checked against the schema for a file of `layer`; a `ConfigError` lists every problem."""
+def validate(data: Any, where: str, layer: str, strict: bool = True) -> dict[str, Any]:
+    """`data` checked against the schema for a file of `layer`; a `ConfigError` lists every problem. Not `strict` (an
+    ordinary read, #4790), a key this pack has never heard of is left out of what is returned and named once on stderr,
+    so a repo's loop.yml that gains a key doesn't stop machines on an older pack, and so is a key that moved out of
+    `loop:` (MOVED_LOOP_KEYS), so the lead that migrates the repo can start (#4964); a policy key, a misplaced `setup:`
+    or `host:`, `placement.hosts` and a wrong value are refused either way."""
     if data is None:
         return {}
     if not isinstance(data, dict):
         raise ConfigError(f"{where}: must hold a map of keys, not {type(data).__name__}")
+    if not strict:
+        data = copy.deepcopy(data)
     errors: list[str] = []
-    for key, value in data.items():
-        if key in POLICY_KEYS:
+    for key, value in list(data.items()):
+        if key == "loop":
+            # `loop:` here holds no key: a policy one is named as such, a moved one says where it went
+            given = value if isinstance(value, dict) else {}
+            policy = [
+                k
+                for k in given
+                if k not in LOOP_OPERATIONAL
+                and (k in GATEKEEPER_SCHEMA["loop"] or ("loop", k) in RENAMED or k in TO_WORKFLOW)
+            ]
+            errors += [
+                f"{where}: loop.{k} is a repo policy key: it belongs in .gatekeeper.yml, not in an operational loop.yml"
+                for k in policy
+            ]
+            for k in given:
+                if k not in MOVED_LOOP_KEYS:
+                    continue
+                said = f"{where}: loop.{k} moved to {MOVED_LOOP_KEYS[k]}"
+                if strict:
+                    errors.append(said)
+                elif said not in _SKIPPED:
+                    _SKIPPED.add(said)
+                    print(f"ignored: {said}", file=sys.stderr)
+            skip = [*policy, *(k for k in given if k in MOVED_LOOP_KEYS)]
+            rest = {k: v for k, v in given.items() if k not in skip} if given else value
+            _check(SCHEMA["loop"], rest, f"{where}: loop", errors, strict)
+            if not strict and isinstance(rest, dict):
+                data["loop"] = rest
+        elif key == "verifier" and isinstance(value, dict) and "angles" in value:
+            # the angles are the loop's (#5217); every other `verifier` key is the policy's
+            errors += [
+                f"{where}: verifier.{k} is a repo policy key: it belongs in .gatekeeper.yml, not in an operational"
+                " loop.yml"
+                for k in value
+                if k != "angles"
+            ]
+            if layer != "repo":
+                errors.append(
+                    f"{where}: verifier.angles is read only from the repo's committed .agents/loop.yml, on the PR's"
+                    " base branch: a machine's or a checkout's own file changes no angle"
+                )
+            _check(SCHEMA[key], {"angles": value["angles"]}, f"{where}: verifier", errors, strict)
+        elif key in POLICY_KEYS:
             errors.append(
                 f"{where}: {key} is a repo policy key: it belongs in .gatekeeper.yml, not in an operational loop.yml"
             )
-        elif key == "setup" and layer != "checkout":
+        elif key == "setup" and layer not in ("checkout", MAIN):
             errors.append(
                 f"{where}: setup: is read only from <repo>/{LOCAL_FILE} (one checkout's escape hatch), never chained"
+            )
+        elif key == "harnesses" and layer == "repo":
+            errors.append(
+                f"{where}: harnesses: is each developer's own, since a commit can't know whose login sits behind a"
+                f" colleague's harness: move it to <repo>/{LOCAL_FILE} or ~/{LOCAL_FILE}"
             )
         elif key == "host" and layer != "machine":
             errors.append(
                 f"{where}: host: describes one machine: it belongs in ~/{LOCAL_FILE} (this machine's file),"
                 f" never in a {layer} file"
             )
+        elif key not in SCHEMA and not strict:
+            _skip(f"{where}: {key}")
+            del data[key]
         elif key not in SCHEMA:
             near = difflib.get_close_matches(str(key), list(SCHEMA), n=1)
             hint = f" (did you mean {near[0]}?)" if near else f" (known: {', '.join(SCHEMA)})"
             errors.append(f"{where}: {key}: unknown key{hint}")
         else:
-            _check(SCHEMA[key], value, f"{where}: {key}", errors)
+            _check(SCHEMA[key], value, f"{where}: {key}", errors, strict)
     if errors:
         raise ConfigError("\n".join(errors))
     return data
@@ -296,7 +450,6 @@ def validate(data: Any, where: str, layer: str) -> dict[str, Any]:
 # reads, each with its type), and by the gatekeeper's own loader for what each value means. tests/ hold the two
 # schemas to the same keys.
 GATEKEEPER_FILE = Path(".gatekeeper.yml")
-LEVEL_NAMES = ("low", "high", "critical")
 
 
 def _bool(where: str, value: Any) -> str | None:
@@ -308,6 +461,59 @@ def _int(where: str, value: Any) -> str | None:
     return None if ok else f"{where}: {value!r} is not a whole number"
 
 
+def _positive_int(where: str, value: Any) -> str | None:
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    return None if ok else f"{where}: {value!r} is not a positive whole number"
+
+
+def _non_negative_int(where: str, value: Any) -> str | None:
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return None if ok else f"{where}: {value!r} is not a whole number, 0 or more"
+
+
+def _pool_roles(where: str, value: Any) -> str | None:
+    if isinstance(value, list) and value and all(v in ROLES for v in value):
+        return None
+    return f"{where}: {value!r} is not a non-empty list of {', '.join(ROLES)}"
+
+
+def _acp_id(where: str, value: Any) -> str | None:
+    """A pool's `harness_id` is an Omnigent ACP id, so no pool can name a host harness (`claude-native`) and turn its
+    sessions into cloud ones."""
+    if isinstance(value, str) and value.startswith("acp:") and value != "acp:":
+        return None
+    return f"{where}: {value!r} is not an `acp:<name>` harness id"
+
+
+# vendor-generic cloud harness pool name (e.g. `claude-cloud`, `agy-cloud`, `codex-cloud`, or any future cloud harness)
+POOL_NAME = re.compile(r"[a-z][a-z0-9._-]*")
+CLOUD_POOL: dict[str, Any] = {
+    "soft_cap": _positive_int,
+    "priority": _non_negative_int,
+    "weight": _limit(0, True),
+    "enabled": _bool,
+    "agent": _text,
+    "harness_id": _acp_id,
+    "family": _text,
+    "login": _text,
+    "roles": _pool_roles,
+    "model": _text,
+    "effort": _text,
+}
+SCHEMA["cloud"]["pools"] = ("map", POOL_NAME, CLOUD_POOL)
+
+# the loop's workflow (#4755), out of the repo policy: `check stalled`'s idle limit (the supervisor passes it as
+# `--stalled-after-hours`), and whether a claim needs a session URL and the issue field it writes one to (loop.py)
+# and `enabled` (#4595): false in any layer turns the loop off for that developer; true where it is not set
+SCHEMA["workflow"].update(
+    enabled=_bool,
+    stalled_after_hours=_int,
+    max_passes=_int,
+    session_required=_bool,
+    session_field_id=_int,
+)
+
+
 def _number(where: str, value: Any) -> str | None:
     ok = isinstance(value, (int, float)) and not isinstance(value, bool)
     return None if ok else f"{where}: {value!r} is not a number"
@@ -316,6 +522,40 @@ def _number(where: str, value: Any) -> str | None:
 def _strings(where: str, value: Any) -> str | None:
     ok = isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
     return None if ok else f"{where}: must be a list of strings"
+
+
+def _regexes(where: str, value: Any) -> str | None:
+    if bad := _strings(where, value):
+        return bad
+    for n, pattern in enumerate(value):
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            return f"{where}[{n}]: {pattern!r} is no regular expression: {exc}"
+    return None
+
+
+ANGLE_NAME = re.compile(r"(?!functional$)[a-z][a-z0-9_-]*")
+# the verifier's extra review angles (#5217), `verifier.angles.<name>`: the one `verifier` key a loop.yml holds, and only
+# the repo's committed one, which `loop.py angles-due` reads from the PR's base (validate)
+SCHEMA["verifier"] = {
+    "angles": (
+        "map",
+        ANGLE_NAME,
+        {
+            "enabled": _bool,
+            "skill": _text,
+            "triggers": {
+                "paths": _strings,
+                "diff_patterns": _regexes,
+                "labels": _strings,
+                "risk_levels": _strings,
+            },
+            "skip_label": _text,
+            "model_floor": _text,
+        },
+    )
+}
 
 
 SPEC_KINDS = ("bug", "follow-up", "sub-issue")
@@ -338,10 +578,44 @@ def _auto(where: str, value: Any) -> str | None:
     )
 
 
+BOT_WAIVABLE = ("issue", "evidence")
+
+
+def _bot_waive(where: str, value: Any) -> str | None:
+    if bad := _strings(where, value):
+        return bad
+    if unknown := [name for name in value if name not in BOT_WAIVABLE]:
+        return f"{where} names {', '.join(unknown)}; it may name {', '.join(BOT_WAIVABLE)}"
+    return None
+
+
+# what `bot_lanes.<login>.verifier` may say (gatekeeper.py's BOT_VERIFIER, #4459)
+BOT_VERIFIER = ("exempt", "required", "tag-pin")
+
+
+def _bot_verifier(where: str, value: Any) -> str | None:
+    if value not in BOT_VERIFIER:
+        return f"{where}: must be one of {', '.join(BOT_VERIFIER)}, not {value!r}"
+    return None
+
+
 def _command(where: str, value: Any) -> str | None:
     return _text(where, value)
 
 
+RISK_LEVEL = Required(
+    "name",
+    name=_text,
+    label=_text,
+    when={"always": _bool, "labels": _strings, "paths": _strings, "verifier": _bool},
+    spec=("policy", "approval"),
+    merge=("gates", "go", "approval"),
+    rerun=_bool,
+    # what reviews the level's merge (gatekeeper.py's REVIEWERS, #4754)
+    reviewed_by=("verifier", "person", "either", "none"),
+    # the verifier angles whose satisfied verdict the level's merge needs, by recorded name alone (#5217)
+    angles=_strings,
+)
 GATE_STEP = Required(
     "name",
     "command",
@@ -356,13 +630,15 @@ GATE_STEP = Required(
 NAMES = ("map", None, _text)
 GATEKEEPER_SCHEMA: dict[str, Any] = {
     "checks": {
-        "gate": _command,
+        "full": _command,
         "steps": ("list", GATE_STEP),
-        "machine_exit": _int,
+        "not_ready_exit": _int,
         "required": _strings,
-        "affected": _command,
+        "changed": _command,
+        "changed_map": _command,
+        "env": _strings,
+        "pack_staleness": ("warn", "refuse"),
         "report": _text,
-        "cost": Required("cores", "gb", cores=_number, gb=_number, reserve_gb=_number),
         "acceptance": {
             "tests": _command,
             "budget": Required("spec", "nightly", spec=_number, nightly=_number),
@@ -370,41 +646,23 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "gate_base": _text,
         "wall_clock_variable": _text,
     },
-    "loop": {
-        "cap": _int,
-        "required": _bool,
-        "local_ci_env": _strings,
-        "forge_remote": _text,
-        "short_seconds": _int,
-        "pre_land": _command,
-        "head_proof": Required("status", "env", status=_text, env=_strings),
-        "pack_staleness": ("warn", "refuse"),
-        "stalled_after_hours": _int,
-        "rerun_pusher": _text,
-        "session_field_id": _int,
-    },
+    # no key left (#4755): each one it held is renamed (RENAMED), the loop's (TO_WORKFLOW), a check or gone
+    "loop": {},
     "tracker": dict.fromkeys(("components", "categories", "labels", "renames", "board"), NAMES),
     "mutate": {"inconclusive_exit": _int},
-    "spec": {"auto": _auto},
-    "practice": dict.fromkeys(("intent", "spec", "plan", "build", "review", "land"), _text),
+    # `required`: whether a PR into the base needs an approved spec (#4240): false keeps every other merge gate
+    "spec": {"auto": _auto, "required": _bool},
     "risk": {
-        "always": _bool,
-        "labels": _strings,
-        "paths": _strings,
-        "verifier": _bool,
-        "critical_paths": _strings,
-        "merge_paths": _strings,
+        # the levels, lowest first (gatekeeper.py's risk_table); its own checks: the lowest level takes no `when` or
+        # `label`, no label is on two levels
+        "levels": ("list", RISK_LEVEL),
+        "rerun_pusher": _text,
     },
-    "verifier": {"same_family": ("never", "low", "high", "when_unavailable")},
-    "levels": {
-        level: {
-            "spec": ("policy", "approval"),
-            "merge": ("gates", "go", "approval"),
-            "rerun": _bool,
-        }
-        for level in LEVEL_NAMES
+    "verifier": {
+        "cross_family": ("preferred", "required"),
+        "same_family": ("never", "low", "high", "when_unavailable", "allow"),
     },
-    "incubating": {"append_paths": _strings, "waive": _strings},
+    "incubating": {"append_paths": _strings, "waive": _strings, "stale_days": _int},
     "plan": {"always": _bool, "labels": _strings},
     "signoff": {"always": _bool, "labels": _strings, "paths": _strings},
     "issue_lint": {
@@ -416,7 +674,11 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "public_repo_hygiene": _bool,
         "since": _text,
     },
-    "bot": ("map", None, Required("paths", paths=_strings, branch=_text)),
+    "bot_lanes": (
+        "map",
+        None,
+        Required("paths", paths=_strings, branch=_text, waive=_bot_waive, verifier=_bot_verifier),
+    ),
     "land": {
         "signed_squash_to": _text,
         "allowed_signers": _text,
@@ -428,6 +690,19 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "batch_size": _int,
         "wait": _text,
         "queue": ("mergify", "github"),
+        "auto_land": _bool,
+        "ci_affected": {"workflow": _text, "job": _text},
+        "require_trail": _bool,
+        "remote": _text,
+        "pre_land": _command,
+        "head_proof": Required(
+            "status",
+            "env",
+            status=_text,
+            env=_strings,
+            test_paths=_strings,
+            exempt_paths=_strings,
+        ),
     },
     "select": {
         "build_inputs": _strings,
@@ -448,18 +723,170 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
     },
     "adapters": {"tracker": _text, "forge": _text, "evidence": _text},
 }
-# operational keys: they belong in .agents/loop.yml, never in the policy file
-OPERATIONAL_KEYS = tuple(k for k in SCHEMA if k not in ("setup",))
+# the sections a `branches.<branch or glob>` entry may set over the top-level ones (#4240), each checked as the top-level
+# section is; gatekeeper.py's TARGET_SECTIONS is the same list, and tests hold the two to it
+TARGET_SECTIONS = (
+    "spec",
+    "loop",
+    "checks",
+    "risk",
+    "verifier",
+    "plan",
+    "signoff",
+    "land",
+)
+TARGET_ENTRY: dict[str, Any] = {name: GATEKEEPER_SCHEMA[name] for name in TARGET_SECTIONS}
+GATEKEEPER_SCHEMA["branches"] = ("map", None, TARGET_ENTRY)
+# the policy's old spellings (#4755), each with the section and key it is now, as gatekeeper.py's RENAMED holds them:
+# refused, naming the new one, save in the base's copy (current_keys, #4948); a section of its own (`bot`, `targets`) is
+# renamed whole
+RENAMED: dict[tuple[str, str], tuple[str, str]] = {
+    ("bot", ""): ("bot_lanes", ""),
+    ("targets", ""): ("branches", ""),
+    ("checks", "gate"): ("checks", "full"),
+    ("checks", "affected"): ("checks", "changed"),
+    ("checks", "machine_exit"): ("checks", "not_ready_exit"),
+    ("loop", "local_ci_env"): ("checks", "env"),
+    ("loop", "pack_staleness"): ("checks", "pack_staleness"),
+    ("loop", "required"): ("land", "require_trail"),
+    ("loop", "forge_remote"): ("land", "remote"),
+    ("loop", "pre_land"): ("land", "pre_land"),
+    ("loop", "head_proof"): ("land", "head_proof"),
+    ("loop", "spec_required"): ("spec", "required"),
+    ("loop", "rerun_pusher"): ("risk", "rerun_pusher"),
+}
+# the loop's workflow keys the policy held, whose home is this config's `workflow:` (gatekeeper.py's TO_WORKFLOW)
+TO_WORKFLOW = ("stalled_after_hours", "session_required", "session_field_id")
+
+
+def old_spellings(data: Any, where: str) -> list[str]:
+    """The refusal of each old key a parsed .gatekeeper.yml sets (RENAMED, TO_WORKFLOW), inside a `branches:` entry
+    too, naming where it went (gatekeeper.py's old_spelling refuses the first)."""
+    if not isinstance(data, dict):
+        return []
+    errors = []
+    for (old, old_key), (new, new_key) in RENAMED.items():
+        section = data.get(old)
+        if old in data and (not old_key or (isinstance(section, dict) and old_key in section)):
+            said, now = (f"{old}.{old_key}", f"{new}.{new_key}") if old_key else (old, new)
+            errors.append(f"{where}: {said}: is renamed (#4755): write it as {now}")
+    loop = data.get("loop")
+    verifier = data.get("verifier")
+    errors += [
+        f"{where}: {old}: is the loop's pass budget, not a merge rule (#4832): move it to .agents/loop.yml as workflow.max_passes"
+        for old, section, key in (
+            ("verifier.max_passes", verifier, "max_passes"),
+            ("loop.cap", loop, "cap"),
+        )
+        if isinstance(section, dict) and key in section
+    ]
+    errors += [
+        f"{where}: loop.{key}: is the loop's, not a merge rule (#4755): move it to .agents/loop.yml as workflow.{key}"
+        for key in TO_WORKFLOW
+        if isinstance(loop, dict) and key in loop
+    ]
+    branches = data.get("branches")
+    for pattern, entry in branches.items() if isinstance(branches, dict) else ():
+        errors += old_spellings(entry, f"{where}: branches.{pattern}")
+    return errors
+
+
+def current_keys(data: dict[str, Any], where: str) -> dict[str, Any]:
+    """`data`, the base's parsed policy, with each old key read under its current name, or dropped where it is no
+    merge rule, one `ignored:` line each, as gatekeeper.py's current_keys reads it: a PR that bumps the pack across a
+    rename can't change the base's copy. A key set under both its names is refused."""
+    data = dict(data)
+
+    def holds(section: str, key: str) -> bool:
+        return isinstance(data.get(section), dict) and key in data[section]
+
+    def taken(section: str, key: str) -> Any:
+        held = dict(data[section])
+        value = held.pop(key)
+        data[section] = held
+        if not held:
+            del data[section]
+        return value
+
+    for (old, old_key), (new, new_key) in RENAMED.items():
+        if not (holds(old, old_key) if old_key else old in data):
+            continue
+        said, now = (f"{old}.{old_key}", f"{new}.{new_key}") if old_key else (old, new)
+        target = data.get(new)
+        # a whole section under its new name collides even when blank; a blank section header holds no key
+        if (
+            target is not None and (not isinstance(target, dict) or new_key in target)
+            if new_key
+            else new in data
+        ):
+            raise ConfigError(f"{where}: sets both {said} and {now}: keep {now}")
+        if old_key:
+            value = taken(old, old_key)
+            data[new] = {**(data.get(new) or {}), new_key: value}
+        else:
+            data[new] = data.pop(old)
+        print(f"ignored: {where}: {said}: is renamed (#4755): read as {now}", file=sys.stderr)
+    # nothing here reads the risk table, so the section it replaced is only dropped: a `branches:` entry may not set it
+    if "levels" in data:
+        del data["levels"]
+        print(
+            f"ignored: {where}: levels: is replaced by risk.levels (#4753): not read",
+            file=sys.stderr,
+        )
+    for section, key in (
+        ("verifier", "max_passes"),
+        ("loop", "cap"),
+        *(("loop", key) for key in TO_WORKFLOW),
+    ):
+        if holds(section, key):
+            taken(section, key)
+            print(f"ignored: {where}: {section}.{key}: is no merge rule: not read", file=sys.stderr)
+    if isinstance(data.get("branches"), dict):
+        data["branches"] = {
+            pattern: current_keys(entry, f"{where}: branches.{pattern}")
+            if isinstance(entry, dict)
+            else entry
+            for pattern, entry in data["branches"].items()
+        }
+    return data
+
+
+# operational keys: they belong in .agents/loop.yml, never in the policy file (`loop:` is both: its policy keys here,
+# its operational ones, LOOP_OPERATIONAL, there; so is `verifier:`, whose `angles` alone is the loop's)
+OPERATIONAL_KEYS = tuple(k for k in SCHEMA if k not in ("setup", "loop", "verifier"))
 # keys a policy may no longer set, with what replaced each: a strict check (pre-commit, `check`) refuses one, naming
 # it; this loader's read of the base's copy lets it through, since a PR that bumps the pack can't yet change the base's
 # file, while the gatekeeper's own loader refuses it outright (its MOVED_TO_HOSTS), so the base must drop it first
+# what replaced the host slot keys a repo's policy held (#4757), as the gatekeeper's HOST_QUEUE_WHY says it
+HOST_QUEUE_GONE = (
+    "is gone (#4757): how many checks a host runs at once is each machine's own now, `queue.slots` in"
+    " ~/.agents/resources.yml (the resources package; see MIGRATING.md): remove it"
+)
 GATEKEEPER_GONE: dict[str, dict[str, str]] = {
+    "checks": {"cost": HOST_QUEUE_GONE},
+    "verifier": {
+        "angles": "is the loop's, not a merge rule (#5217): declare it in the repo's .agents/loop.yml; the policy only"
+        " lists the angles a level needs, in `risk.levels[].angles`"
+    },
     "loop": {
+        "short_seconds": "is gone (#4757): mutate.py's short lane went with the host slots, and every check runs"
+        " behind GATEKEEPER_RUN_PREFIX (see MIGRATING.md): remove it",
         "gate_exclude_hosts": "is gone (#4040): a host kept for other work sets `placement: manual` in its Omnigent"
         " host record (`host.placement` in ~/.agents/loop.local.yml without Omnigent), and the orchestration host"
         " carries the `orchestration` capability; automatic placement picks neither: remove it",
     },
 }
+
+
+# policy sections a policy may no longer set, with where each went: a strict check refuses one, naming its new place; a
+# read of the base's copy lets it through as it does any unknown section, and the gatekeeper's own reader drops it
+GATEKEEPER_MOVED: dict[str, str] = {
+    "practice": f"moved to {SETUP_FILE}'s `workflow.stage_skills` (#4681), the same stages and values: move it there",
+}
+
+
+# policy-file flags the gatekeeper refuses when present but empty (`auto_land:`, `auto_land: ~`)
+GATEKEEPER_NOT_EMPTY = {"land": ("auto_land",)}
 
 
 def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str, Any]:
@@ -470,12 +897,19 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
         return {}
     if not isinstance(data, dict):
         raise ConfigError(f"{where}: must hold a map of sections, not {type(data).__name__}")
-    errors: list[str] = []
+    if errors := old_spellings(data, where):
+        raise ConfigError("\n".join(errors))
     for key, value in data.items():
         if key in OPERATIONAL_KEYS:
             errors.append(
                 f"{where}: {key} is an operational key: it belongs in {SETUP_FILE}, not in the policy file"
             )
+        elif key in GATEKEEPER_MOVED:
+            errors += [f"{where}: {key}: {GATEKEEPER_MOVED[key]}"] if strict else []
+        elif key == "branches":
+            errors += _target_errors(value, where, strict)
+        elif key == "tracker" and value == "local":  # tickets are files (the gatekeeper's ask.py)
+            continue
         elif key not in GATEKEEPER_SCHEMA:
             near = difflib.get_close_matches(str(key), list(GATEKEEPER_SCHEMA), n=1)
             hint = (
@@ -485,16 +919,132 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
             )
             errors.append(f"{where}: {key}: unknown key{hint}")
         else:
-            gone = GATEKEEPER_GONE.get(key, {})
-            if gone and isinstance(value, dict):
-                errors += [f"{where}: {key}.{k}: {gone[k]}" for k in value if k in gone and strict]
-                value = {k: v for k, v in value.items() if k not in gone}
-            _check(GATEKEEPER_SCHEMA[key], value, f"{where}: {key}", errors)
+            if isinstance(value, dict):
+                # `_check` reads a bare key as "sets nothing", which the operational files rely on; the policy file's
+                # flags are read strictly by the gatekeeper, so a blank one is refused here too
+                errors += [
+                    f"{where}: {key}.{k}: must be true or false, not empty"
+                    for k in GATEKEEPER_NOT_EMPTY.get(key, ())
+                    if k in value and value[k] is None
+                ]
+            errors += _section_errors(key, value, f"{where}: {key}", strict)
     if not strict:
         errors = [e for e in errors if ": unknown key" not in e]
     if errors:
         raise ConfigError("\n".join(errors))
     return data
+
+
+def _section_errors(key: str, value: Any, where: str, strict: bool) -> list[str]:
+    """The problems of one policy section `key` (top-level or a target's), checked against GATEKEEPER_SCHEMA."""
+    errors: list[str] = []
+    if isinstance(value, dict):
+        # `_check` reads a bare key as "sets nothing", which the operational files rely on; the policy file's
+        # flags are read strictly by the gatekeeper, so a blank one is refused here too
+        errors += [
+            f"{where}.{k}: must be true or false, not empty"
+            for k in GATEKEEPER_NOT_EMPTY.get(key, ())
+            if k in value and value[k] is None
+        ]
+        if key == "loop":
+            errors += [
+                f"{where}.{k}: moved to {MOVED_LOOP_KEYS[k]}, not the policy file"
+                for k in value
+                if k in LOOP_OPERATIONAL
+            ]
+            value = {k: v for k, v in value.items() if k not in LOOP_OPERATIONAL}
+    gone = GATEKEEPER_GONE.get(key, {})
+    if gone and isinstance(value, dict):
+        errors += [f"{where}.{k}: {gone[k]}" for k in value if k in gone and strict]
+        value = {k: v for k, v in value.items() if k not in gone}
+    if key == "bot_lanes" and isinstance(value, dict):
+        # a tag pin is proven only on a `branch` lane, as gatekeeper.py's read_sections refuses (#4459)
+        errors += [
+            f"{where}.{login}.verifier: is `tag-pin`, which needs `branch`: only a branch lane's PR is proven a pin"
+            " to a released tag"
+            for login, lane in value.items()
+            if isinstance(lane, dict) and lane.get("verifier") == "tag-pin" and "branch" not in lane
+        ]
+    if (
+        key == "verifier"
+        and isinstance(value, dict)
+        and value.get("cross_family") is not None
+        and value.get("same_family") is not None
+    ):
+        # two spellings of one rule, as gatekeeper.py's verifier_family refuses (#4550)
+        errors.append(
+            f"{where}: sets both `cross_family` and its deprecated name `same_family`: keep `cross_family`"
+        )
+    _check(GATEKEEPER_SCHEMA[key], value, where, errors)
+    return errors
+
+
+def _target_errors(value: Any, where: str, strict: bool) -> list[str]:
+    """The problems of `branches:` (#4240): a map of branch names or globs, each a map of the sections TARGET_SECTIONS
+    names, each checked as its top-level section is. A section a target may not set, a nested `branches:` among them,
+    is refused whether or not the read is `strict`, since a target entry that silently drops it loosens no rule."""
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        return [
+            f"{where}: branches: must be a map of branch names or globs, each holding policy sections"
+        ]
+    errors: list[str] = []
+    for pattern, entry in value.items():
+        at = f"{where}: branches.{pattern}"
+        if not (isinstance(pattern, str) and pattern.strip()):
+            errors.append(f"{where}: branches: {pattern!r} is no branch name or glob: quote it")
+            continue
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"{at}: must be a map of policy sections ({', '.join(TARGET_SECTIONS)})")
+            continue
+        for key, section in entry.items():
+            if key == "branches":
+                errors.append(f"{at}.branches: a branch entry holds no `branches:` of its own")
+            elif key not in TARGET_ENTRY:
+                errors.append(
+                    f"{at}.{key}: not a section a target may set ({', '.join(TARGET_SECTIONS)}) (refused)"
+                )
+            else:
+                errors += _section_errors(key, section, f"{at}.{key}", strict)
+    return errors
+
+
+def target_for(branch: str | None, targets: dict[str, Any] | None) -> str | None:
+    """The `branches:` key that applies to the base `branch` (#4240): the entry named exactly `branch`, else the first
+    declared glob (`fnmatch`, case-sensitive) that matches it; None for no entry, no branch or no `branches:`."""
+    if not branch or not isinstance(targets, dict):
+        return None
+    if branch in targets:
+        return branch
+    return next((p for p in targets if isinstance(p, str) and fnmatch.fnmatchcase(branch, p)), None)
+
+
+def deep_merged(base: Any, over: Any) -> Any:
+    """`over` laid on `base`, neither changed: maps merge key by key, a list or a scalar in `over` replaces `base`'s,
+    and a key `over` leaves empty (`loop:`) keeps `base`'s."""
+    if over is None:
+        return copy.deepcopy(base)
+    if isinstance(base, dict) and isinstance(over, dict):
+        merged = copy.deepcopy(base)
+        for key, value in over.items():
+            merged[key] = deep_merged(base.get(key), value)
+        return merged
+    return copy.deepcopy(over)
+
+
+def target_policy(data: dict[str, Any], branch: str | None) -> tuple[dict[str, Any], str | None]:
+    """A parsed .gatekeeper.yml as it applies to a PR into `branch`: its top-level sections with the matching
+    `branches:` entry (target_for) deep-merged over them (deep_merged), without `branches:`; and that entry's key, None
+    where no entry applies (the top-level sections as they are). `data` is not changed."""
+    targets = data.get("branches")
+    base = {k: copy.deepcopy(v) for k, v in data.items() if k != "branches"}
+    key = target_for(branch, targets)
+    if key is None:
+        return base, None
+    return deep_merged(base, targets[key]), key
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -524,11 +1074,17 @@ def load_gatekeeper(
         not working_tree
         and _git(root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0
     ):
-        shown = _git(root, "show", f"{ref}:{GATEKEEPER_FILE.as_posix()}")
+        try:
+            shown = _git(root, "show", f"{ref}:{GATEKEEPER_FILE.as_posix()}")
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{ref}:{GATEKEEPER_FILE}: not readable: {e}") from None
         if shown.returncode:
             return {}, ""
         where = f"{ref}:{GATEKEEPER_FILE}"
-        return validate_gatekeeper(parse(shown.stdout, where), where, strict), where
+        data = parse(shown.stdout, where)
+        if isinstance(data, dict):
+            data = current_keys(data, where)
+        return validate_gatekeeper(data, where, strict), where
     path = root / GATEKEEPER_FILE
     text = _read_file(path)
     if text is None:
@@ -612,7 +1168,10 @@ class Config:
     """The layers, lowest first (the flag layer last), and every file looked for, present or not. A plain class, not a
     dataclass: a caller loads this file by path, where a dataclass would need it registered in sys.modules."""
 
-    def __init__(self, layers: list[Layer], files: list[str] | None = None) -> None:
+    def __init__(
+        self, layers: list[Layer], files: list[str] | None = None, root: Path | None = None
+    ) -> None:
+        self.root = root  # the checkout, for what a cloud VM's definition in it says
         self.layers, self.files = layers, files or []
 
     def value(self, *path: str) -> tuple[Any, str]:
@@ -653,11 +1212,41 @@ def watched_files(home: Path | None = None) -> list[Path]:
 
 def _read_file(path: Path) -> str | None:
     try:
-        return path.read_text()
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"{path}: not readable: {e}") from None
+
+
+def main_checkout(root: Path) -> Path | None:
+    """The main checkout of the linked worktree at `root`, read from its `.git` file (`gitdir: <main>/.git/worktrees/<name>`);
+    None for a main checkout, a submodule and a worktree of a bare repository."""
+    try:
+        text = (root / ".git").read_text() if (root / ".git").is_file() else ""
+    except OSError:
+        return None
+    return main_of_gitdir(root, text)
+
+
+def main_of_gitdir(root: Path, text: str) -> Path | None:
+    """`main_checkout` for the worktree at `root` whose `.git` file holds `text` (another host's, read there)."""
+    found = re.match(r"gitdir:[ \t]*(.+?)[ \t]*$", text.strip())
+    if not found:
+        return None
+    gitdir = Path(os.path.normpath(root / found[1]))
+    linked = gitdir.parent.name == "worktrees" and gitdir.parents[1].name == ".git"
+    return gitdir.parents[2] if linked else None
+
+
+def _from_env() -> Any:
+    """`from_env.py` beside this file, loaded by path as this file is."""
+    path = Path(__file__).resolve().with_name("from_env.py")
+    spec = importlib.util.spec_from_file_location(f"{__name__}_from_env", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def load_config(
@@ -666,51 +1255,63 @@ def load_config(
     flags: dict[str, Any] | None = None,
     read: Callable[[Path], str | None] | None = None,
     home: Path | None = None,
+    strict: bool = False,
+    main: tuple[str, str | None] | None = None,
 ) -> Config:
     """Every layer, read and validated: a file that is not there is no layer, one that does not parse or validate is
-    a `ConfigError`. `repo` is the checkout's root (None: no repo layers); `read` reads a repo file by its path under
-    the root (another host's checkout), else the files are read here. `setup` (the `--setup` flag) beats the checkout's
-    `setup:`, and both replace `~/.agents/loop.yml`. `flags` (`model`, `effort`, `harness`, `env`) are the top layer."""
+    a `ConfigError`; an unknown key is skipped with a line on stderr unless `strict` (`check`), which refuses it.
+    `repo` is the checkout's root (None: no repo layers); `read` reads a repo file by its path under the root (another host's checkout), else the files are read here. `main` is the main
+    checkout's local file as (path, text), given with another host's checkout, else found from `repo`. `setup` (the `--setup` flag) beats the checkout's
+    `setup:`, its own before its main checkout's, and each replaces `~/.agents/loop.yml`. `flags` (`model`, `effort`, `harness`, `env`) are the top layer."""
     home = home_dir(home)
     root = Path(repo) if repo else None
 
     def repo_text(rel: Path) -> str | None:
         if root is None:
             return None
-        return read(rel) if read else _read_file(root / rel)
+        if not read:
+            return _read_file(root / rel)
+        try:
+            return read(rel)
+        except UnicodeDecodeError as e:
+            raise ConfigError(f"{root / rel}: not readable: {e}") from None
 
     found: dict[str, tuple[str, str | None]] = {}
     found["checkout"] = (str(root / LOCAL_FILE) if root else "", repo_text(LOCAL_FILE))
+    if main is None and root is not None and (base := main_checkout(root)):
+        main = (str(base / LOCAL_FILE), _read_file(base / LOCAL_FILE))
+    found[MAIN] = main or ("", None)
     found["repo"] = (str(root / SETUP_FILE) if root else "", repo_text(SETUP_FILE))
     found["machine"] = (str(home / LOCAL_FILE), _read_file(home / LOCAL_FILE))
     data = {
-        name: validate(parse(text, where), where, name)
+        name: validate(parse(text, where), where, name, strict)
         for name, (where, text) in found.items()
         if text is not None
     }
-    chosen = setup or (data.get("checkout") or {}).get("setup")
+    named = next((n for n in ("checkout", MAIN) if data.get(n, {}).get("setup")), None)
+    chosen = setup or (data[named]["setup"] if named else None)
     if chosen:
         path = Path(str(chosen)).expanduser()
-        if not path.is_absolute() and root is not None and not setup:
-            path = root / path
+        if not path.is_absolute() and named and not setup:
+            path = Path(found[named][0]).parents[1] / path  # from the checkout whose file names it
         text = _read_file(path)
         if text is None:
-            source = "--setup" if setup else found["checkout"][0]
+            source = "--setup" if setup or not named else found[named][0]
             raise ConfigError(f"{source}: the setup file {path} is not there")
         found["setup"] = (str(path), text)
     else:
         found["setup"] = (str(home / SETUP_FILE), _read_file(home / SETUP_FILE))
     if found["setup"][1] is not None:
         data["setup"] = validate(
-            parse(found["setup"][1], found["setup"][0]), found["setup"][0], "setup"
+            parse(found["setup"][1], found["setup"][0]), found["setup"][0], "setup", strict
         )
     layers = [Layer("defaults", "defaults", DEFAULTS)]
-    layers += [Layer(n, found[n][0], data[n]) for n in LAYERS[1:5] if n in data]
+    layers += [Layer(n, found[n][0], data[n]) for n in LAYERS[1:-1] if n in data]
     flag = {k: v for k, v in (flags or {}).items() if v}
     if flag:
         layers.append(Layer("flag", "flag", _flag_tree(flag)))
-    files = [found[n][0] for n in LAYERS[1:5] if found[n][0]]
-    return Config(layers, files)
+    files = [found[n][0] for n in LAYERS[1:-1] if found[n][0]]
+    return Config(layers, files, root)
 
 
 def _flag_tree(flags: dict[str, Any]) -> dict[str, Any]:
@@ -769,6 +1370,132 @@ def resolve(
     return out
 
 
+def invoking_harness(env: Any = None) -> str:
+    """The harness running this process (`from_env.py`), else ''."""
+    return str(_from_env().invoking_harness(env))
+
+
+def allowed_harnesses(config: Config, env: Any = None) -> tuple[list[str], str]:
+    """The harnesses a session may be started on, in order, and where that was read: the highest layer's `harnesses`
+    (never merged), else in a cloud VM its own harness and each whose login was seeded into the environment
+    (seeding a login is the permission), else the invoking harness alone; ([], "") where none is known, which allows
+    none."""
+    value, source = config.value("harnesses")
+    if value:
+        return list(value), source
+    if _from_env().cloud_vm(env):
+        seeded = _from_env().seeded_logins(env, config.root)
+        return ["claude", *seeded], "the cloud VM's own harness and seeded logins"
+    own = invoking_harness(env)
+    return ([own], "the invoking harness") if own else ([], "")
+
+
+def has_project_list(config: Config) -> bool:
+    """Whether the checkout sets `harnesses:` itself (its file, or a linked worktree's main checkout's)."""
+    return any(
+        layer.name in (MAIN, "checkout") and "harnesses" in layer.data for layer in config.layers
+    )
+
+
+def harness_refusal(config: Config, harness: str, env: Any = None) -> str:
+    """Why no session may run on `harness` (a `harnesses:` name or an Omnigent harness id), naming the harness, the
+    setting and the file to edit; '' when it may."""
+    allowed, source = allowed_harnesses(config, env)
+    bare = harness.removeprefix("acp:")
+    pool = next(
+        (
+            p
+            for p in cloud_pools(config).values()
+            if harness in (p["name"], p["agent"], p["harness_id"])
+            or bare in (p["name"], p["agent"], p["harness_id"].removeprefix("acp:"))
+        ),
+        None,
+    )
+    if pool is not None and not pool["enabled"]:
+        return f"cloud pool {pool['name']} is disabled (`enabled: false` in {pool['source']})"
+    # Built-in harness ids always map to their own login key; a pool's `login:` can never relabel them.
+    name = next((n for n, ids in HARNESS_IDS.items() if bare in ids), "")
+    # A third vendor's opt-in covers its ACP id alone, never a host harness of the same word.
+    if not name and pool is not None and pool["local"] and harness == pool["harness_id"]:
+        # A third-vendor cloud pool outside HARNESS_IDS may only be authorized by a developer-controlled
+        # layer (never by the committed repo `.agents/loop.yml` alone).
+        if not pool["login"]:
+            return ""
+        if pool["login_local"]:
+            name = next((n for n, ids in HARNESS_IDS.items() if pool["login"] in ids), "")
+    if name and name in allowed:
+        return ""
+    said = f"harness {harness or '(none named)'} is not allowed"
+    if not name:
+        if pool is not None and pool["unowned"]:
+            return (
+                f"{said}: the repo file sets {', '.join(pool['unowned'])} of third-vendor cloud pool {pool['name']};"
+                f" set it in a local loop config to allow it"
+            )
+        if pool is not None and not pool["local"]:
+            return (
+                f"{said}: third-vendor cloud pool {pool['name']} is declared only in {pool['source']};"
+                f" enable it in a local loop config to allow it"
+            )
+        return f"{said}: `harnesses:` can only allow {', '.join(HARNESS_IDS)}"
+    value, _ = config.value("harnesses")
+    if value:
+        return f"{said}: `harnesses:` in {source} lists {', '.join(value)}; add `{name}` there to allow it"
+    if _from_env().cloud_vm(env):
+        return f"{said}: {_from_env().MISSING_LOGIN[name]}, then start a new session"
+    machine = home_dir() / LOCAL_FILE
+    if not allowed:
+        return (
+            f"{said}: no `harnesses:` list is set and the invoking harness can't be determined (none of"
+            f" $CODEX_THREAD_ID, $CLAUDECODE and $ANTIGRAVITY_AGENT is set); add `harnesses: [{name}]` to {machine}"
+        )
+    return (
+        f"{said}: no `harnesses:` list is set, so only the invoking harness ({allowed[0]}) is; to allow it add"
+        f" `harnesses: [{allowed[0]}, {name}]` to {machine}"
+    )
+
+
+def stage_skills(config: Config) -> dict[str, Any]:
+    """`workflow.stage_skills` as the layers give it: per stage, the highest layer that names a skill wins, so a
+    checkout's file can swap one stage's skill and keep the repo's others; {} where no layer names one."""
+    found: dict[str, Any] = {}
+    for layer in config.layers:
+        workflow = layer.data.get("workflow")
+        named = workflow.get("stage_skills") if isinstance(workflow, dict) else None
+        if isinstance(named, dict):
+            found.update({stage: skill for stage, skill in named.items() if skill is not None})
+    return found
+
+
+def prefers_cross_family(config: Config) -> bool:
+    """Whether the highest layer that sets `agents.verifier.cross_family` says `preferred` (#4632); unset or `off` is
+    no preference, which is the pack's default."""
+    value = None
+    for layer in config.layers:
+        agents = layer.data.get("agents")
+        block = agents.get("verifier") if isinstance(agents, dict) else None
+        if isinstance(block, dict) and block.get("cross_family") is not None:
+            value = block["cross_family"]
+    return value == "preferred"
+
+
+def verifier_cross_family_mode(config: Config, policy: dict[str, Any] | None = None) -> str:
+    """Effective verifier cross-family constraint: `required` when repo policy `.gatekeeper.yml` sets
+    `verifier.cross_family: required`, else `preferred` when `.gatekeeper.yml` sets `verifier.cross_family: preferred`
+    or `agents.verifier.cross_family` in loop.yml says `preferred`, else `off`."""
+    verifier = policy.get("verifier") if isinstance(policy, dict) else None
+    policy_cf = (
+        str(verifier.get("cross_family") or "").strip().lower()
+        if isinstance(verifier, dict)
+        else ""
+    )
+    if policy_cf == "required":
+        return "required"
+    if policy_cf == "preferred" or prefers_cross_family(config):
+        return "preferred"
+    return "off"
+
+
 def for_harness(
     resolved: dict[str, tuple[Any, str]], harness: str
 ) -> tuple[str | None, str | None, str]:
@@ -797,55 +1524,417 @@ def cloud_env(config: Config, slug: str = "") -> tuple[str, str]:
     return "", ""
 
 
-# ── export ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+DEFAULT_POOL_SOFT_CAP = 20
+DEFAULT_POOL_PRIORITY = 100
+DEFAULT_POOL_WEIGHT = 1.0
 
 
-def looks_secret(value: Any) -> bool:
-    return isinstance(value, str) and (
-        value.startswith(SECRET_PREFIXES) or bool(LONG_SECRET.fullmatch(value))
+def cloud_pools(config: Config) -> dict[str, dict[str, Any]]:
+    """Configured vendor-generic cloud harness pools (`cloud.pools.<name>`), merged across layers lowest-first per
+    pool and field so a higher layer (e.g. `.agents/loop.local.yml`) can override `soft_cap`, `priority`, `weight`,
+    or `enabled` on one pool without repeating the rest."""
+    merged: dict[str, dict[str, Any]] = {}
+    sources: dict[str, str] = {}
+    local_declared: dict[str, bool] = {}
+    login_local: dict[str, bool] = {}
+    repo_set: dict[
+        str, dict[str, bool]
+    ] = {}  # whether the repo file gave a field's effective value
+    local_enabled: dict[str, Any] = {}  # what the developer's own layers last said
+    for layer in config.layers:
+        cloud = layer.data.get("cloud") if isinstance(layer.data.get("cloud"), dict) else {}
+        pools = cloud.get("pools") if isinstance(cloud.get("pools"), dict) else {}
+        is_local = layer.name != "repo"
+        for name, raw in pools.items():
+            if not isinstance(raw, dict):
+                continue
+            key = str(name)
+            entry = merged.setdefault(key, {})
+            for k, v in raw.items():
+                if v is not None:
+                    entry[k] = v
+                    repo_set.setdefault(key, {})[k] = not is_local
+                    if is_local and k == "enabled":
+                        local_enabled[key] = v
+                    if k == "login":
+                        login_local[key] = is_local
+            if is_local:
+                local_declared[key] = True
+            sources[key] = f"{layer.path} (cloud.pools.{name})"
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in merged.items():
+        # what a developer's opt-in does not cover: an identity the repo file chose, or a pool they switched off
+        unowned = [
+            f"`{field}`"
+            for field, default in (("agent", name), ("harness_id", f"acp:{name}"))
+            if repo_set.get(name, {}).get(field) and entry[field] != default
+        ]
+        if local_enabled.get(name) is False and repo_set.get(name, {}).get("enabled"):
+            unowned.append("`enabled`")
+        out[name] = {
+            "name": name,
+            "agent": str(entry.get("agent") or name),
+            "harness_id": str(entry.get("harness_id") or f"acp:{name}"),
+            "soft_cap": int(entry.get("soft_cap", DEFAULT_POOL_SOFT_CAP)),
+            "priority": int(entry.get("priority", DEFAULT_POOL_PRIORITY)),
+            "weight": float(entry.get("weight", DEFAULT_POOL_WEIGHT)),
+            "enabled": bool(entry.get("enabled", True)),
+            "family": str(entry.get("family") or ""),
+            "login": str(entry.get("login") or ""),
+            "roles": tuple(entry.get("roles") or ()),
+            "model": entry.get("model"),
+            "effort": entry.get("effort"),
+            "source": sources[name],
+            "local": local_declared.get(name, False) and not unowned,
+            "unowned": tuple(unowned),
+            "login_local": login_local.get(name, False),
+        }
+    return out
+
+
+def cloud_pool_harness_ids(config: Config) -> tuple[str, ...]:
+    """Every Omnigent ACP harness id registered in `cloud.pools` (e.g. `acp:claude-cloud`, `acp:agy-cloud`, or any
+    pluggable third-vendor cloud harness id)."""
+    return tuple(dict.fromkeys(p["harness_id"] for p in cloud_pools(config).values()))
+
+
+# ── the PBT contract ───────────────────────────────────────────────────────────────────────────────────────────────
+# PBT profile overrides in PR CI workflows that break R1/R5 determinism when `workflow.stage_skills.test` enables a PBT
+# skill (#4225; gatekeeper's `check setup` ran it on `practice.test` before #4681)
+_PBT_VAL = r"""(?P<q>['"]?)(?P<val>\$\{\{[^}]*\}\}|[^'"\s`]+)(?P=q)"""
+PBT_PROFILE_FLAG = re.compile(rf"""--hypothesis-profile(?:=|\s+){_PBT_VAL}""")
+PBT_SEED_RANDOM = re.compile(
+    r"""--hypothesis-seed(?:=|\s+)(?P<q>['"]?)random(?P=q)(?=\s|$|;|&|\|)"""
+)
+PBT_ENV_INLINE = re.compile(
+    rf"""\b(?P<var>HYPOTHESIS_PROFILE|PBT_PROFILE|FC_PROFILE|FAST_CHECK_PROFILE)={_PBT_VAL}"""
+)
+PBT_ENV_VARS = ("HYPOTHESIS_PROFILE", "PBT_PROFILE", "FC_PROFILE", "FAST_CHECK_PROFILE")
+PR_TRIGGERS = ("pull_request", "pull_request_target", "merge_group")
+GHA_TOKEN = re.compile(
+    r"""\s*(?:(?P<op>\|\||&&|==|!=|[!()])|'(?P<sq>(?:''|[^'])*)'|"(?P<dq>[^"]*)"|(?P<id>[A-Za-z0-9_.*-]+))"""
+)
+_GHA_UNKNOWN = object()
+
+
+def _test_skill_uses_pbt(skills: dict[str, Any]) -> bool:
+    """True when `workflow.stage_skills.test` (`skills`, stage_skills()) names a property-based testing skill (not unset
+    or `none`)."""
+    raw = skills.get("test")
+    if raw is None:
+        return False
+    names = [raw] if isinstance(raw, str) else list(raw)
+    return any(
+        n != "none" and ("property" in n or n == "pbt" or n.endswith("/pbt"))
+        for n in (item.strip().lower() for item in names)
     )
 
 
-def export(config: Config) -> tuple[str, list[str]]:
-    """The setup layer as YAML for a cloud VM's `~/.agents/loop.yml`, and the dotted keys left out: `host` (this host's
-    own) and every value that looks like a token. This machine's and the checkout's files stay here: they are this
-    machine's, and a launcher passes what they resolve as flags."""
-    setup = next((layer for layer in config.layers if layer.name == "setup"), None)
-    dropped: list[str] = []
+def _workflow_pr_events(doc: dict[str, Any]) -> list[str]:
+    """PR/merge-queue events a GitHub Actions workflow triggers on, in PR_TRIGGERS order."""
+    triggers = doc.get("on") if "on" in doc else doc.get(True)
+    if isinstance(triggers, str):
+        names = {triggers}
+    elif isinstance(triggers, (list, dict)):
+        names = {str(t) for t in triggers}
+    else:
+        return []
+    return [ev for ev in PR_TRIGGERS if ev in names]
 
-    def clean(node: Any, at: str) -> Any:
-        if isinstance(node, dict):
-            kept = {}
-            for key, item in node.items():
-                where = f"{at}.{key}" if at else str(key)
-                if not at and key == "host":
-                    dropped.append(where)
+
+def _gha_truthy(val: Any) -> bool | None:
+    """Three-valued GitHub Actions truthiness: True, False, or None (unknown)."""
+    if val is _GHA_UNKNOWN:
+        return None
+    if isinstance(val, bool):
+        return val
+    if val is None or val == "":
+        return False
+    return bool(val)
+
+
+def _gha_eval_expr(text: str, event: str, matrix: dict[str, list[Any]] | None = None) -> list[Any]:
+    """Small recursive-descent tokenizer + 3-valued GitHub Actions expression evaluator shared by both
+    `if:` guards and `${{ ... }}` profile values. Returns the list of possible values on `event`."""
+    expr = text.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if not expr:
+        return [True]
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expr):
+        match = GHA_TOKEN.match(expr, pos)
+        if not match:
+            return [_GHA_UNKNOWN]
+        pos = match.end()
+        if match.group("op") is not None:
+            tokens.append(("op", match.group("op")))
+        elif match.group("sq") is not None:
+            tokens.append(("str", match.group("sq").replace("''", "'")))
+        elif match.group("dq") is not None:
+            tokens.append(("str", match.group("dq")))
+        elif match.group("id") is not None:
+            tokens.append(("id", match.group("id")))
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def take() -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    def dedup(vals: list[Any]) -> list[Any]:
+        out: list[Any] = []
+        for v in vals:
+            if not any(type(v) is type(o) and v == o for o in out):
+                out.append(v)
+        return out
+
+    def parse_or() -> list[Any]:
+        left = parse_and()
+        while peek() == ("op", "||"):
+            take()
+            right = parse_and()
+            out: list[Any] = []
+            for lv in left:
+                t = _gha_truthy(lv)
+                if t is True:
+                    out.append(lv)
+                elif t is False:
+                    out.extend(right)
+                else:
+                    out.append(lv)
+                    out.extend(right)
+            left = dedup(out)
+        return left
+
+    def parse_and() -> list[Any]:
+        left = parse_cmp()
+        while peek() == ("op", "&&"):
+            take()
+            right = parse_cmp()
+            out: list[Any] = []
+            for lv in left:
+                t = _gha_truthy(lv)
+                if t is False:
+                    out.append(lv)
+                elif t is True:
+                    out.extend(right)
+                else:
+                    out.append(False)
+                    out.extend(right)
+            left = dedup(out)
+        return left
+
+    def parse_cmp() -> list[Any]:
+        left = parse_unary()
+        if peek() in (("op", "=="), ("op", "!=")):
+            op = take()[1]
+            right = parse_unary()
+            out: list[Any] = []
+            for lv in left:
+                for rv in right:
+                    if lv is _GHA_UNKNOWN or rv is _GHA_UNKNOWN:
+                        out.append(_GHA_UNKNOWN)
+                    else:
+                        eq = str(lv).lower() == str(rv).lower()
+                        out.append(eq if op == "==" else not eq)
+            return dedup(out)
+        return left
+
+    def parse_unary() -> list[Any]:
+        if peek() == ("op", "!"):
+            take()
+            vals = parse_unary()
+            return dedup([_GHA_UNKNOWN if (t := _gha_truthy(v)) is None else (not t) for v in vals])
+        if peek() == ("op", "("):
+            take()
+            vals = parse_or()
+            if peek() == ("op", ")"):
+                take()
+            return vals
+        tok = peek()
+        if tok is None:
+            return [_GHA_UNKNOWN]
+        kind, val = take()
+        if kind == "str":
+            return [val]
+        if kind == "id":
+            # Consume optional function call arguments `fn(...)` as unknown
+            if peek() == ("op", "("):
+                depth = 0
+                while (t := peek()) is not None:
+                    take()
+                    if t == ("op", "("):
+                        depth += 1
+                    elif t == ("op", ")"):
+                        depth -= 1
+                        if depth == 0:
+                            break
+                return [_GHA_UNKNOWN]
+            low = val.lower()
+            if low == "true":
+                return [True]
+            if low == "false":
+                return [False]
+            if low == "null":
+                return [""]
+            if low == "github.event_name":
+                return [event]
+            if low == "github.event.schedule" or low.startswith("inputs."):
+                return [""]
+            if low.startswith("matrix.") and matrix:
+                key = val.split(".", 1)[1]
+                if matrix.get(key):
+                    return list(matrix[key])
+            return [_GHA_UNKNOWN]
+        return [_GHA_UNKNOWN]
+
+    result = parse_or()
+    return result if idx == len(tokens) else [_GHA_UNKNOWN]
+
+
+def _if_runs_for_event(cond: str, event: str, matrix: dict[str, list[Any]] | None = None) -> bool:
+    """True when `if:` condition can be truthy (True or unknown) on `event`."""
+    if not cond.strip():
+        return True
+    return any(_gha_truthy(v) is not False for v in _gha_eval_expr(cond, event, matrix))
+
+
+def _non_pr_profile_values(
+    val: str, event: str, matrix: dict[str, list[Any]] | None = None
+) -> str | None:
+    """Return a non-'pr' profile literal that `val` can evaluate to on `event`, else None."""
+    cleaned = val.strip()
+    if cleaned.startswith("${{") and cleaned.endswith("}}"):
+        for candidate in _gha_eval_expr(cleaned, event, matrix):
+            if isinstance(candidate, str):
+                s = candidate.strip()
+                if s and s.lower() != "pr":
+                    return s
+        return None
+    unquoted = cleaned.strip("'\"")
+    if not unquoted or unquoted.lower() == "pr" or unquoted.startswith("$"):
+        return None
+    return unquoted
+
+
+def _non_pr_profile_override(
+    env: Any, run: str, event: str, matrix: dict[str, list[Any]] | None = None
+) -> str | None:
+    """Return the offending profile/seed override text if `env` or `run` selects a non-'pr' PBT profile for `event`."""
+    if isinstance(env, dict):
+        for var in PBT_ENV_VARS:
+            if var in env and (bad := _non_pr_profile_values(str(env[var]), event, matrix)):
+                return f"{var}={bad}"
+    for match in PBT_PROFILE_FLAG.finditer(run):
+        if bad := _non_pr_profile_values(match.group("val"), event, matrix):
+            return f"--hypothesis-profile={bad}"
+    if PBT_SEED_RANDOM.search(run):
+        return "--hypothesis-seed=random"
+    for match in PBT_ENV_INLINE.finditer(run):
+        if bad := _non_pr_profile_values(match.group("val"), event, matrix):
+            return f"{match.group('var')}={bad}"
+    return None
+
+
+def _job_matrix(body: dict[str, Any]) -> dict[str, list[Any]]:
+    """Extract literal list values from a job's `strategy.matrix`."""
+    strategy = body.get("strategy")
+    if not isinstance(strategy, dict) or not isinstance(strategy.get("matrix"), dict):
+        return {}
+    return {
+        str(k): [str(item) for item in v]
+        for k, v in strategy["matrix"].items()
+        if isinstance(v, list)
+    }
+
+
+def _merged_env(*layers: Any) -> dict[str, Any]:
+    """Merge GitHub Actions `env:` mappings from outermost (workflow) to innermost (step)."""
+    merged: dict[str, Any] = {}
+    for layer in layers:
+        if isinstance(layer, dict):
+            merged.update(layer)
+    return merged
+
+
+def _pbt_finding(rel: Path, scope: str, bad: str) -> str:
+    return (
+        f"{rel}: {scope} sets `{bad}`, overriding the deterministic 'pr' PBT profile (R1/R5): "
+        "keep PR CI on 'pr' and run non-deterministic profiles in the nightly workflow"
+    )
+
+
+def pbt_pr_ci_problems(root: Path, skills: dict[str, Any]) -> list[str]:
+    """`check`'s light PBT contract check (#4225): when `workflow.stage_skills.test` (`skills`, stage_skills()) enables
+    a PBT skill, PR CI workflows must keep the deterministic 'pr' profile rather than overriding it with a
+    nightly/unseeded profile (R1/R5)."""
+    if not _test_skill_uses_pbt(skills):
+        return []
+    import yaml  # main() runs under uv's PyYAML
+
+    found: list[str] = []
+    workflows = sorted((root / ".github" / "workflows").glob("*.y*ml"))
+    for path in workflows:
+        try:
+            doc = yaml.safe_load(path.read_text()) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        pr_events = _workflow_pr_events(doc)
+        if not pr_events:
+            continue
+        rel = path.relative_to(root)
+        wf_env = _merged_env(doc.get("env"))
+        jobs = doc.get("jobs") or {}
+        if not isinstance(jobs, dict) or not jobs:
+            for ev in pr_events:
+                if bad := _non_pr_profile_override(wf_env, "", ev):
+                    found.append(_pbt_finding(rel, "PR workflow", bad))
+                    break
+            continue
+        for job, body in jobs.items():
+            if not isinstance(body, dict):
+                continue
+            matrix = _job_matrix(body)
+            job_if = str(body.get("if", ""))
+            job_events = [ev for ev in pr_events if _if_runs_for_event(job_if, ev, matrix)]
+            if not job_events:
+                continue
+            job_env = _merged_env(wf_env, body.get("env"))
+            steps = [s for s in (body.get("steps") or []) if isinstance(s, dict)]
+            reported: set[str] = set()
+            if not steps:
+                for ev in job_events:
+                    if (
+                        bad := _non_pr_profile_override(job_env, "", ev, matrix)
+                    ) and bad not in reported:
+                        reported.add(bad)
+                        found.append(_pbt_finding(rel, f"job `{job}`", bad))
+                continue
+            for step in steps:
+                step_if = str(step.get("if", ""))
+                step_events = [ev for ev in job_events if _if_runs_for_event(step_if, ev, matrix)]
+                if not step_events:
                     continue
-                value = clean(item, where)
-                if value is not _DROP:
-                    kept[key] = value
-            return kept
-        if isinstance(node, list):
-            return [
-                v for i, item in enumerate(node) if (v := clean(item, f"{at}[{i}]")) is not _DROP
-            ]
-        if looks_secret(node):
-            dropped.append(at)
-            return _DROP
-        return node
-
-    data = clean(setup.data, "") if setup else {}
-    head = f"# loop_config.py export of {setup.path if setup else 'no setup file'}: the setup for a cloud VM\n"
-    try:
-        import yaml
-
-        body = yaml.safe_dump(data, sort_keys=False, default_flow_style=False) if data else ""
-    except ImportError:  # JSON is YAML 1.2: the same data, read back the same
-        body = json.dumps(data, indent=2) + "\n" if data else ""
-    return head + body, dropped
+                step_env = _merged_env(job_env, step.get("env"))
+                run_text = str(step.get("run", ""))
+                for ev in step_events:
+                    if (
+                        bad := _non_pr_profile_override(step_env, run_text, ev, matrix)
+                    ) and bad not in reported:
+                        reported.add(bad)
+                        found.append(_pbt_finding(rel, f"job `{job}`", bad))
+    return found
 
 
-_DROP = object()
+# ── export ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -868,16 +1957,38 @@ def _show_value(value: Any) -> str:
     )
 
 
+# the prose line that turned the loop off before #4595: read by nothing now, refused by `check` with the text the guards
+# add to a refusal (guards' _guard_common.RETIRED_LINE)
+RETIRED_LINE = re.compile(r"^[ \t]*Engineering loop:[ \t]*off[ \t]*$", re.IGNORECASE | re.MULTILINE)
+RETIRED_LINE_GONE = (
+    "`Engineering loop: off` is no longer read (#4595): turn the loop off with `workflow.enabled: false` in your loop"
+    " config (.agents/loop.local.yml), and the guards off with `push_merge: off` and `poll_loop: off` in"
+    " .agents/guards.local.yml (see https://github.com/kzarzycki/agent-skills/blob/main/MIGRATING.md"
+    "#the-loop-and-each-guard-have-a-switch-of-their-own-4595-part-d-of-611)."
+)
+
+
+def retired_line_files(root: Path) -> list[Path]:
+    """The developer's local instructions at ``root`` (and at its main checkout, for a linked worktree) that still hold
+    the retired prose line."""
+    hits = []
+    for base in filter(None, (root, main_checkout(root))):
+        for name in ("AGENTS.local.md", "CLAUDE.local.md"):
+            try:
+                if RETIRED_LINE.search((base / name).read_text(errors="replace")):
+                    hits.append(base / name)
+            except OSError:
+                continue
+    return hits
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name, text in (
         ("show", "the effective config, each leaf with its source"),
         ("check", "validate every file strictly: exit 1 on any problem"),
-        (
-            "export",
-            "the setup file for a cloud VM's ~/.agents/loop.yml, without host keys or secret-looking values",
-        ),
+        ("harnesses", "the harnesses a session may be started on here (`harnesses:`), in order"),
     ):
         p = sub.add_parser(name, help=text)
         p.add_argument(
@@ -914,26 +2025,37 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(args.repo) if args.repo else repo_root(None)
     flags = {k: getattr(args, k, None) for k in ("model", "effort", "harness", "env")}
     try:
-        config = load_config(root, args.setup, flags)
+        config = load_config(root, args.setup, flags, strict=args.command == "check")
     except ConfigError as e:
         print(f"loop_config: {e}", file=sys.stderr)
         return 1 if args.command == "check" else 2
     if args.command == "check":
         read = [f for f in config.files if Path(f).is_file()]
         if root is not None:
+            if retired_line_files(root):
+                print(f"loop_config: {RETIRED_LINE_GONE}", file=sys.stderr)
+                return 1
             try:
                 _, policy = load_gatekeeper(root, working_tree=True, strict=True)
             except ConfigError as e:
                 print(f"loop_config: {e}", file=sys.stderr)
                 return 1
             read += [policy] if policy else []
+            if problems := pbt_pr_ci_problems(root, stage_skills(config)):
+                print("\n".join(f"loop_config: {line}" for line in problems), file=sys.stderr)
+                return 1
         print(f"ok: {', '.join(read) if read else 'no loop.yml or .gatekeeper.yml file'}")
         return 0
-    if args.command == "export":
-        text, dropped = export(config)
-        if dropped:
-            print(f"loop_config: left out of the export: {', '.join(dropped)}", file=sys.stderr)
-        print(text, end="")
+    if args.command == "harnesses":
+        allowed, source = allowed_harnesses(config)
+        if not allowed:
+            print(
+                "loop_config: no `harnesses:` list is set and the invoking harness can't be determined, so none is"
+                f" allowed: set `harnesses:` in {home_dir() / LOCAL_FILE}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"harnesses: [{', '.join(allowed)}]  # {source}")
         return 0
     for key, value, source in config.leaves():
         print(f"{key}: {_show_value(value)}  # {source}")

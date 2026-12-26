@@ -25,7 +25,11 @@ Steps, each skipped when in use:
                 `Restart=always` loop): named with their last journal line to the chief of staff, once per unit and state
   temp          directories this user owns directly under /var/tmp and $TMPDIR (default /tmp) that no process has open and
                 nothing in changed for over 3 days (24 h for a test run's prefixed scratch, as agent-task-bin-), with
-                their size; a held-open or other user's one is kept and named; macOS's com.apple.* are skipped silently
+                their size; a held-open or other user's one is kept and named; macOS's com.apple.* and `restricted` ones are skipped silently,
+                and one in its per-user $TMPDIR that it refuses to remove (EPERM) is named, not a failure
+  strays        asked about, never stopped: Omnigent tmux servers with no pane (ppid 1, no child process), compose containers
+                up over 24 h whose working dir is under a temp folder (skipped with no Docker daemon), and an fseventsd whose
+                memory footprint (`top`, compressed memory counted) is over --fseventsd-gb (default 4)
   caches        each tool's own command (uv, pnpm, npm, go, pre-commit, brew, and docker's
                 build cache unused for 24 h)
   sessions      once a day, Omnigent sessions idle over a day, archived through omnigent-agents' finish_delivered
@@ -46,6 +50,8 @@ Log: ~/.local/state/agent-hygiene/<UTC time>.log. Exit 0 done, 2 under the floor
 was told), 1 a step, the process scan or the message failed. Without a process scan nothing is removed.
 """
 import argparse
+import calendar
+import errno
 import filecmp
 import getpass
 import hashlib
@@ -55,6 +61,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -206,6 +213,66 @@ def dead_terminals(run):
         run.say(f'WARN terminals: {zombies} zombies')
     if limit and ptys > 0.8 * limit:
         run.say(f'WARN terminals: {ptys} ptys of {limit}, another source is leaking them')
+
+
+TMUX_SERVER = re.compile(r'tmux\b.*\s-S\s*(\S*/omnigent-terminal-[^/\s]+/tmux\.sock)')
+FSEVENTSD = re.compile(r'(^|/)fseventsd(\s|$)')
+TOP_MEM = re.compile(r'^\s*(\d+(?:\.\d+)?)([KMGT])[+-]?\s*$')
+LEFTOVER_HOURS = 24  # a temp-dir test container up longer than this is leftover
+LABEL = 'com.docker.compose.project.working_dir'
+
+
+def footprint(pid):
+    """Bytes of memory footprint of a process, compressed memory counted (ps RSS leaves it out), from the
+    last line of `top -l 1 -pid <pid> -stats mem` ("6543M", "4G+"); None when top fails or says something else."""
+    lines = (sh(['top', '-l', '1', '-pid', str(pid), '-stats', 'mem']) or '').split('\n')
+    found = next((m for line in reversed(lines) if line.strip() and (m := TOP_MEM.match(line))), None)
+    return found and float(found[1]) * 1024 ** ('KMGT'.index(found[2]) + 1)
+
+
+def leftover_containers(run, asks):
+    """Ask about running containers up over LEFTOVER_HOURS whose compose working dir is under a temp folder: a test
+    that skipped its teardown keeps a Docker VM holding gigabytes for a tiny idle container. Report only; nothing is
+    stopped, since only the owner knows if one is wanted. Skipped quietly when no Docker daemon answers."""
+    if not shutil.which('docker') or sh(['docker', 'info']) is None:
+        return
+    ids = (sh(['docker', 'ps', '-q']) or '').split()
+    rows = sh(['docker', 'inspect', '--format', '{{.Name}}\t{{.State.StartedAt}}\t{{index .Config.Labels "' + LABEL + '"}}', *ids]) if ids else ''
+    roots = {os.path.realpath(r) for r in ('/tmp', '/private/var/folders', os.environ.get('TMPDIR') or '/tmp')}
+    for row in (rows or '').splitlines():
+        name, started, where = (row.split('\t') + ['', '', ''])[:3]
+        name = name.lstrip('/')
+        try:
+            since = calendar.timegm(time.strptime(started[:19], '%Y-%m-%dT%H:%M:%S'))
+        except ValueError:
+            continue
+        real, hours = os.path.realpath(where) if where else '', (time.time() - since) / 3600
+        if hours > LEFTOVER_HOURS and any(real == r or real.startswith(r + '/') for r in roots):
+            run.say(f'LEFTOVER container {name}: compose dir {where}, up {hours / 24:.1f} days')
+            # the ask names the start time, not the uptime: the same text each run keeps it asked once
+            asks.append(f'container {name} (compose dir {where}) has run since {started[:16]}Z, over {LEFTOVER_HOURS} h, '
+                        f'from a test that skipped teardown: `docker stop {name}` and `docker compose down` there end it')
+
+
+def stray_processes(run, asks, fseventsd_gb):
+    """Ask about this user's empty Omnigent tmux servers (ppid 1, no child: no pane left) and about an fseventsd whose
+    memory footprint is over fseventsd_gb. Report only: nothing proves an empty server is never reattached, and
+    restarting fseventsd needs root."""
+    rows = listing()
+    if rows is None:
+        run.failed = True
+        run.say('FAIL stray processes: ps failed')
+        return
+    parents = {r[1] for r in rows}
+    for pid, ppid, uid, _, _, command in rows:
+        if ppid == 1 and uid == os.getuid() and pid not in parents and (m := TMUX_SERVER.search(command)):
+            run.say(f'EMPTY tmux server {pid}: {m[1]}')
+            asks.append(f'empty Omnigent tmux server {pid} (socket {m[1]}): no pane is left, so it holds nothing; '
+                        f'`tmux -S {m[1]} kill-server` ends it')
+        elif ppid == 1 and FSEVENTSD.search(command) and shutil.which('top') and (size := footprint(pid)) and size > fseventsd_gb * GB:
+            run.say(f'LARGE fseventsd {pid}: footprint {size / GB:.1f} GB (limit {fseventsd_gb:g})')
+            asks.append(f'fseventsd {pid} has a memory footprint over {int(size // GB)} GB, compressed memory counted (limit '
+                        f'{fseventsd_gb:g} GB), which fills swap and loads the machine: run `sudo killall fseventsd` or reboot')
 
 
 def attempt(args, timeout):
@@ -722,6 +789,25 @@ TEST_PREFIXES = (
     'code-mode-check-', 'playwright-artifacts-', 'cloud-verifier-', 'terraform-task-bin-', 'tmp.', 'TemporaryDirectory.',
 )
 OS_OWNED_PREFIX = 'com.apple.'  # macOS's own folders: protected, never ours to sweep, so not even named
+SF_RESTRICTED = 0x00080000  # macOS's `restricted` file flag (`ls -lO`): System Integrity Protection guards the entry
+MACOS_USER_TEMP = re.compile(r'/var/folders/[^/]+/[^/]+/T$')  # macOS's per-user $TMPDIR, which its own daemons share
+
+
+def restricted(info):
+    """Whether a lstat result carries macOS's `restricted` flag (st_flags exists on macOS and BSD, not on Linux)."""
+    return bool(getattr(info, 'st_flags', 0) & getattr(stat, 'SF_RESTRICTED', SF_RESTRICTED))
+
+
+def refused_by_macos(root, path, error):
+    """Whether macOS itself refused to remove an entry of its per-user $TMPDIR. System daemons keep folders there under the
+    user's uid, and not every protected one carries the `restricted` flag. Missing permissions are EACCES, not EPERM, and
+    a TEST_PREFIXES entry is the account's own: both stay failures."""
+    return (
+        sys.platform == 'darwin'
+        and error.errno == errno.EPERM
+        and bool(MACOS_USER_TEMP.search(str(root)))
+        and not path.name.startswith(TEST_PREFIXES)
+    )
 
 
 def temp_roots():
@@ -750,7 +836,8 @@ def tree_state(path):
 def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=TEST_IDLE_HOURS):
     """Directories this user owns directly under the temp folders that no process holds and nothing changed in for more
     than idle_days (test_idle_hours for one named by a TEST_PREFIXES prefix): removed, each with its size. Kept and
-    named: one a process holds, another user's. com.apple.* folders are skipped without a word."""
+    named: one a process holds, another user's, one macOS refuses to remove. com.apple.* and `restricted`-flagged
+    folders are skipped without a word."""
     now = time.time()
     cutoff, test_cutoff = now - idle_days * 86400, now - test_idle_hours * 3600
     for root in temp_roots() if roots is None else roots:
@@ -763,7 +850,7 @@ def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=
                 info = path.lstat()
             except OSError:
                 continue
-            if path.is_symlink() or not path.is_dir() or path.name.startswith(OS_OWNED_PREFIX):
+            if path.is_symlink() or not path.is_dir() or path.name.startswith(OS_OWNED_PREFIX) or restricted(info):
                 continue  # files, links to elsewhere and the OS's own folders are not swept
             if info.st_uid != os.getuid():
                 run.say(f'skip tmp {path}: owned by another user')
@@ -779,6 +866,9 @@ def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=
                 try:
                     shutil.rmtree(path)
                 except OSError as error:
+                    if refused_by_macos(root, path, error):
+                        run.say(f'skip tmp {path}: macOS protects it ({error})')
+                        continue
                     run.failed = True
                     run.say(f'FAIL tmp {path}: {error}')
                     continue
@@ -937,15 +1027,32 @@ def serves(root, procs):
 
 def installer(root):
     """(command, what is missing) for installing a checkout's agent skills from its committed lock: its sync task when
-    its mise.toml has one (frozen: the task also checks nothing it owns changed), else `apm install --frozen`. Both
-    None when it has no APM lock; command None with a reason when the tool it needs is not on PATH."""
+    mise defines one in the checkout itself (frozen: the task also checks nothing it owns changed), else
+    `apm install --frozen` (through mise when mise manages apm, else on PATH). Both None when it has no APM lock;
+    command None with a reason when the tool it needs is unavailable or mise cannot say which tasks it has."""
     if not (root / 'apm.yml').is_file() or not (root / LOCK).is_file():
         return None, None
-    mise = head(root / 'mise.toml').decode(errors='replace')
-    if task := re.search(r'^\[tasks\.["\']?(agent[-:]sync)["\']?\]', mise, re.M):
-        if shutil.which('mise'):
-            return ['mise', 'run', task.group(1), '--frozen'], None
-        return None, f'its `{task.group(1)}` task needs mise, which is not on PATH'
+    has_mise_toml = (root / 'mise.toml').is_file()
+    mise = head(root / 'mise.toml').decode(errors='replace') if has_mise_toml else ''
+    inline_task = re.search(r'^\[tasks\.["\']?(agent[-:]sync)["\']?\]', mise, re.MULTILINE)
+    if shutil.which('mise'):
+        if inline_task:
+            return ['mise', 'run', inline_task.group(1), '--frozen'], None
+        if has_mise_toml:
+            listed = sh(['mise', 'tasks', 'ls', '--json', '--hidden'], cwd=root)
+            if listed is None:  # an untrusted or unparseable config: it may hold the sync task
+                return None, '`mise tasks ls` fails there (an untrusted or unreadable mise config?)'
+            # mise also lists parent folders' and the global config's tasks, which would install somewhere else
+            names = {name for task in json.loads(listed)
+                     if Path(task['source']).resolve().is_relative_to(root.resolve())
+                     for name in (task['name'], *task['aliases'])}
+            for name in ('agent-sync', 'agent:sync'):
+                if name in names:
+                    return ['mise', 'run', name, '--frozen'], None
+            if (sh(['mise', 'which', 'apm'], cwd=root) or '').strip():
+                return ['mise', 'exec', '--', 'apm', 'install', '--frozen'], None
+    elif inline_task:
+        return None, f'its `{inline_task.group(1)}` task needs mise, which is not on PATH'
     if shutil.which('apm'):
         return ['apm', 'install', '--frozen'], None
     return None, 'it has no agent-sync mise task, and apm is not on PATH'
@@ -1258,6 +1365,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--floor-gb', type=float, default=20)
+    parser.add_argument('--fseventsd-gb', type=float, default=4, help='ask when fseventsd\'s memory footprint is over this')
     parser.add_argument('--idle-days', type=float, default=14)
     parser.add_argument('--dev', type=Path, default=HOME / 'dev')
     parser.add_argument('--hold-asks', action='store_true',
@@ -1298,6 +1406,7 @@ def main():
         run.say('FAIL process scan: lsof or ps failed; worktrees, environments and caches left alone')
     else:
         dead_terminals(run)
+        stray_processes(run, asks, args.fseventsd_gb)
         if args.dev.is_dir():
             found = checkouts(args.dev.resolve())
             worktrees(run, found, args.dev.resolve(), procs, asks)
@@ -1308,6 +1417,7 @@ def main():
     # Caches last: a pnpm node_modules is an APFS clone of the store, so removing one frees its
     # blocks only once `pnpm store prune` drops the store's copy.
     if procs is not None:
+        leftover_containers(run, asks)
         caches(run, procs[1], asks)
     try:  # simulator devices hold app data, so they are asked about, never deleted
         devices = json.loads(sh(['xcrun', 'simctl', 'list', 'devices', 'unavailable', '-j']) or '{}')

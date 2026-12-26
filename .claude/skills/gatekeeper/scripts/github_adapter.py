@@ -69,7 +69,7 @@ THREADS = "reviewThreads(first: 100) { totalCount nodes { isResolved comments(fi
 
 PULL = f"""id number url title isCrossRepository author {{ __typename login }} {ASSIGNEES} state isDraft mergeable autoMergeRequest {{ enabledAt }} isInMergeQueue body baseRefName baseRefOid headRefName headRefOid baseRepository {{ nameWithOwner defaultBranchRef {{ name }} }} labels(first: 50) {{ nodes {{ name }} }} comments(last: 100) {{ totalCount nodes {{ {NOTE} }} }}
   files(first: 100) {{ totalCount nodes {{ path changeType additions deletions }} }} latestReviews(first: 100) {{ nodes {{ state author {{ login }} }} }}
-  reviews(last: 100) {{ totalCount nodes {{ author {{ login }} state body submittedAt commit {{ oid }} comments(first: 100) {{ nodes {{ body }} }} }} }}
+  reviews(last: 100) {{ totalCount nodes {{ author {{ __typename login }} state body submittedAt commit {{ oid }} comments(first: 100) {{ nodes {{ body }} }} }} }}
   {THREADS}
   authored: commits(first: 100) {{ totalCount nodes {{ commit {{ author {{ user {{ login }} }} committer {{ user {{ login }} }} }} }} }}
   timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {{ nodes {{ __typename
@@ -78,7 +78,7 @@ PULL = f"""id number url title isCrossRepository author {{ __typename login }} {
   removals: timelineItems(last: 50, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {{ nodes {{
     ... on RemovedFromMergeQueueEvent {{ reason createdAt beforeCommit {{ oid }} }} }} }}
   commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ contexts(first: 100) {{ totalCount nodes {{
-    __typename ... on CheckRun {{ name status conclusion startedAt completedAt checkSuite {{ status workflowRun {{ workflow {{ name }} }} }} }}
+    __typename ... on CheckRun {{ databaseId name status conclusion startedAt completedAt checkSuite {{ status workflowRun {{ workflow {{ name }} }} }} }}
     ... on StatusContext {{ context state createdAt targetUrl }} }} }} }} }} }} }}
   closingIssuesReferences(first: 50) {{ nodes {{ repository {{ nameWithOwner }} {ISSUE} }} }}"""
 
@@ -418,11 +418,12 @@ quota_left: dict[str, tuple[float, int, int, int]] = {}
 
 
 def forget() -> None:
-    """Drop every answer this run kept: viewer's login, `kept`, `reads`, `files_read`, `failed`, `throttled_reads` and the guard's last quota readings; and end any wait
-    (wait_until), so no guard runs."""
+    """Drop every answer this run kept: viewer's login, `default_branches`, `kept`, `reads`, `files_read`, `failed`,
+    `throttled_reads` and the guard's last quota readings; and end any wait (wait_until), so no guard runs."""
     global wait_until
     wait_until = None
     viewer_login.clear()
+    default_branches.clear()
     kept.clear()
     etags.clear()
     quota_left.clear()
@@ -749,11 +750,12 @@ def rest_latest(reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
-def rest_checks(head: str) -> dict[str, Any]:
+def rest_checks(head: str, ready: str = "", draft: bool = False) -> dict[str, Any]:
     """The head's checks as `statusCheckRollup` reads them, from REST: every check run (each rerun too), named by its
     workflow, and each status context's newest state. The check runs come from rest_runs, kept for a head whose runs
-    all finished (#1771); the status contexts are read each time, since anyone can post one at any moment."""
-    nodes = list(rest_runs(head))
+    all finished (#1771) unless the PR is a `draft` or went ready at `ready` with a draft's skip not yet followed by
+    its ready run; the status contexts are read each time, since anyone can post one at any moment."""
+    nodes = list(rest_runs(head, ready, draft))
     combined = rest(f"repos/{{owner}}/{{repo}}/commits/{head}/status?per_page=100")
     for status in combined.get("statuses") or []:
         nodes.append(
@@ -769,16 +771,38 @@ def rest_checks(head: str) -> dict[str, Any]:
     return {"contexts": {"totalCount": total, "nodes": nodes}}
 
 
-def rest_runs(head: str) -> list[dict[str, Any]]:
+def rest_runs(head: str, ready: str = "", draft: bool = False) -> list[dict[str, Any]]:
     """The head's check runs as rest_checks reads them: three paged reads, kept (`kept`) once they are settled
     (read_runs), since a finished head's runs change only by a rerun, which the age bound (KEPT) still sees. An
-    unsettled head (a run queued or in progress, or none yet) is read again each time; a new head is a new key."""
+    unsettled head (a run queued or in progress, or none yet) is read again each time; a new head is a new key. Nor is
+    a draft's head kept, nor one whose draft skip (finished before `ready`, the PR's newest ready) has no run of its
+    workflow and name since: CI skips a draft and runs again on ready on the same head, which a kept read would hide
+    from a waiting land for KEPT seconds (#4335)."""
     runs: list[dict[str, Any]] | None = fresh(("runs", head))
     if runs is None:
         runs, settled = read_runs(head)
-        if settled:
+        if settled and not draft and not awaits_ready(runs, ready):
             kept[("runs", head)] = (time.monotonic(), runs)
     return [dict(run) for run in runs]
+
+
+def awaits_ready(runs: list[dict[str, Any]], ready: str) -> bool:
+    """Whether a run is a draft's skip (SKIPPED, finished before `ready`) with no run of its workflow and name started
+    since: the ready PR's CI has not reached it yet."""
+    if not ready:
+        return False
+
+    def key(run: dict[str, Any]) -> tuple[str, str]:
+        flow = ((run.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}
+        return flow.get("name", ""), run["name"]
+
+    since = {key(run) for run in runs if (run.get("startedAt") or "") >= ready}
+    return any(
+        run.get("conclusion") == "SKIPPED"
+        and (run.get("completedAt") or "") < ready
+        and key(run) not in since
+        for run in runs
+    )
 
 
 def read_runs(head: str) -> tuple[list[dict[str, Any]], bool]:
@@ -799,6 +823,7 @@ def read_runs(head: str) -> tuple[list[dict[str, Any]], bool]:
         nodes.append(
             {
                 "__typename": "CheckRun",
+                "databaseId": run.get("id"),
                 "name": run["name"],
                 "status": (run.get("status") or "").upper(),
                 "conclusion": (run.get("conclusion") or "").upper() or None,
@@ -873,7 +898,8 @@ def rest_pull(pr: int) -> dict[str, Any]:
                         f"pulls/{pr}/reviews/{review['id']}/comments?per_page=100"
                     )
                 ]
-                if review.get("id") and (review.get("body") or "").startswith("Verifier (")
+                if review.get("id")
+                and (review.get("body") or "").startswith(("Verifier (", "Angle: "))
                 else []
             },
         }
@@ -889,6 +915,15 @@ def rest_pull(pr: int) -> dict[str, Any]:
         for file in pr_changes(pr)
     ]
     state = "MERGED" if found.get("merged") else found["state"].upper()
+    timeline = rest_timeline(pr, events)
+    ready = max(
+        (
+            node.get("createdAt") or ""
+            for node in timeline.get("nodes") or []
+            if node.get("__typename") == "ReadyForReviewEvent"
+        ),
+        default="",
+    )
     return {
         "id": found["node_id"],
         "number": found["number"],
@@ -922,8 +957,18 @@ def rest_pull(pr: int) -> dict[str, Any]:
         "reviews": {"totalCount": len(reviews), "nodes": reviews},
         "reviewThreads": rest_threads(pr),
         "authored": rest_authored(pr, found.get("commits") or 0),
-        "timelineItems": rest_timeline(pr, events),
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": rest_checks(head["sha"])}}]},
+        "timelineItems": timeline,
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": rest_checks(
+                            head["sha"], ready, bool(found.get("draft"))
+                        )
+                    }
+                }
+            ]
+        },
         "closingIssuesReferences": {"nodes": []},
         **rest_queue(found, events),
     }
@@ -1158,7 +1203,8 @@ def read_required(base: str) -> Required:
     except subprocess.CalledProcessError as error:
         if "(HTTP 403)" not in (error.stderr or "") or PLAN_LIMIT not in error.stderr:
             raise
-        print(f"GitHub enforces no rules on {base} here (its plan has none)")
+        # stderr: `check merge`'s first stdout line is its result, which a status description quotes
+        print(f"GitHub enforces no rules on {base} here (its plan has none)", file=sys.stderr)
         rulesets = ""
     protection = gh(
         "api",
@@ -1424,6 +1470,19 @@ def rest_set_issue_field(number: int, field: int, text: str) -> None:
     )
 
 
+def rest_issue_field_value(number: int, name: str) -> str | None:
+    """The text value of issue `number`'s issue field `name`, read over REST (`issue_field_values` on the issue); None
+    when the issue holds no value for it."""
+    found = json.loads(
+        gh("api", "-X", "GET", "-H", FIELDS_VERSION, f"repos/{{owner}}/{{repo}}/issues/{number}")
+    )
+    for value in found.get("issue_field_values") or []:
+        if value.get("issue_field_name") == name:
+            text = value.get("value")
+            return str(text).strip() or None if text is not None else None
+    return None
+
+
 def minimize(comment_id: str) -> None:
     """Collapse a comment on GitHub as outdated; it stays readable, and the gate still reads it."""
     gh(
@@ -1668,15 +1727,22 @@ def issues(numbers: list[int]) -> list[dict[str, Any]]:
     return [issue for issue in found if issue]
 
 
+# each checkout's default branch as GitHub named it, asked once per run: the gate reads it per step and per tracked path,
+# and `reads` keeps an answer only for READ_TTL (#4949)
+default_branches: dict[str, str] = {}
+
+
 def default_branch() -> str:
     """The repository's default branch."""
-    found: str = fast(
-        lambda: gh(
-            "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"
-        ).strip(),
-        lambda: rest("repos/{owner}/{repo}")["default_branch"],
-    )
-    return found
+    checkout = os.getcwd()
+    if checkout not in default_branches:
+        default_branches[checkout] = fast(
+            lambda: gh(
+                "repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"
+            ).strip(),
+            lambda: rest("repos/{owner}/{repo}")["default_branch"],
+        )
+    return default_branches[checkout]
 
 
 def repo_settings() -> dict[str, Any]:
@@ -1803,6 +1869,11 @@ def run_info(run: int) -> dict[str, Any]:
     """Actions run `run` as GitHub's REST API reads it: its repository, workflow, head commit, conclusion and times."""
     found: dict[str, Any] = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/actions/runs/{run}"))
     return found
+
+
+def commit_runs(sha: str) -> list[dict[str, Any]]:
+    """Every Actions run on commit `sha`, whatever its event, from one paged read."""
+    return rest_pages(f"actions/runs?head_sha={sha}&per_page=100", ".workflow_runs[]")
 
 
 def run_jobs(run: int) -> list[dict[str, Any]]:
@@ -1932,21 +2003,45 @@ def dequeue_pull(number: int, node: str) -> None:
     )
 
 
+def newest_of(
+    runs: list[dict[str, Any]],
+    start: Callable[[dict[str, Any]], str | None],
+    ident: Callable[[dict[str, Any]], int | None],
+) -> dict[str, Any]:
+    """The run of one check that started last, the higher id on a tie, whatever order GitHub lists them in; by id
+    alone when any of them has no start, since a queued run may be the newest."""
+    dated = all(start(run) for run in runs)
+    return max(runs, key=lambda run: (start(run) if dated else "", ident(run) or 0))
+
+
+def newest_runs(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Each name's newest_of() of REST check runs: one head holds several runs of a name, and `filter=latest` is per
+    check suite."""
+    named: dict[str, list[dict[str, Any]]] = {}
+    for run in runs:
+        named.setdefault(run["name"], []).append(run)
+    return {
+        name: newest_of(each, lambda run: run.get("started_at"), lambda run: run.get("id"))
+        for name, each in named.items()
+    }
+
+
 def commit_checks(ref: str) -> dict[str, dict[str, Any]]:
     """The newest run of each check on commit (or branch) `ref`, by name: its conclusion as GraphQL spells it, link,
     id, which for an Actions job is the job's, and its output's title and summary. ponytail: check runs only, one per name; read status contexts and
     workflow names when a queue's required check is a status or one name runs in two workflows."""
     runs = rest_pages(f"commits/{ref}/check-runs?filter=latest&per_page=100", ".check_runs[]")
     return {
-        run["name"]: {
+        name: {
             "conclusion": (run.get("conclusion") or "").upper(),
             "url": run.get("html_url") or "",
+            "head_sha": run.get("head_sha") or "",
             "id": run.get("id"),
             "title": (run.get("output") or {}).get("title") or "",
             "summary": (run.get("output") or {}).get("summary") or "",
             "completed_at": run.get("completed_at") or "",
         }
-        for run in runs
+        for name, run in newest_runs(runs).items()
     }
 
 
@@ -1956,16 +2051,16 @@ def job_log(job: int) -> str:
 
 
 def flaky_issue_ids() -> set[str]:
-    """The test ids of the open issues titled `Flaky: <test id>` (engineering-loop's Flaky tests): the loop's own
-    record of a test that passed only on a retry."""
-    out = gh(
-        "issue", "list", "--state", "open", "--search", "Flaky: in:title",
-        "--json", "title", "--limit", "200", "--jq", ".[].title",
-    )  # fmt: skip
+    """The test ids of the open issues titled `Flaky: <test id>`: the loop's own
+    record of a test that passed only on a retry. Every page of the open issues is read (#5288): a capped list drops
+    repeat flakes past its cap without a word. REST's issue list holds the PRs too, which are no record."""
+    found = rest_pages(
+        "issues?state=open&per_page=100", ".[] | select(.pull_request | not) | {title}"
+    )
     return {
-        title.split(":", 1)[1].strip()
-        for title in out.splitlines()
-        if title.startswith("Flaky:") and title.split(":", 1)[1].strip()
+        test
+        for issue in found
+        if issue["title"].startswith("Flaky:") and (test := issue["title"].split(":", 1)[1].strip())
     }
 
 
@@ -2081,6 +2176,7 @@ forge = Port(
     "dequeue_pull",
     "commit_checks",
     "run_info",
+    "commit_runs",
     "run_jobs",
     "workflow_runs",
     "run_artifact",

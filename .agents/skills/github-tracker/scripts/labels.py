@@ -5,7 +5,7 @@
 # ///
 """Label sync (engineering loop): make the repo's labels the loop's fixed set plus .gatekeeper.yml's `tracker:`'s.
 
-    uv run scripts/labels.py [--dry-run]
+    uv run scripts/labels.py [--dry-run] [--create-only]
 
 Run in the project's checkout, from the installed engineering-loop skill, `--dry-run` first. The project's
 `mise run setup:github` runs it too. One line per change, then one per label it keeps:
@@ -44,6 +44,7 @@ from _installed import installed
 sys.path.insert(0, str(installed("gatekeeper")))
 from gatekeeper import (  # the label names, defined once
     BUG,
+    CRITICAL_LABEL,
     EPIC,
     HOLD,
     MERGE_LABEL,
@@ -77,6 +78,10 @@ LOOP_LABELS = {
     },
     MERGE_LABEL: ("0e8a16", "The owner's merge approval of a high-risk PR"),
     RISK_LABEL: ("b60205", "Its consequences need the owner at merge"),
+    CRITICAL_LABEL: (
+        "b60205",
+        "Its consequences need a person's merge approval: a major or 0.x-minor bump, or a core change",
+    ),
     QUEUED: (
         "fbca04",
         "land put it in GitHub's merge queue; off once its Landed comment is written or it merged elsewhere",
@@ -149,11 +154,14 @@ def dependabot(name: str, description: str) -> bool:
 Action = tuple[str, str, str, str]  # (verb, name, new name or colour, description)
 
 
-def plan(existing: dict[str, tuple[str, str]], tracker: str) -> tuple[list[Action], list[str]]:
+def plan(
+    existing: dict[str, tuple[str, str]], tracker: str, additive: bool = False
+) -> tuple[list[Action], list[str]]:
     """The renames, folds, creations and updates that make `existing` (name -> colour, description) the listed set,
-    and the unlisted labels left after them, which sync() deletes only when nothing carries them."""
+    and the unlisted labels left after them, which sync() deletes only when nothing carries them. `additive` plans
+    creations and updates only: no rename, fold or deletion, which rewrite issues' labels."""
     labels, actions = dict(existing), []
-    for old, new in renames(tracker):
+    for old, new in [] if additive else renames(tracker):
         # Dependabot's own label stays as it is, even when a component shares its name (`python`): that gets a new label
         if old not in labels or dependabot(old, labels[old][1]):
             continue
@@ -169,7 +177,7 @@ def plan(existing: dict[str, tuple[str, str]], tracker: str) -> tuple[list[Actio
     unlisted = sorted(
         name
         for name, (_, text) in labels.items()
-        if name not in listed and not dependabot(name, text)
+        if name not in listed and not dependabot(name, text) and not additive
     )
     return actions, unlisted
 
@@ -216,7 +224,7 @@ def labelled(name: str) -> str:
     return f"repos/{{owner}}/{{repo}}/labels/{quote(name, safe='')}"
 
 
-def sync(dry_run: bool) -> int:
+def sync(dry_run: bool, additive: bool = False) -> int:
     root = toplevel()
     if not (root / POLICY).exists():
         raise Refused(f"no {POLICY}: nothing says which labels are the repo's")
@@ -226,7 +234,7 @@ def sync(dry_run: bool) -> int:
         raise Refused(
             f"{POLICY} has no `tracker:` section: nothing says which labels are the repo's"
         )
-    actions, unlisted = plan(existing(), tracker)
+    actions, unlisted = plan(existing(), tracker, additive)
     would = "would " if dry_run else ""
     for verb, name, value, description in actions:
         if verb == "rename":
@@ -271,10 +279,15 @@ def main(argv: list[str]) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--create-only",
+        action="store_true",
+        help="create and update listed labels only: no rename, fold or deletion",
+    )
     args = parser.parse_args(argv)
     try:
         one_repo()
-        return sync(args.dry_run)
+        return sync(args.dry_run, args.create_only)
     except Refused as exc:
         print(exc)
         return 1

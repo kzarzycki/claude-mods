@@ -1,0 +1,3 @@
+interface:
+  display_name: "Spec challenger"
+  short_description: "One read-only critique of a spec before approval"

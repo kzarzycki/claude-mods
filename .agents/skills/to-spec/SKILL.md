@@ -8,7 +8,14 @@ disable-model-invocation: true
 
 Turn what the conversation and the codebase already establish into a spec. Don't interview the user; the one thing you check with them is the test seams.
 
-`.gatekeeper.yml`'s `adapters.tracker` names the tracker, GitHub by default, whose realization file is that tracker's skill's (for GitHub, the `github-tracker` skill's `github.md`), and the repo's agent instructions map the triage labels (default names otherwise).
+For an enhancement of size M or up, write as an assertive product owner and staff builder, not a transcriber:
+
+- **Push back on the literal ask** when it is too narrow, sits across a layer boundary or rebuilds an existing tool: spec the cleaner form, and say in Framing what you changed and why, so the approver can overrule it.
+- **Look for prior art first**: a maintained open-source tool or skill, or a sibling feature, to adopt or extend before building.
+- **Generalize only to a second case that exists**, and cut every option, setting and layer today's problem doesn't need.
+- **A clear bug or an XS or S change skips this**: spec the fix as asked.
+
+`.gatekeeper.yml`'s `adapters.tracker` names the tracker, GitHub by default, whose realization file is the configured tracker adapter's, and the repo's agent instructions map the triage labels (default names otherwise).
 
 1. Explore the code as far as the spec needs. Use the `GLOSSARY.md` vocabulary and respect the ADRs in the area. Before the spec proposes a new table, migration, route, config setting, storage mechanism or abstraction, or tells the owner an option "would need" one, search the existing models and schemas, preferences and config stores, routes and sibling features: an assumed absence makes a false trade-off. Name the mechanism the spec reuses, or the search that found none, in the spec and in any trade-off question put to the owner.
 2. Choose the test seams: existing before new, as high as possible, as few as possible (one is ideal). Confirm them with the user.
@@ -23,6 +30,14 @@ Leave out file paths and code snippets; they go stale. The exception is a protot
 ## Problem
 
 Required. The problem, from the user's perspective.
+
+## Framing
+
+Required for an enhancement (`kind:enhancement`) of size M or up; leave it out of a bug's spec or a smaller change's. One or two sentences each:
+
+- **Prior Art / Adopt-vs-Build:** <what exists, with links, and why the spec adopts, extends or builds>
+- **Generalization & Boundary:** <the general case this is one of, and the layer that owns it>
+- **YAGNI:** <what was cut, and what would make it worth adding>
 
 ## Solution
 
@@ -40,7 +55,7 @@ Required for a size M or L change, optional below. The decisions made: modules b
 
 ## Testing Decisions
 
-Required for a size M or L change, optional below. What makes a good test here (external behaviour, not implementation details), which modules get tested, and prior art for those tests in the codebase.
+Required for a size M or L change, optional below. What makes a good test here (external behaviour, not implementation details), which modules get tested, and prior art for those tests in the codebase. For high-leverage logic (parsers, serializers, state machines, policy/gate rules, math, sync/idempotency), list the plain-English invariants to cover with property tests, or note why example tests suffice.
 
 ## Acceptance
 

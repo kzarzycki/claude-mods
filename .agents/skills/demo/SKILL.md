@@ -27,7 +27,8 @@ other people's are left alone. Where GitHub's GraphQL is refused (a claude-cloud
 allows REST only) the script posts over REST instead, with `--pr` required: each recording becomes a
 GIF (a PNG or JPG stays as it is) pushed to the media-only branch `claude/ready-demo-<pr>`, and the
 comment links it `?raw=true` so it renders inline; an earlier demo is edited to say it is outdated,
-since REST can't minimize. The host deletes that branch once the PR is closed (`omnigent_agent.py reap`). The PR defaults to the current branch's, and without
+since REST can't minimize. `check merge` accepts this form (this repo, a commit sha, `?raw=true`)
+as it does an attachment. The host deletes that branch once the PR is closed (`omnigent_agent.py reap`). The PR defaults to the current branch's, and without
 `--caption` the comment names the recordings. Then name the demo in the PR body's Evidence.
 
 Pick the form by the change. A screenshot when the change is a still result (a card that

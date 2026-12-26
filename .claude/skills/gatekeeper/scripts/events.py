@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""Loop events (engineering-loop): a step's state written as a small git ref, where a reader finds it in a typed field.
+"""Loop events: a step's state written as a small git ref, where a reader finds it in a typed field.
 
     uv run scripts/events.py emit <kind> <branch> <state> [--url U] [--question FILE] [--beat S]   # always exit 0
     uv run scripts/events.py read [<kind>] [--json]       # every event on origin, one line each (exit 0)
@@ -12,7 +12,7 @@
 
 The contract (kinds, states, beat intervals, what `url` points to, the `event.json` fields) is
 [../events.md](../events.md); this file is its writer and reader. Only `git` and an `origin` are needed: no PyYAML, no
-gh, no Omnigent. `emit` writes the local ref `refs/loop/<kind>/<branch>` first and then pushes it; a push that fails
+gh, no agent runner. `emit` writes the local ref `refs/loop/<kind>/<branch>` first and then pushes it; a push that fails
 prints one warning and the exit stays 0, since an event reports a step and is not part of it.
 
 `wait` exit codes: 0 `ok`, 1 `failed`, 2 `needs-owner` (its question is printed), 3 timeout, 4 silent (`waiting` and
@@ -50,8 +50,11 @@ CLOUD = "CLAUDE_CODE_REMOTE"
 # it refuses `refs/loop/` (events.md, Cloud sessions). `emit` writes the first prefix, the bare one a probe from a
 # cloud VM found the proxy accepts; `read`, `wait` and `clear` take both, so a `claude/loop-event/` branch counts too
 BRANCH_PREFIXES = ("loop-event", "claude/loop-event")
-# a gate record's name under refs/loop/gate/, `<tree>-<gate key>`, which no event's branch is
-RECORD_NAME = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?-[0-9a-f]{12}(?:-[0-9a-f]{8})?")
+# a gate record's name under refs/loop/gate/, `<tree>-<gate key>`, which no event's branch is, maybe with a rerun's
+# `-<8 hex>` or an inputs-keyed fallback's `-<12 hex>` tail (gatekeeper.py's RECORD_NAME, #4373)
+RECORD_NAME = re.compile(
+    r"[0-9a-f]{40}(?:[0-9a-f]{24})?-[0-9a-f]{12}(?:-[0-9a-f]{8}|-[0-9a-f]{12})?"
+)
 # the seen-sha file `read` keeps, in the git dir: {ref: {"sha": ..., "changed": <epoch seconds>}}
 SEEN = "loop-events-seen.json"
 # seconds one git call that reaches origin may take before it counts as a failed push or read
@@ -133,7 +136,7 @@ def local_sha(cwd: Path | str | None, ref: str) -> str | None:
         return None
 
 
-FORGE_SETTING = re.compile(r"^\s*forge_remote:\s*[\"']?([\w.-]+)", re.MULTILINE)
+FORGE_SETTING = re.compile(r"^\s*(?:forge_remote|remote):\s*[\"']?([\w.-]+)", re.MULTILINE)
 # each (checkout, remote)'s default branch as default_branch found it, so a run asks the remote once: the policy, the
 # forge's remote and the gate's base are read many times, and each ask is a network call
 DEFAULT_BRANCHES: dict[tuple[str, str], str | None] = {}
@@ -173,9 +176,9 @@ def default_branch(
 
 def forge_remote(cwd: Path | str | None = None, git: Callable[..., str] | None = None) -> str:
     """The remote the forge's repo is on, for the checkout at `cwd`: the current branch's upstream's remote
-    (`git rev-parse --abbrev-ref @{u}`), else `loop.forge_remote` in .gatekeeper.yml as origin's default branch holds it (never the working tree's), else `origin`.
+    (`git rev-parse --abbrev-ref @{u}`), else `land.remote` in .gatekeeper.yml as origin's default branch holds it (never the working tree's), else `origin`.
     A worktree whose branch tracks a fork then fetches, pushes and reads policy from the fork's repo, whatever
-    `origin` is. Both the gatekeeper and omnigent-agents' `claude-cloud-run` call it, so they agree. A name that is
+    `origin` is. Both the gatekeeper and the agent runner's `claude-cloud-run` call it, so they agree. A name that is
     no remote of the checkout is passed over. `git` runs one git call and returns its output (default: `run` in
     `cwd`), so a caller with its own git runner keeps it."""
     ask = git or (lambda *args: run(cwd, *args))
@@ -341,14 +344,20 @@ def emit(
     run(cwd, "update-ref", ref, commit)
     # the ref first; a cloud session's proxy refuses it but takes a branch, which the record workflow moves to the
     # ref and deletes (#2821), so a refused push falls back to the branch
+    fallbacks = branch_refs(kind, branch)
     first: Exception | None = None
-    for target in [ref, *branch_refs(kind, branch)[:1]]:
+    for target in [ref, *fallbacks[:1]]:
         try:
             # the lease is the sha origin holds now: this writer rewrites its own ref, and only a push that races
             # another writer between the two calls is refused
             # ponytail: one ls-remote per beat, not a lease on a remembered sha, so a producer restarted on another
             # host takes the ref over instead of failing for good
-            held = remote_refs(cwd, target).get(target, "")
+            if target == ref:
+                seen = remote_refs(cwd, ref, *fallbacks)
+                held = seen.get(ref, "")
+            else:
+                seen = {}
+                held = remote_refs(cwd, target).get(target, "")
             push(cwd, f"{commit}:{target}", lease=f"{target}:{held}")
         except UNREACHABLE as exc:
             text = str(getattr(exc, "stderr", ""))
@@ -359,6 +368,12 @@ def emit(
                 break
             first = first or exc
             continue
+        if target == ref:
+            # best-effort cleanup of any leftover fallback branch from an earlier failed ref push (#3712)
+            for leftover in fallbacks:
+                if old_sha := seen.get(leftover):
+                    with contextlib.suppress(UNREACHABLE):
+                        push(cwd, f":{leftover}", lease=f"{leftover}:{old_sha}")
         break
     else:
         warn(f"{ref} written here, not pushed", first or RuntimeError("no push made"))

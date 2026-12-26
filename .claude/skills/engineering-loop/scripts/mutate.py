@@ -15,7 +15,7 @@ about the patch and are `inconclusive`, never killed or survived: a test command
 (75, or the policy's `mutate.inconclusive_exit`) means setup failed, no verdict, and with `--built <path>` (repeatable,
 globs: a file, or a directory hashed over every file under it) naming what the test command builds, a patch whose hashes
 equal the head run's was never built into what the tests ran (`not built: inconclusive`). Hashes are taken after the
-head run, which `--built` makes run even where the lane would run none, and after each patch's run; a glob that matches
+head run and after each patch's run; a glob that matches
 nothing after the head run is refused. A test command that did not run says nothing either: exit 126 (not executable),
 127 (not found) or 5 (pytest collected no tests; any command's 5 is read so, since it is rare as a real failure) on the
 head run is refused (exit 2, naming the exit and the command), since a wrong `--test` would otherwise prove every patch;
@@ -28,33 +28,28 @@ On SIGINT or SIGTERM it stops the test command, undoes the applied patch and the
 leaves no mutation in the tree. The test command runs with PYTHONDONTWRITEBYTECODE=1, since a .pyc written in the
 same second as its source would hide the next same-sized patch of that file.
 
-Each test run takes a host gate slot (references/long-runs.md, One heavy gate per host slot): the heavy slot, an exclusive flock on
-`${XDG_CACHE_HOME:-~/.cache}/engineering-loop/gate.<n>.lock` (the first free one of the host's slots, approvals.py's `heavy --plan`, as a project's gate takes), or the short lane,
-`gate.short.lock` beside it, which waits only for another short job; under `GATE_SLOTS=off` neither, and no lock. Before any patch, the test command runs once on
-the unmutated head in the short lane, timed: when it passes within the policy's `short_seconds` (default 120), every
-patch runs in the short lane too, and otherwise, or when it fails, each takes the heavy slot. `short_seconds: 0` runs
-no head run, and neither does a run already under a holder of the heavy slot: every patch takes the heavy slot. A run
-waits for its slot with a `waiting for the host gate slot` (or `short gate slot`) line in the log, repeated every minute,
-and a short-lane
-patch run past `short_seconds` adds an `overrun` line; the slot is held per run, so a gate can take it between two.
-The test command gets `LOOP_GATE_SLOT_HELD=<lock path>`: a wrapper that takes the same lock runs its command without
-taking it again, since it would otherwise wait on its own parent. A run already started under that variable naming
-the slot takes no lock. No option skips the slot; only the host's `GATE_SLOTS=off`, which turns every lock off.
+Each test run, the head's and each patch's, goes behind the caller's `GATEKEEPER_RUN_PREFIX` when it is set
+(run_check: the gatekeeper skill's verbs-records.md, local-ci), as a gate step does, so a host queue such as the resources package's
+`heavy` takes it per run and a gate can run between two. Before any patch the test command runs once on the
+unmutated head, timed: its output is what `--built` compares against, and a head run that did not run a test is
+refused. A prefix that exits before the test command's shell starts (a busy queue that refuses) leaves the head run
+refused and a patch's run `inconclusive: test command did not start`.
 
-The log: line 1 is `git rev-parse HEAD`, line 2 this command line, line 3 the lane and why (`short: head run 6.5 s ≤
-120 s`, `heavy: head run 412.0 s > 120 s`, `heavy: head run failed (exit 1)`, `heavy: short_seconds is 0`, `heavy:
-run under a holder of the heavy slot`), then `<patch>: exit <n> killed|survived|inconclusive: ...` per patch, then the head run's
+The log: line 1 is `git rev-parse HEAD`, line 2 this command line, line 3 the head run's exit and seconds (`head: exit 0 in
+6.5 s`), then `<patch>: exit <n> killed|survived|inconclusive: ...` per patch, then the head run's
 output under `== head ==` and each patch's test output under a `== <patch> ==` header. It is rewritten after every
 run, so a stopped run keeps what it finished. Each log line is also printed to stdout as it is added, so a detached run's recipe log (what
 `wait-for --stall` watches) advances with it. Exit 0 when every patch was killed, 1 when one survived (the log names it),
 else 3 when one was inconclusive, 2 when it refuses, a patch doesn't apply, or the tree can't be restored (stderr names the paths). The log goes outside the
 checkout or to an ignored path, never a tracked file or a patch, since writing it would destroy that file. Standard
-library and git, and the gatekeeper skill's approvals.py, to read the policy and run each test command under the host's heavy wrapper (so PyYAML).
+library and git, and the gatekeeper skill's approvals.py, to read the policy and run each test command behind
+GATEKEEPER_RUN_PREFIX (so PyYAML).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import glob
 import hashlib
 import os
@@ -62,9 +57,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 class Interrupted(Exception):
@@ -111,20 +107,22 @@ def on_signal(signum: int, _frame: object) -> None:
     raise Interrupted(signum)
 
 
-# the host's gate slots (references/long-runs.md, One heavy gate per host slot): the heavy ones, which approvals.py's take_slot picks
-# from, and the short lane
-SHORT = "gate.short.lock"
-# the policy's `short_seconds` when it sets none
-SHORT_SECONDS = 120
-SLOT_HELD = "LOOP_GATE_SLOT_HELD"
+@contextlib.contextmanager
+def signals_held() -> Any:
+    """Hold SIGINT and SIGTERM while a patch is applied and named `current`: a stop that lands mid-apply would kill
+    git there, or leave the patch in the tree unnamed, and no restore would undo it. A stop that came meanwhile is
+    delivered when the block ends, with `current` set."""
+    stops = {signal.SIGINT, signal.SIGTERM}
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
+
+
 # the policy's `mutate.inconclusive_exit` when it sets none: a test command's exit for "setup failed, no verdict"
 # (EX_TEMPFAIL, sysexits.h), which no test runner reports for a failed assertion
 INCONCLUSIVE_EXIT = 75
-
-
-def slot_path(name: str = SHORT) -> str:
-    """The short lane's lock file (a heavy slot is approvals.take_slot's to pick)."""
-    return approvals().slot_file(name)
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -133,17 +131,17 @@ from _installed import installed
 
 def approvals() -> Any:
     """The gatekeeper skill's approvals.py, found by the host's install layout, which holds the policy's reader and the
-    heavy-step runner."""
+    check runner (run_check)."""
     sys.path.insert(0, str(installed("gatekeeper")))
     import approvals as loaded
 
     return loaded
 
 
-def policy() -> tuple[int, int]:
-    """The policy's `short_seconds` (SKILL.md, Settings, SHORT_SECONDS without it) and `mutate.inconclusive_exit`
-    (INCONCLUSIVE_EXIT without it); a policy off its schema is refused, as approvals.py refuses it, and so is a
-    reserved exit outside 1..255, which no command can return or which would read a pass as a setup failure."""
+def policy() -> int:
+    """The policy's `mutate.inconclusive_exit` (INCONCLUSIVE_EXIT without it); a policy off its schema is refused, as
+    approvals.py refuses it, and so is a reserved exit outside 1..255, which no command can return or which would read
+    a pass as a setup failure."""
     loaded = approvals()
     try:
         settings = loaded.settings(loaded.project()[1])
@@ -154,7 +152,7 @@ def policy() -> tuple[int, int]:
         raise Refused(
             f"`mutate.inconclusive_exit` is {reserved}: it must be a whole number from 1 to 255"
         )
-    return settings.get("short_seconds", SHORT_SECONDS), reserved
+    return reserved
 
 
 def digest(paths: list[str], head: bool = False) -> str:
@@ -188,48 +186,42 @@ def digest(paths: list[str], head: bool = False) -> str:
     return whole.hexdigest()
 
 
-def take_short(path: str, waiting: Callable[[], None]) -> int | None:
-    """Hold the short lane's exclusive flock and return its fd (closing it frees the lock, as does the process dying);
-    None when this run already runs under a holder of that same path, or under `GATE_SLOTS=off`, which takes no lock.
-    `waiting` is called when the wait begins and again every approvals.SLOT_SAY_SECONDS."""
-    if os.environ.get(SLOT_HELD) == path or approvals().slots_off():
-        return None
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-    try:
-        approvals().flock_saying(fd, waiting)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+class NotStarted(Exception):
+    """The test command never started: GATEKEEPER_RUN_PREFIX exited first (a busy queue that refuses), with `code`."""
+
+    def __init__(self, code: int, output: str) -> None:
+        super().__init__(code)
+        self.code, self.output = code, output
 
 
-def run_test(
-    command: str, slot: str, waiting: Callable[[], None] = lambda: None
-) -> tuple[int, str, float]:
-    """The test command's exit code, output and seconds (the wait for the slot not counted), run under the gate slot
-    whose lock file is `slot`, the short lane's, else the first free heavy slot (approvals.take_slot); on a signal its
-    whole process group is stopped first."""
-    if slot == slot_path(SHORT):
-        fd = take_short(slot, waiting)
-    else:
-        fd, slot = approvals().take_slot(waiting)
+def run_test(command: str) -> tuple[int, str, float]:
+    """The test command's exit code, output and seconds, run behind GATEKEEPER_RUN_PREFIX (approvals.run_check); on a
+    signal its whole process group is stopped first. NotStarted when its shell never ran, since a prefix that refuses
+    exits before it, and that exit says nothing about the tests."""
     try:
-        began = time.monotonic()
-        code, output = run_command(command, slot)
-        return code, output, time.monotonic() - began
-    finally:
-        if fd is not None:
-            os.close(fd)
+        with tempfile.TemporaryDirectory(prefix="mutate-") as folder:
+            marker = Path(folder) / "started"
+            began = time.monotonic()
+            code, output = run_command(command, marker)
+            if not marker.exists():
+                raise NotStarted(code, output)
+            return code, output, time.monotonic() - began
+    except approvals().Refused as refusal:
+        raise Refused(str(refusal)) from refusal
 
 
 # exits of a test command that never ran: not executable, not found, pytest's "no tests collected"
 NOT_RUN = (126, 127, 5)
 
 
-def head_run(command: str, slot: str, waiting: Callable[[], None]) -> tuple[int, str, float]:
-    """The unmutated head's run, refused when the test command did not run (NOT_RUN)."""
-    code, output, seconds = run_test(command, slot, waiting)
+def head_run(command: str) -> tuple[int, str, float]:
+    """The unmutated head's run, refused when the test command did not run (NOT_RUN) or never started (NotStarted)."""
+    try:
+        code, output, seconds = run_test(command)
+    except NotStarted as never:
+        raise Refused(
+            f"the head run exited {never.code} before `{command}` started: GATEKEEPER_RUN_PREFIX refused it"
+        ) from None
     if code in NOT_RUN:
         raise Refused(
             f"the head run exited {code}, so `{command}` did not run any test: check --test"
@@ -237,43 +229,28 @@ def head_run(command: str, slot: str, waiting: Callable[[], None]) -> tuple[int,
     return code, output, seconds
 
 
-def lane(
-    command: str, limit: int, waiting: Callable[[], None], built: bool = False
-) -> tuple[str, str, str | None]:
-    """The slot every patch's run takes, the log's line saying why, and the head run's output (None when none ran): the
-    short lane when the test command passes on the unmutated head, in the short lane, within `limit` seconds. With
-    `built` a head run is needed whatever the lane, since its outputs are what each patch's are compared to: one that
-    would run none runs once in the heavy slot."""
-    heavy = approvals().slot_path()
-    # its holder is this run's parent: a short-lane run would hand its children a variable that no longer names the
-    # heavy slot, and a heavy wrapper under them would wait on that parent
-    if approvals().held_slot() is not None:
-        why = "heavy: run under a holder of the heavy slot"
-        return heavy, why, head_run(command, heavy, waiting)[1] if built else None
-    if limit <= 0:
-        why = f"heavy: short_seconds is {limit}"
-        return heavy, why, head_run(command, heavy, waiting)[1] if built else None
-    code, output, seconds = head_run(command, slot_path(SHORT), waiting)
-    if code:
-        return heavy, f"heavy: head run failed (exit {code})", output
-    if seconds <= limit:
-        return slot_path(SHORT), f"short: head run {seconds:.1f} s ≤ {limit} s", output
-    return heavy, f"heavy: head run {seconds:.1f} s > {limit} s", output
-
-
-def run_command(command: str, slot: str) -> tuple[int, str]:
-    # a heavy step (approvals.run_heavy): the shell's argv as shell=True builds it, under the host's heavy wrapper, in a
-    # session of its own, so stopping it (Interrupted) reaches every process the shell started
+def run_command(command: str, marker: Path | None = None) -> tuple[int, str]:
+    # a check (approvals.run_check): the shell's argv as shell=True builds it, behind GATEKEEPER_RUN_PREFIX, in a
+    # session of its own, so stopping it (Interrupted) reaches every process the shell started; with `marker`, touch the
+    # quoted path and export PYTHONDONTWRITEBYTECODE inside the shell too so an `env -i` prefix cannot clear it (a
+    # same-second .pyc would hide the next same-sized patch, and a missing marker would misread a real run as a
+    # refusal). Separate preamble statements with ` ; ` so run_check's shlex-based host_forbids check sees `command`
+    # as its own segment instead of arguments to the preamble
+    script = (
+        command
+        if marker is None
+        else f": > {shlex.quote(str(marker))} ; export PYTHONDONTWRITEBYTECODE=1 ;\n{command}"
+    )
     try:
-        return approvals().run_heavy(
-            ["/bin/sh", "-c", command],
+        return approvals().run_check(
+            ["/bin/sh", "-c", script],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             # a test may print bytes that aren't UTF-8; strict decoding would raise with the patch still applied
             encoding="utf-8",
             errors="replace",
             # a .pyc written in the same second as its source hides the next same-sized patch of it
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", SLOT_HELD: slot},
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
     except (
         approvals().Refused
@@ -367,7 +344,8 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
     survived = inconclusive = False
-    current: Path | None = None
+    current: Path | None = None  # the patch applied to the tree, only while it is
+    restoring = False
     try:
         dirty = changes()
         if dirty:
@@ -379,23 +357,11 @@ def main(argv: list[str]) -> int:
             check = git("apply", "--check", str(path), cwd=top)
             if check.returncode:
                 raise Refused(f"{name} does not apply: {check.stderr.strip()}")
-        limit, reserved = policy()
-
-        def waiting(name: object, slot: str) -> Callable[[], None]:
-            def said() -> None:
-                say(
-                    f"{name}: waiting for the {'short' if slot == slot_path(SHORT) else 'host'} gate slot"
-                )
-                write_log()
-
-            return said
-
-        slot, why, head_output = lane(
-            args.test, limit, waiting("head", slot_path(SHORT)), bool(args.built)
-        )
+        reserved = policy()
+        code, head_output, seconds = head_run(args.test)
+        why = f"head: exit {code} in {seconds:.1f} s"
         say(why)
-        if head_output is not None:
-            outputs += ["", "== head ==", head_output.rstrip("\n")]
+        outputs += ["", "== head ==", head_output.rstrip("\n")]
         write_log()
         # what the head run built, which a patch's run must differ from to have reached it
         built = digest(args.built, head=True) if args.built else None
@@ -404,12 +370,21 @@ def main(argv: list[str]) -> int:
         if left:
             raise Refused(f"the head run left changes in the tree:\n{left}")
         for name, path in patches:
-            current = path
             # applies: --check passed on this same tree, which restore() left clean
-            git("apply", str(path), cwd=top)
-            code, output, seconds = run_test(args.test, slot, waiting(name, slot))
+            with signals_held():
+                git("apply", str(path), cwd=top)
+                current = path
+            try:
+                code, output, _ = run_test(args.test)
+                started = True
+            except NotStarted as never:
+                code, output, started = never.code, never.output, False
             # a setup failure, or a build that left the output as the head's, says nothing about the patch
-            if code == reserved:
+            if not started:
+                verdict = (
+                    "inconclusive: test command did not start (GATEKEEPER_RUN_PREFIX refused it)"
+                )
+            elif code == reserved:
                 verdict = "inconclusive: setup failed, no verdict"
             elif code in NOT_RUN:
                 verdict = "inconclusive: test command did not run"
@@ -421,11 +396,11 @@ def main(argv: list[str]) -> int:
             inconclusive |= "inconclusive" in verdict
             # logged before the restore, so a restore that refuses keeps the result it followed
             say(f"{name}: exit {code} {verdict}")
-            if slot == slot_path(SHORT) and seconds > limit:
-                say(f"{name}: overrun: {seconds:.1f} s > {limit} s in the short lane")
             outputs += ["", f"== {name} ==", output.rstrip("\n")]
             write_log()
+            restoring = True
             restore(top, path)
+            restoring = False
             current = None
     except Interrupted as stop:
         if current:
@@ -439,7 +414,13 @@ def main(argv: list[str]) -> int:
         os.kill(os.getpid(), stop.signum)
         return 128 + stop.signum
     except Refused as refusal:
-        # nothing is applied here: git apply is all or nothing, and a failed restore names what it left
+        # a refusal while a patch is applied (the prefix gone, or refused at launch) undoes it first; a failed
+        # restore names what it left, and git apply is all or nothing
+        if current and not restoring:
+            try:
+                restore(top, current)
+            except Refused as also:
+                return refused(Refused(f"{refusal}\n{also}"))
         return refused(refusal)
     except BaseException:
         # any other failure still undoes the applied patch, since the next gate or push runs in this tree

@@ -12,7 +12,7 @@ blocks a PR the owner wants landed anyway, or when writing the proof.
   the approval.
 - `approvals.py approve breakglass <pr> --head <full-sha> --reason <line> [--expires <ISO time>]`: an approver's
   word. It writes the `breakglass` commit status and an `Approved: breakglass` record (`By`, `Head`, `Proof`, `Expires`,
-  `Reason`). `--withdraw` revokes it. A push moves
+  `Reason`, `Given`). `--withdraw` revokes it. A push moves
   the head and voids it; the carry-over of a go (same tree, merge of base) does not apply.
 - `check merge`: where a required check is red or missing and the record is current, it prints
   `required check `qualify` red; break-glass approved by the owner on <sha>` and does not hold on that check. Every other
