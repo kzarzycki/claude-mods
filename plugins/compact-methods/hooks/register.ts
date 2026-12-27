@@ -73,9 +73,12 @@ function transcript(messages: readonly SessionMessage[]): string {
 }
 
 const MAX_HANDOFF_TOKENS = 8000;
+// Secondary character-based backup cap/estimate (~4 chars/token) alongside the primary `maxTokens: 8000`
+// parameter passed to `$.model.fork` / `$.model.complete`, in case a provider ignores `maxTokens`.
 const MAX_HANDOFF_CHARS = MAX_HANDOFF_TOKENS * 4;
-const HANDOFF_TRUNCATED_SUFFIX = `\n\n[handoff truncated to ${MAX_HANDOFF_TOKENS} tokens]`;
+const HANDOFF_TRUNCATED_SUFFIX = `\n\n[handoff truncated to ${MAX_HANDOFF_CHARS} chars (~${MAX_HANDOFF_TOKENS} tokens)]`;
 
+/** Secondary 32,000-character backup cap/estimate paired with `maxTokens: 8000` on `$.model.fork`. */
 function capHandoff(text: string): string {
   const trimmed = text.trim();
   if (trimmed.length <= MAX_HANDOFF_CHARS) return trimmed;

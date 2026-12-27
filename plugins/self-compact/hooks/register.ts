@@ -48,8 +48,8 @@ const FINISHED_TASK = {
 
 type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string, { type: string; noul?: number }> }> } };
 type CompactMethodsApi = {
-  compactMethods?: {
-    capabilities?: () => Promise<{ methods?: string[]; protectTokens?: number }>;
+  compactMethods: {
+    capabilities: () => Promise<{ methods?: string[]; protectTokens?: number }>;
   };
 };
 
@@ -125,37 +125,16 @@ async function estimateShakeableTokens($: EngineInterface, protectTokens: number
 
 async function detectCompactMethods($: EngineInterface): Promise<{ active: boolean; protectTokens?: number }> {
   try {
-    const caps = await ($ as unknown as CompactMethodsApi).compactMethods?.capabilities?.();
+    // Without compact-methods `$.compactMethods` is undefined and this throws a TypeError, caught below.
+    const caps = await ($ as unknown as CompactMethodsApi).compactMethods.capabilities();
     if (caps && Array.isArray(caps.methods) && caps.methods.includes("shake")) {
-      return { active: true, protectTokens: typeof caps.protectTokens === "number" ? caps.protectTokens : undefined };
+      const peerProtect = typeof caps.protectTokens === "number" && Number.isFinite(caps.protectTokens) && caps.protectTokens >= 0
+        ? caps.protectTokens
+        : undefined;
+      return { active: true, protectTokens: peerProtect };
     }
   } catch {
     // compact-methods not loaded or plugin noun routing unavailable
-  }
-  try {
-    const dirs = await $.env.get("CLAUDE_CODE_PLUGIN_DIRS");
-    if (typeof dirs === "string" && dirs.split(/[:;]/).some(d => /(^|[/\\])compact-methods([/\\]?)$/.test(d.trim()))) {
-      return { active: true };
-    }
-  } catch {
-    // env.get unavailable in minimal test harness
-  }
-  try {
-    const home = await $.env.get("HOME");
-    if (home) {
-      const raw = await $.fs.read(`${home}/.claude/settings.json`);
-      const parsed = JSON.parse(raw) as { enabledPlugins?: Record<string, unknown> };
-      const enabled = parsed?.enabledPlugins;
-      if (enabled && typeof enabled === "object") {
-        for (const [k, v] of Object.entries(enabled)) {
-          if ((k === "compact-methods" || k.startsWith("compact-methods@")) && v === true) {
-            return { active: true };
-          }
-        }
-      }
-    }
-  } catch {
-    // settings.json absent, unreadable, or fs.read unavailable
   }
   return { active: false };
 }
@@ -242,8 +221,7 @@ export const register: Register = (on, options) => {
   const rawDefaultMethod = String(options.method || "native");
   const defaultMethod: CompactMethod = VALID_METHODS.has(rawDefaultMethod) ? (rawDefaultMethod as CompactMethod) : "native";
   const shakeThreshold = Number(options.shakeThreshold ?? DEFAULT_SHAKE_THRESHOLD);
-  const configuredProtectTokens = options.protectTokens !== undefined ? Number(options.protectTokens) : undefined;
-  let protectTokens = configuredProtectTokens ?? DEFAULT_PROTECT_TOKENS;
+  let protectTokens = Number(options.protectTokens ?? DEFAULT_PROTECT_TOKENS);
   const maxFocusChars = Number(options.maxFocusChars ?? DEFAULT_MAX_FOCUS_CHARS);
   const idleSeconds = Number(options.idleSeconds ?? 1800);
 
@@ -266,7 +244,7 @@ export const register: Register = (on, options) => {
     }
     const cm = await detectCompactMethods($);
     hasCompactMethods = cm.active;
-    if (configuredProtectTokens === undefined && cm.protectTokens !== undefined) {
+    if (cm.protectTokens !== undefined) {
       protectTokens = cm.protectTokens;
     }
     try {

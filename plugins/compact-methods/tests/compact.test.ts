@@ -181,7 +181,7 @@ test("F2: /compact handoff enforces 8000-token bound on the primary fork path", 
   const savedDoc = written["/home/.claude/compact-methods/s1/handoff-7.md"]!;
   expect(savedDoc.length).toBeLessThanOrEqual(32_000);
   expect(Math.ceil(savedDoc.length / 4)).toBeLessThanOrEqual(8000);
-  expect(savedDoc).toContain("[handoff truncated to 8000 tokens]");
+  expect(savedDoc).toContain("[handoff truncated to 32000 chars (~8000 tokens)]");
   expect(r.messages![0]!.text).toContain(savedDoc);
 });
 
