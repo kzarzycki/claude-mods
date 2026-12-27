@@ -72,15 +72,27 @@ function transcript(messages: readonly SessionMessage[]): string {
     .slice(-200_000);
 }
 
+const MAX_HANDOFF_TOKENS = 8000;
+const MAX_HANDOFF_CHARS = MAX_HANDOFF_TOKENS * 4;
+const HANDOFF_TRUNCATED_SUFFIX = `\n\n[handoff truncated to ${MAX_HANDOFF_TOKENS} tokens]`;
+
+function capHandoff(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_HANDOFF_CHARS) return trimmed;
+  const keep = Math.max(0, MAX_HANDOFF_CHARS - HANDOFF_TRUNCATED_SUFFIX.length);
+  return `${trimmed.slice(0, keep).trimEnd()}${HANDOFF_TRUNCATED_SUFFIX}`;
+}
+
 async function runHandoff($: EngineInterface, messages: readonly SessionMessage[], focus: string): Promise<SessionCompactResult | undefined> {
   const ask = focus ? `${HANDOFF_PROMPT}\n\n<instruction>\nAdditional focus: ${focus}\n</instruction>` : HANDOFF_PROMPT;
   // Fork first: it asks over the main thread's last request, so the prompt cache serves the
   // prefix. With no request to fork (a session just resumed), write it from the messages.
-  let r = await $.model.fork({ prompt: ask });
-  if (!r.isAnswered) r = await $.model.complete({ model: await $.session.model(), system: ask, prompt: `<conversation>\n${transcript(messages)}\n</conversation>\n\nWrite the handoff document now.`, maxTokens: 8000 });
+  let r = await $.model.fork({ prompt: ask, maxTokens: MAX_HANDOFF_TOKENS } as Parameters<EngineInterface["model"]["fork"]>[0]);
+  if (!r.isAnswered) r = await $.model.complete({ model: await $.session.model(), system: ask, prompt: `<conversation>\n${transcript(messages)}\n</conversation>\n\nWrite the handoff document now.`, maxTokens: MAX_HANDOFF_TOKENS });
   if (!r.isAnswered || !r.text.trim()) return undefined;
-  await $.fs.write(`${await stateDir($)}/handoff-${await $.clock.now()}.md`, r.text);
-  return { messages: [{ role: "user", text: handoffContext(r.text.trim()), toolUses: [] }], usage: r.usage };
+  const doc = capHandoff(r.text);
+  await $.fs.write(`${await stateDir($)}/handoff-${await $.clock.now()}.md`, doc);
+  return { messages: [{ role: "user", text: handoffContext(doc), toolUses: [] }], usage: r.usage };
 }
 
 export const register: Register = (on, options) => {
@@ -88,13 +100,28 @@ export const register: Register = (on, options) => {
   const protectTokens = Number(options.protectTokens ?? 20000);
   const minSavings = Number(options.minSavings ?? 35000);
 
+  // Advertise compact-methods capabilities to peer plugins such as self-compact.
+  on("engine.create", async ($, e, next) => {
+    const beneath = await next(e);
+    return {
+      ...beneath,
+      compactMethods: {
+        capabilities: async () => ({ methods: ["shake", "handoff", "native"], protectTokens }),
+      },
+    };
+  });
+
   on("session.compact", async ($, e, next) => {
     if (e.trigger === "precompute" || e.agentId) return next(e);
-    const named = /^\s*(shake|handoff)\b\s*([\s\S]*)$/.exec(e.instructions ?? "");
-    const method = named ? named[1]! : e.trigger === "auto" ? autoMethod : "native";
+    const named = /^\s*(shake|handoff|native)\b\s*([\s\S]*)$/i.exec(e.instructions ?? "");
+    const method = named ? named[1]!.toLowerCase() : e.trigger === "auto" ? autoMethod : "native";
+    if (method === "native") {
+      // Explicit `/compact native [focus]` strips the prefix so focuses starting with "shake" or "handoff" pass through cleanly.
+      return named ? next({ ...e, instructions: named[2]?.trim() || undefined }) : next(e);
+    }
     if (method === "shake") {
-      // A shake the person asked for keeps only a small tail, as oh-my-pi's manual /shake does.
-      const { result, saved } = await runShake($, e.messages, named ? Math.min(protectTokens, 4000) : protectTokens);
+      // Use the configured protectTokens consistently so self-compact's estimator and /compact shake agree.
+      const { result, saved } = await runShake($, e.messages, protectTokens);
       if (!named && saved < minSavings) return next(e);
       $.ui.toast(`compact-methods: shake saved ~${saved} tokens`);
       return saved > 0 ? result : { skip: "nothing large enough to shake" };

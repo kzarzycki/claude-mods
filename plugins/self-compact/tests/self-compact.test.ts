@@ -1,4 +1,5 @@
 import { expect, test } from "claude-code/testing";
+import { computeShakeableTokens } from "../hooks/register";
 
 // A stand-in for decision-model that says every turn ends a task. The kit runs a test plugin's
 // register on its own, without its closure, so the answer is written into the noun's method, which a call on
@@ -29,13 +30,34 @@ const routesNouns = async ($: any) => {
 declare const setTimeout: (f: () => void, ms: number) => unknown;
 const settle = () => new Promise<void>(r => setTimeout(r, 20));
 
-function session(on: any, percent: number, registered?: string[], refuse = false, messages?: unknown[]) {
+function session(
+  on: any,
+  percent: number,
+  registered?: string[],
+  refuse = false,
+  messages?: unknown[],
+  compactMethods: boolean | "settings" = false,
+) {
   const compacts: unknown[] = [];
   const prompts: string[] = [];
   const contexts: unknown[] = [];
   const toasts: string[] = [];
   const schemas: Record<string, any> = {};
   const descriptions: Record<string, string> = {};
+  on("env.get", ($: unknown, e: any) => {
+    const key = e.name ?? e.key ?? e;
+    if (key === "CLAUDE_CODE_PLUGIN_DIRS") {
+      return { value: compactMethods === true ? "/plugins/self-compact:/plugins/compact-methods" : "/plugins/self-compact" };
+    }
+    if (key === "HOME") return { value: "/home/test" };
+    return { value: undefined };
+  });
+  on("fs.read", ($: unknown, e: any) => {
+    if (compactMethods === "settings" && String(e.path ?? e).endsWith("/.claude/settings.json")) {
+      return { value: JSON.stringify({ enabledPlugins: { "compact-methods@claude-mods": true } }) };
+    }
+    throw new Error("ENOENT");
+  });
   on("tool.register", ($: unknown, e: any) => {
     if (refuse) throw new Error("refused");
     registered?.push(e.name);
@@ -186,19 +208,68 @@ test("a declined nudge still compacts once the session sits idle", { plugins: [f
   expect(s.compacts).toEqual([""]);
 });
 
-test("compact_after_turn registers method enum (shake, handoff, native), focus, and 3-way guidance", async ($, on) => {
-  const s = session(on, 50);
+test("compact_after_turn registers method enum (shake, handoff, native), focus, and 3-way guidance when compact-methods is active", async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, true);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   expect(s.schemas.compact_after_turn.properties.method.enum).toEqual(["shake", "handoff", "native"]);
   expect(s.schemas.compact_after_turn.properties.focus.type).toBe("string");
   expect(s.descriptions.compact_after_turn).toContain("shakeableTokens >= 35k");
+  expect(s.descriptions.compact_after_turn).toContain("fast, zero LLM tokens");
+  expect(s.descriptions.compact_after_turn).not.toContain("<10ms");
   expect(s.descriptions.compact_after_turn).toContain("mid-task");
   expect(s.descriptions.compact_after_turn).toContain("task boundary");
   expect(s.descriptions.compact_after_turn).toContain("coordinators");
 });
 
+test("F3: standalone self-compact without compact-methods does not advertise or dispatch shake/handoff", async ($, on) => {
+  const heavyMessages = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, heavyMessages, false);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+
+  expect(s.schemas.compact_after_turn.properties.method.enum).toEqual(["native"]);
+  expect(s.descriptions.compact_after_turn).not.toContain('Pick `method` using this 3-way rule');
+
+  // Prompt hint does not recommend shake/handoff when compact-methods is absent.
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  const hint = String(s.contexts.at(-1));
+  expect(hint).toMatch(/Context is 75% full\. When you finish/);
+  expect(hint).not.toContain('method: "shake"');
+  expect(hint).not.toContain('method: "handoff"');
+
+  // Explicit shake or handoff returns isError: true and queues nothing.
+  const rShake = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "shake" } as never);
+  expect(rShake.isError).toBe(true);
+  expect(String(rShake.result)).toContain("compact-methods");
+  const rHandoff = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "handoff" } as never);
+  expect(rHandoff.isError).toBe(true);
+  expect(String(rHandoff.result)).toContain("compact-methods");
+  await complete($, "Done 1.");
+  await settle();
+  expect(s.compacts).toEqual([]);
+
+  // Omitting method even with 40k shakeable tokens dispatches native (""), never "shake".
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done 2.");
+  await settle();
+  expect(s.compacts).toEqual([""]);
+});
+
+test("F3: compact-methods detected via settings.json enabledPlugins", async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, "settings");
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  expect(s.schemas.compact_after_turn.properties.method.enum).toEqual(["shake", "handoff", "native"]);
+  const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "shake" } as never);
+  expect(r.isError).toBeFalsy();
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+});
+
 test("method: shake, handoff, and native (empty focus) pass the right /compact args", async ($, on) => {
-  const s = session(on, 50);
+  const s = session(on, 50, undefined, false, undefined, true);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
 
   // method: "shake" ignores focus and sends "shake"
@@ -225,14 +296,77 @@ test("method: shake, handoff, and native (empty focus) pass the right /compact a
   expect(s.compacts).toEqual(["shake", "handoff keep PR #120 state", ""]);
 });
 
-test("invalid method on compact_after_turn returns an error and does not compact", async ($, on) => {
-  const s = session(on, 50);
+test("F4: method: native with focus starting with shake/handoff/native is disambiguated when compact-methods is active", async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, true);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
-  const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "bogus" } as never);
-  expect(r.isError).toBe(true);
+
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: "shake out the flaky test" } as never);
+  await complete($, "Done 1.");
+  await settle();
+  expect(s.compacts).toEqual(["native shake out the flaky test"]);
+
+  await complete($, "Intermediate turn.");
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: "handoff notes" } as never);
+  await complete($, "Done 2.");
+  await settle();
+  expect(s.compacts).toEqual(["native shake out the flaky test", "native handoff notes"]);
+
+  await complete($, "Intermediate turn.");
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: "native behavior" } as never);
+  await complete($, "Done 3.");
+  await settle();
+  expect(s.compacts).toEqual(["native shake out the flaky test", "native handoff notes", "native native behavior"]);
+});
+
+test("F4: standalone self-compact passes native focus starting with shake directly without prefix", async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, false);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: "shake out the flaky test" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake out the flaky test"]);
+});
+
+test("F7: invalid method values (empty string, padded string, array, null, number, unknown) return error and do not queue", async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  for (const bad of ["", " shake ", ["shake"], null, 123, "unknown"]) {
+    const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: bad } as never);
+    expect(r.isError).toBe(true);
+  }
   await complete($, "Done.");
   await settle();
   expect(s.compacts).toEqual([]);
+});
+
+test("F6: high-shakeable prompt hint matches e2e/self-compact.sh transcript regex", async ($, on) => {
+  const heavy = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, heavy, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toMatch(/Context is [0-9]+% full\. When you finish/);
+});
+
+test("F6: low-shakeable prompt hint matches e2e/self-compact.sh transcript regex", async ($, on) => {
+  const light = [{ role: "user", text: "short prose", toolUses: [] }];
+  const s = session(on, 75, undefined, false, light, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toMatch(/Context is [0-9]+% full\. When you finish/);
+});
+
+test("F6: below-threshold prompt carries no hint", async ($, on) => {
+  const heavy = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 40, undefined, false, heavy, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(s.contexts.at(-1)).toBeUndefined();
 });
 
 test("prompt hint proposes shake first when shakeableTokens >= 35000 and defaults to shake when omitted", async ($, on) => {
@@ -241,14 +375,14 @@ test("prompt hint proposes shake first when shakeableTokens >= 35000 and default
     { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
     { role: "assistant", text: "done", toolUses: [] },
   ];
-  const s = session(on, 75, undefined, false, heavyMessages);
+  const s = session(on, 75, undefined, false, heavyMessages, true);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
   const hint = String(s.contexts.at(-1));
   expect(hint).toContain("75% full");
   expect(hint).toContain("shakeableTokens");
   expect(hint).toContain('method: "shake" first');
-  expect(hint).toContain("0 LLM tokens");
+  expect(hint).toContain("zero LLM tokens");
 
   // Omitting method when shakeableTokens >= 35000 defaults to "shake"
   await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
@@ -262,7 +396,7 @@ test("prompt hint guides handoff (task boundary / coordinator) vs native (mid-ta
     { role: "user", text: "lots of prose ".repeat(200), toolUses: [] },
     { role: "assistant", text: "more prose ".repeat(200), toolUses: [] },
   ];
-  const s = session(on, 75, undefined, false, proseMessages);
+  const s = session(on, 75, undefined, false, proseMessages, true);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
   const hint = String(s.contexts.at(-1));
@@ -287,4 +421,171 @@ test("oversized focus is capped to 1500 chars with a warning toast (anti-snowbal
   await settle();
   expect(s.compacts).toHaveLength(1);
   expect(String(s.compacts[0]).length).toBe(1500);
+});
+
+test("F8: tool and method descriptions reflect custom shakeThreshold and maxFocusChars without <10ms claim", { options: { shakeThreshold: 50000, maxFocusChars: 500 } }, async ($, on) => {
+  const s = session(on, 50, undefined, false, undefined, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  expect(s.descriptions.compact_after_turn).toContain("shakeableTokens >= 50k");
+  expect(s.descriptions.compact_after_turn).toContain("500 chars");
+  expect(s.descriptions.compact_after_turn).not.toContain("35k");
+  expect(s.descriptions.compact_after_turn).not.toContain("1500 chars");
+  expect(s.descriptions.compact_after_turn).not.toContain("<10ms");
+  expect(s.schemas.compact_after_turn.properties.method.description).toContain("50k");
+  expect(s.schemas.compact_after_turn.properties.method.description).toContain("fast, zero LLM tokens");
+  expect(s.schemas.compact_after_turn.properties.method.description).not.toContain("<10ms");
+});
+
+test("F9: decision-model nudge includes shakeableTokens and shake recommendation when high-shakeable", { plugins: [finishedTasks], options: { idleSeconds: 0 } }, async ($, on) => {
+  const heavy = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 80, undefined, false, heavy, true);
+  if (!(await routesNouns($))) return;
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await complete($, "All tests pass; the fix is merged.");
+  await settle();
+  expect(s.prompts).toHaveLength(1);
+  expect(s.prompts[0]).toContain("shakeableTokens");
+  expect(s.prompts[0]).toContain('method: "shake" first');
+  expect(s.prompts[0]).toContain("fast, zero LLM tokens");
+});
+
+test("F9: decision-model nudge includes shakeableTokens and handoff/native recommendation when low-shakeable", { plugins: [finishedTasks], options: { idleSeconds: 0 } }, async ($, on) => {
+  const light = [{ role: "user", text: "short prose", toolUses: [] }];
+  const s = session(on, 80, undefined, false, light, true);
+  if (!(await routesNouns($))) return;
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await complete($, "All tests pass; the fix is merged.");
+  await settle();
+  expect(s.prompts).toHaveLength(1);
+  expect(s.prompts[0]).toContain("shakeableTokens");
+  expect(s.prompts[0]).toContain('method: "handoff"');
+  expect(s.prompts[0]).toContain('method: "native"');
+  expect(s.prompts[0]).not.toContain('method: "shake" first');
+});
+
+test("F10: configured non-native fallback method runs when shakeableTokens is low", { options: { method: "handoff" } }, async ($, on) => {
+  const light = [{ role: "user", text: "short prose", toolUses: [] }];
+  const s = session(on, 75, undefined, false, light, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", focus: "carry over task B" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["handoff carry over task B"]);
+});
+
+test("F11: custom maxFocusChars (500) caps focus with matching toast and tool notice", { options: { maxFocusChars: 500 } }, async ($, on) => {
+  const s = session(on, 50);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  const bloated = "B".repeat(650);
+  const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: bloated } as never);
+  expect(r.isError).toBeFalsy();
+  expect(String(r.result)).toContain("truncated from 650 to 500 chars");
+  expect(s.toasts.some(t => t.includes("truncated from 650 to 500 chars"))).toBe(true);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toHaveLength(1);
+  expect(String(s.compacts[0]).length).toBe(500);
+});
+
+test("F12: large fenced code block alone crosses shakeThreshold", async ($, on) => {
+  const bigFence = `\`\`\`ts\n${"const line = 123456789;\n".repeat(6000)}\`\`\``; // > 144k chars (> 36k tokens)
+  const msgs = [
+    { role: "assistant", text: `Here is the dump:\n${bigFence}`, toolUses: [] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, msgs, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toContain('method: "shake" first');
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+});
+
+test("F13: tool_use output estimation (without toolResults) crosses shakeThreshold", async ($, on) => {
+  const msgs = [
+    { role: "assistant", text: "", toolUses: [{ tool_use_id: "u1", tool: "Read", input: { file_path: "/a" }, text: "z".repeat(160_000) }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, msgs, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toContain('method: "shake" first');
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+});
+
+test("F14 & F19: computeShakeableTokens enforces 399 vs 400 token minimum and counts tilde fenced blocks", async () => {
+  const tail = { role: "assistant" as const, text: "ok", toolUses: [] };
+  const below = [{ role: "user" as const, text: "", toolUses: [], toolResults: [{ tool_use_id: "a", text: "x".repeat(399 * 4), isError: false }] }, tail];
+  const atMin = [{ role: "user" as const, text: "", toolUses: [], toolResults: [{ tool_use_id: "b", text: "x".repeat(400 * 4), isError: false }] }, tail];
+  expect(computeShakeableTokens(below, 100)).toBe(0);
+  expect(computeShakeableTokens(atMin, 100)).toBe(375);
+
+  const tilde = `~~~ts\n${"const tilde = 1;\n".repeat(120)}~~~`; // > 2000 chars (> 500 tokens)
+  const tildeMsgs = [{ role: "assistant" as const, text: tilde, toolUses: [] }, tail];
+  expect(computeShakeableTokens(tildeMsgs, 100)).toBeGreaterThan(400);
+});
+
+test("F15 & F16: 34,999 shakeableTokens (just below 35,000) does not recommend or dispatch shake", async ($, on) => {
+  // saved = tokens - 25. For 34,999: (34999 + 25) * 4 = 140,096 chars.
+  const msgs34999 = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "a".repeat((34_999 + 25) * 4), isError: false }] },
+    { role: "assistant", text: "ok", toolUses: [] },
+  ];
+  expect(computeShakeableTokens(msgs34999 as any)).toBe(34_999);
+  const s = session(on, 75, undefined, false, msgs34999, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).not.toContain('method: "shake" first');
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual([""]);
+});
+
+test("F15 & F16: exact 35,000 shakeableTokens recommends and dispatches shake", async ($, on) => {
+  // saved = tokens - 25. For 35,000: (35000 + 25) * 4 = 140,100 chars.
+  const msgs35000 = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "a".repeat((35_000 + 25) * 4), isError: false }] },
+    { role: "assistant", text: "ok", toolUses: [] },
+  ];
+  expect(computeShakeableTokens(msgs35000 as any)).toBe(35_000);
+  const s = session(on, 75, undefined, false, msgs35000, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).toContain('method: "shake" first');
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+});
+
+test("F17 & F18: manifest defaults (protectTokens=20000, shakeThreshold=35000) protect 18k tail and hold 20k old output below threshold", async ($, on) => {
+  // 18k-token tail alone is protected by default protectTokens=20000 -> 0 shakeable tokens.
+  const tail18k = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "tail", text: "r".repeat(72_000), isError: false }] },
+  ];
+  expect(computeShakeableTokens(tail18k as any)).toBe(0);
+
+  // 20k-token old output before 18k tail is outside tail (~19,975 shakeable), which is below default shakeThreshold=35000.
+  const old20kWithTail18k = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "old", text: "o".repeat(80_000), isError: false }] },
+    ...tail18k,
+  ];
+  expect(computeShakeableTokens(old20kWithTail18k as any)).toBe(19_975);
+  const s = session(on, 75, undefined, false, old20kWithTail18k, true);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  expect(String(s.contexts.at(-1))).not.toContain('method: "shake" first');
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual([""]);
 });

@@ -20,9 +20,25 @@ const POINTER_TOKENS = 25;
 
 type CompactMethod = "shake" | "handoff" | "native";
 const VALID_METHODS = new Set<string>(["shake", "handoff", "native"]);
+const RESERVED_METHOD_PREFIX = /^(shake|handoff|native)\b/i;
 
-const DESCRIPTION =
-  "Compact the conversation once this turn ends. Pick `method` using this 3-way rule: (1) `\"shake\"` first whenever old tool outputs dominate (`shakeableTokens >= 35k`: <10ms, 0 LLM tokens, lossless prose); (2) `\"native\"` when `shakeableTokens < 35k` and mid-task (same debugging/design problem where disproved hypotheses and narrative trail matter — omit `focus` when possible so background precomputed compaction can be reused); (3) `\"handoff\"` (bounded <= 8k tokens) when `shakeableTokens < 35k` at a task boundary (task A -> task B) or for long-lived coordinators whose durable state lives in external trackers/GitHub/board files. `focus` is capped to 1500 chars. Nothing changes until the turn ends, so finish your reply as usual.";
+const formatTokens = (n: number) => (n >= 1000 && n % 1000 === 0 ? `${n / 1000}k` : String(n));
+
+function buildToolDescription(hasCompactMethods: boolean, shakeThreshold: number, maxFocusChars: number): string {
+  if (!hasCompactMethods) {
+    return `Compact the conversation once this turn ends using native compaction. Omit \`focus\` when possible so background precomputed compaction can be reused, or provide a concise \`focus\` (capped to ${maxFocusChars} chars). Install \`compact-methods\` to enable \`"shake"\` and \`"handoff"\`. Nothing changes until the turn ends, so finish your reply as usual.`;
+  }
+  const thr = formatTokens(shakeThreshold);
+  return `Compact the conversation once this turn ends. Pick \`method\` using this 3-way rule: (1) \`"shake"\` first whenever old tool outputs dominate (\`shakeableTokens >= ${thr}\`: fast, zero LLM tokens, lossless prose); (2) \`"native"\` when \`shakeableTokens < ${thr}\` and mid-task (same debugging/design problem where disproved hypotheses and narrative trail matter — omit \`focus\` when possible so background precomputed compaction can be reused); (3) \`"handoff"\` (bounded <= 8k tokens) when \`shakeableTokens < ${thr}\` at a task boundary (task A -> task B) or for long-lived coordinators whose durable state lives in external trackers/GitHub/board files. \`focus\` is capped to ${maxFocusChars} chars. Nothing changes until the turn ends, so finish your reply as usual.`;
+}
+
+function buildMethodDescription(hasCompactMethods: boolean, shakeThreshold: number): string {
+  if (!hasCompactMethods) {
+    return "Compaction method: 'native' (install compact-methods to enable 'shake' and 'handoff')";
+  }
+  const thr = formatTokens(shakeThreshold);
+  return `3-way choice: 'shake' first when shakeableTokens >= ${thr} (fast, zero LLM tokens, lossless prose); 'native' when shakeableTokens < ${thr} and mid-task (preserves disproved hypotheses/narrative trail; omit focus for background precompute); 'handoff' (bounded <= 8k tokens) when shakeableTokens < ${thr} at a task boundary or for long-lived coordinators with external tracker state`;
+}
 
 const FINISHED_TASK = {
   type: "noul",
@@ -31,6 +47,11 @@ const FINISHED_TASK = {
 } as const;
 
 type Ask = { decision: { decide: (r: object) => Promise<{ answers: Record<string, { type: string; noul?: number }> }> } };
+type CompactMethodsApi = {
+  compactMethods?: {
+    capabilities?: () => Promise<{ methods?: string[]; protectTokens?: number }>;
+  };
+};
 
 const tokens = (s: string) => Math.ceil(s.length / 4);
 const FENCE_OPEN = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
@@ -102,24 +123,74 @@ async function estimateShakeableTokens($: EngineInterface, protectTokens: number
   }
 }
 
+async function detectCompactMethods($: EngineInterface): Promise<{ active: boolean; protectTokens?: number }> {
+  try {
+    const caps = await ($ as unknown as CompactMethodsApi).compactMethods?.capabilities?.();
+    if (caps && Array.isArray(caps.methods) && caps.methods.includes("shake")) {
+      return { active: true, protectTokens: typeof caps.protectTokens === "number" ? caps.protectTokens : undefined };
+    }
+  } catch {
+    // compact-methods not loaded or plugin noun routing unavailable
+  }
+  try {
+    const dirs = await $.env.get("CLAUDE_CODE_PLUGIN_DIRS");
+    if (typeof dirs === "string" && dirs.split(/[:;]/).some(d => /(^|[/\\])compact-methods([/\\]?)$/.test(d.trim()))) {
+      return { active: true };
+    }
+  } catch {
+    // env.get unavailable in minimal test harness
+  }
+  try {
+    const home = await $.env.get("HOME");
+    if (home) {
+      const raw = await $.fs.read(`${home}/.claude/settings.json`);
+      const parsed = JSON.parse(raw) as { enabledPlugins?: Record<string, unknown> };
+      const enabled = parsed?.enabledPlugins;
+      if (enabled && typeof enabled === "object") {
+        for (const [k, v] of Object.entries(enabled)) {
+          if ((k === "compact-methods" || k.startsWith("compact-methods@")) && v === true) {
+            return { active: true };
+          }
+        }
+      }
+    }
+  } catch {
+    // settings.json absent, unreadable, or fs.read unavailable
+  }
+  return { active: false };
+}
+
 function clampFocus(raw: string, maxChars: number): { focus: string; truncated: boolean; originalLength: number } {
   const trimmed = raw.trim();
   if (trimmed.length <= maxChars) return { focus: trimmed, truncated: false, originalLength: trimmed.length };
   return { focus: trimmed.slice(0, maxChars).trimEnd(), truncated: true, originalLength: trimmed.length };
 }
 
-function buildHint(percent: number, shakeable: number, shakeThreshold: number, maxFocusChars: number, forNudgeTurn: boolean): string {
+function buildHint(
+  percent: number,
+  shakeable: number,
+  shakeThreshold: number,
+  maxFocusChars: number,
+  forNudgeTurn: boolean,
+  hasCompactMethods: boolean,
+): string {
   const pct = Math.round(percent);
+  if (!hasCompactMethods) {
+    const nativeAdvice = `omit focus when possible so background precomputed compaction can be reused, or keep focus <= ${maxFocusChars} chars`;
+    return forNudgeTurn
+      ? `Context is ${pct}% full and this looks like the end of a task. If it is, call the ${TOOL} tool (${nativeAdvice}), then reply only "ok". If the work isn't finished, reply only "no".`
+      : `Context is ${pct}% full. When you finish the task this prompt starts, call the ${TOOL} tool (${nativeAdvice}).`;
+  }
   const preferShake = shakeable >= shakeThreshold;
   const twoWay = `use method: "handoff" (bounded <= 8k tokens) at a task boundary or for long-lived coordinators whose durable state lives in external trackers/GitHub, or method: "native" when mid-task (keeping disproved hypotheses and narrative trail; omit focus when possible so background precomputed compaction can be reused, or keep focus <= ${maxFocusChars} chars)`;
   if (forNudgeTurn) {
     return preferShake
-      ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks) and this looks like the end of a task. If it is, call the ${TOOL} tool with method: "shake" first (<10ms, 0 LLM tokens, lossless prose) — otherwise ${twoWay} — then reply only "ok". If the work isn't finished, reply only "no".`
+      ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks) and this looks like the end of a task. If it is, call the ${TOOL} tool with method: "shake" first (fast, zero LLM tokens, lossless prose) — otherwise ${twoWay} — then reply only "ok". If the work isn't finished, reply only "no".`
       : `Context is ${pct}% full (~${shakeable} shakeableTokens) and this looks like the end of a task. If it is, call the ${TOOL} tool: ${twoWay}, then reply only "ok". If the work isn't finished, reply only "no".`;
   }
   return preferShake
-    ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks). When you finish the task this prompt starts, call the ${TOOL} tool with method: "shake" first (<10ms, 0 LLM tokens, lossless prose); if prose still dominates afterward, ${twoWay}.`
-    : `Context is ${pct}% full (~${shakeable} shakeableTokens). When you compact via ${TOOL}, ${twoWay}.`;
+    ? `Context is ${pct}% full. When you finish the task this prompt starts, call the ${TOOL} tool (~${shakeable} shakeableTokens in old tool outputs/code blocks): use method: "shake" first (fast, zero LLM tokens, lossless prose); if prose still dominates afterward, ${twoWay}.`
+    : `Context is ${pct}% full. When you finish the task this prompt starts, call the ${TOOL} tool (~${shakeable} shakeableTokens): ${twoWay}.`;
 }
 
 /** Whether this turn looks like a finished task, by the decision model. */
@@ -145,15 +216,19 @@ async function fill($: EngineInterface): Promise<number> {
   return b && b.rawMaxTokens > 0 ? (100 * b.totalTokens) / b.rawMaxTokens : (context.percent ?? 0);
 }
 
-async function compact($: EngineInterface, method: string, focus: string, maxFocusChars: number) {
+async function compact($: EngineInterface, method: string, focus: string, maxFocusChars: number, hasCompactMethods: boolean) {
   const safeFocus = clampFocus(focus, maxFocusChars).focus;
   // Shake ignores custom focus; native with empty focus passes "" so Claude Code can reuse its
   // background precomputed compaction instead of forcing a custom-focus synchronous compact.
+  // When compact-methods is active, prefix native focuses that start with a reserved method keyword
+  // ("shake", "handoff", "native") with "native " so compact-methods strips it cleanly.
   const args =
     method === "shake"
       ? "shake"
       : method === "native"
-        ? safeFocus
+        ? hasCompactMethods && safeFocus && RESERVED_METHOD_PREFIX.test(safeFocus)
+          ? `native ${safeFocus}`
+          : safeFocus
         : [method, safeFocus].filter(Boolean).join(" ");
   const detail = method !== "shake" && safeFocus ? ` (keep: ${safeFocus.slice(0, 60)})` : "";
   $.ui.toast(`self-compact: ${method === "shake" ? "shaking" : "compacting"}${detail}`);
@@ -164,15 +239,18 @@ export const register: Register = (on, options) => {
   const threshold = Number(options.threshold ?? 60);
   const toolFloor = Number(options.toolFloor ?? 20);
   const nudge = options.nudge !== false;
-  const defaultMethod = String(options.method || "native");
+  const rawDefaultMethod = String(options.method || "native");
+  const defaultMethod: CompactMethod = VALID_METHODS.has(rawDefaultMethod) ? (rawDefaultMethod as CompactMethod) : "native";
   const shakeThreshold = Number(options.shakeThreshold ?? DEFAULT_SHAKE_THRESHOLD);
-  const protectTokens = Number(options.protectTokens ?? DEFAULT_PROTECT_TOKENS);
+  const configuredProtectTokens = options.protectTokens !== undefined ? Number(options.protectTokens) : undefined;
+  let protectTokens = configuredProtectTokens ?? DEFAULT_PROTECT_TOKENS;
   const maxFocusChars = Number(options.maxFocusChars ?? DEFAULT_MAX_FOCUS_CHARS);
   const idleSeconds = Number(options.idleSeconds ?? 1800);
 
   let requested: { method?: CompactMethod; focus: string } | undefined; // the model's request, once it called the tool this turn
   let nudgePending = false; // the next main turn answers our nudge
   let hasDecision = false; // whether decision-model is loaded, checked at session start
+  let hasCompactMethods = false; // whether compact-methods is loaded/enabled, checked at session start
   let toolRegistered = false; // whether compact_after_turn exists, so a prompt may name it
   let turns = 0;
   let compactedAt = -2; // the turn the last compaction was queued at
@@ -186,17 +264,22 @@ export const register: Register = (on, options) => {
     } catch {
       hasDecision = false;
     }
+    const cm = await detectCompactMethods($);
+    hasCompactMethods = cm.active;
+    if (configuredProtectTokens === undefined && cm.protectTokens !== undefined) {
+      protectTokens = cm.protectTokens;
+    }
     try {
       await $.tool.register({
         name: TOOL,
-        description: DESCRIPTION,
+        description: buildToolDescription(hasCompactMethods, shakeThreshold, maxFocusChars),
         inputSchema: {
           type: "object",
           properties: {
             method: {
               type: "string",
-              enum: ["shake", "handoff", "native"],
-              description: "3-way choice: 'shake' first when shakeableTokens >= 35k (<10ms, 0 LLM tokens, lossless prose); 'native' when shakeableTokens < 35k and mid-task (preserves disproved hypotheses/narrative trail; omit focus for background precompute); 'handoff' (bounded <= 8k tokens) when shakeableTokens < 35k at a task boundary or for long-lived coordinators with external tracker state",
+              enum: hasCompactMethods ? ["shake", "handoff", "native"] : ["native"],
+              description: buildMethodDescription(hasCompactMethods, shakeThreshold),
             },
             focus: {
               type: "string",
@@ -219,12 +302,20 @@ export const register: Register = (on, options) => {
 
     const rawMethod = (e as unknown as { method?: unknown }).method;
     let method: CompactMethod | undefined;
-    if (rawMethod !== undefined && String(rawMethod).trim() !== "") {
-      const m = String(rawMethod).trim();
-      if (!VALID_METHODS.has(m)) {
-        return { isError: true, result: `compact_after_turn method must be one of: shake, handoff, native (got ${m})` };
+    if (rawMethod !== undefined) {
+      if (typeof rawMethod !== "string" || !VALID_METHODS.has(rawMethod)) {
+        return {
+          isError: true,
+          result: `compact_after_turn method must be one of: shake, handoff, native (got ${JSON.stringify(rawMethod)})`,
+        };
       }
-      method = m as CompactMethod;
+      method = rawMethod as CompactMethod;
+    }
+    if (!hasCompactMethods && method && method !== "native") {
+      return {
+        isError: true,
+        result: `compact_after_turn method "${method}" requires the compact-methods plugin to be installed and enabled`,
+      };
     }
 
     const { focus, truncated, originalLength } = clampFocus(String((e as unknown as { focus?: unknown }).focus ?? ""), maxFocusChars);
@@ -247,8 +338,8 @@ export const register: Register = (on, options) => {
     if (!nudge || !toolRegistered || hasDecision || e.origin.kind === "plugin") return next(e);
     const percent = await fill($);
     if (percent < threshold) return next(e);
-    const shakeable = await estimateShakeableTokens($, protectTokens);
-    const line = buildHint(percent, shakeable, shakeThreshold, maxFocusChars, false);
+    const shakeable = hasCompactMethods ? await estimateShakeableTokens($, protectTokens) : 0;
+    const line = buildHint(percent, shakeable, shakeThreshold, maxFocusChars, false, hasCompactMethods);
     return next({ ...e, context: [...(e.context ?? []), line] });
   });
 
@@ -266,12 +357,16 @@ export const register: Register = (on, options) => {
       // A second request right after one (say from a resumed turn) would compact twice.
       if (percent >= toolFloor && turns - compactedAt >= 2) {
         compactedAt = turns;
-        let chosen = req.method;
-        if (!chosen) {
+        let chosen: CompactMethod;
+        if (!hasCompactMethods) {
+          chosen = "native";
+        } else if (req.method) {
+          chosen = req.method;
+        } else {
           const shakeable = await estimateShakeableTokens($, protectTokens);
-          chosen = shakeable >= shakeThreshold ? "shake" : (defaultMethod as CompactMethod);
+          chosen = shakeable >= shakeThreshold ? "shake" : defaultMethod;
         }
-        void compact($, chosen, req.focus, maxFocusChars);
+        void compact($, chosen, req.focus, maxFocusChars, hasCompactMethods);
       }
       return done;
     }
@@ -284,18 +379,18 @@ export const register: Register = (on, options) => {
       void (async () => {
         await $.clock.sleep(idleSeconds * 1000);
         if (generation !== idle || (await $.prompt.read()).text.trim()) return;
-        if ((await fill($)) >= threshold) await compact($, defaultMethod, "", maxFocusChars);
+        if ((await fill($)) >= threshold) await compact($, hasCompactMethods ? defaultMethod : "native", "", maxFocusChars, hasCompactMethods);
       })().catch(() => {});
     }
 
     if (answered || !nudge || !toolRegistered || !hasDecision) return done; // one nudge per finished task
     if (!(await looksFinished($, e.answer))) return done;
-    const shakeable = await estimateShakeableTokens($, protectTokens);
+    const shakeable = hasCompactMethods ? await estimateShakeableTokens($, protectTokens) : 0;
     nudgePending = true;
     $.ui.toast("self-compact: asking the model whether to compact");
     void $.prompt
       .submit({
-        text: buildHint(percent, shakeable, shakeThreshold, maxFocusChars, true),
+        text: buildHint(percent, shakeable, shakeThreshold, maxFocusChars, true, hasCompactMethods),
       })
       .catch(() => {
         nudgePending = false;

@@ -121,11 +121,192 @@ test("/compact shake offloads large fenced code blocks (>= 400 tokens) in old me
   const r = await $.session.compact({ trigger: "manual", instructions: "shake", messages: msgs });
   expect(r.skip).toBeUndefined();
   expect(r.messages![0]!.handle).toBeUndefined();
-  expect(r.messages![0]!.text).toContain("fenced ts code block moved to /home/.claude/compact-methods/s1/msg-0-code-0.txt");
+  const pathMatch = /fenced ts code block moved to (\/home\/\.claude\/compact-methods\/s1\/msg-0-code-0-[0-9a-f]{12}\.txt)/.exec(r.messages![0]!.text);
+  expect(pathMatch).not.toBeNull();
+  const offloadPath = pathMatch![1]!;
   expect(r.messages![0]!.text).toContain(smallCode);
   expect(r.messages![0]!.text).toContain("Before:");
   expect(r.messages![0]!.text).toContain("After.");
-  expect(written["/home/.claude/compact-methods/s1/msg-0-code-0.txt"]).toBe(largeCode);
+  expect(written[offloadPath]).toBe(largeCode);
   // Tail message is untouched
   expect(r.messages![1]).toEqual(msgs[1]);
+});
+
+test("F1: named /compact shake uses configured protectTokens (default 20000), matching self-compact estimator", async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  // 18k-token message fits inside the 20000-token protected tail (would have been shaken under old 4000 cap).
+  const tail18k = "t".repeat(72_000);
+  const onlyTail: SessionMessage[] = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "tail1", text: tail18k, isError: false }], handle: "h0" },
+  ];
+  const rTailOnly = await $.session.compact({ trigger: "manual", instructions: "shake", messages: onlyTail });
+  expect(rTailOnly.skip).toBe("nothing large enough to shake");
+  expect(written["/home/.claude/compact-methods/s1/tail1.txt"]).toBeUndefined();
+
+  // Adding an older 10k-token output before the 18k tail shakes only the older output.
+  const old10k = "o".repeat(40_000);
+  const withOld: SessionMessage[] = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "old1", text: old10k, isError: false }], handle: "h0" },
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "tail1", text: tail18k, isError: false }], handle: "h1" },
+  ];
+  const rBoth = await $.session.compact({ trigger: "manual", instructions: "shake", messages: withOld });
+  expect(rBoth.skip).toBeUndefined();
+  expect(written["/home/.claude/compact-methods/s1/old1.txt"]).toBe(old10k);
+  expect(written["/home/.claude/compact-methods/s1/tail1.txt"]).toBeUndefined();
+  expect(rBoth.messages![1]).toEqual(withOld[1]);
+});
+
+test("F2: /compact handoff enforces 8000-token bound on the primary fork path", async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  let forkMaxTokens: unknown;
+  const oversized = "## Goal\n" + "H".repeat(36_004); // > 9,001 tokens
+  on("model.fork", ($, e) => {
+    forkMaxTokens = (e as unknown as { maxTokens?: number }).maxTokens;
+    return {
+      value: {
+        isAnswered: true,
+        text: oversized,
+        usage: { input_tokens: 1, output_tokens: 9001, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    };
+  });
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  const r = await $.session.compact({ trigger: "manual", instructions: "handoff", messages: history });
+  expect(forkMaxTokens).toBe(8000);
+  const savedDoc = written["/home/.claude/compact-methods/s1/handoff-7.md"]!;
+  expect(savedDoc.length).toBeLessThanOrEqual(32_000);
+  expect(Math.ceil(savedDoc.length / 4)).toBeLessThanOrEqual(8000);
+  expect(savedDoc).toContain("[handoff truncated to 8000 tokens]");
+  expect(r.messages![0]!.text).toContain(savedDoc);
+});
+
+test("F4: /compact native [focus] strips prefix and passes focus starting with shake/handoff to native", async ($, on) => {
+  host(on, {});
+  const nativeInstructions: Array<string | undefined> = [];
+  on("session.compact", ($, e) => {
+    nativeInstructions.push(e.instructions);
+    return { skip: "native ran" };
+  });
+
+  const r1 = await $.session.compact({ trigger: "manual", instructions: "native shake out the flaky test", messages: history });
+  expect(r1.skip).toBe("native ran");
+  const r2 = await $.session.compact({ trigger: "manual", instructions: "native handoff notes", messages: history });
+  expect(r2.skip).toBe("native ran");
+  const r3 = await $.session.compact({ trigger: "manual", instructions: "native", messages: history });
+  expect(r3.skip).toBe("native ran");
+
+  expect(nativeInstructions).toEqual(["shake out the flaky test", "handoff notes", undefined]);
+});
+
+test("F5: distinct fenced blocks at the same message/block index across rewinds get distinct filenames", { options: { protectTokens: 100 } }, async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  const blockA = `\`\`\`ts\n${"const a = 1;\n".repeat(200)}\`\`\``;
+  const blockB = `\`\`\`ts\n${"const b = 2;\n".repeat(200)}\`\`\``;
+  const r1 = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "assistant", text: blockA, toolUses: [], handle: "h0" },
+      { role: "assistant", text: "tail", toolUses: [], handle: "h1" },
+    ],
+  });
+  const r2 = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "assistant", text: blockB, toolUses: [], handle: "h0" },
+      { role: "assistant", text: "tail", toolUses: [], handle: "h1" },
+    ],
+  });
+
+  const p1 = /moved to ([^;]+);/.exec(r1.messages![0]!.text)![1]!;
+  const p2 = /moved to ([^;]+);/.exec(r2.messages![0]!.text)![1]!;
+  expect(p1).not.toBe(p2);
+  expect(written[p1]).toBe(blockA);
+  expect(written[p2]).toBe(blockB);
+});
+
+test("F14: 399 vs 400 token minimum threshold outside protected tail", { options: { protectTokens: 100 } }, async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  const below = "a".repeat(399 * 4);
+  const rBelow = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "b399", text: below, isError: false }], handle: "h0" },
+      { role: "assistant", text: "ok", toolUses: [], handle: "h1" },
+    ],
+  });
+  expect(rBelow.skip).toBe("nothing large enough to shake");
+  expect(written["/home/.claude/compact-methods/s1/b399.txt"]).toBeUndefined();
+
+  const atMin = "b".repeat(400 * 4);
+  const rAt = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "b400", text: atMin, isError: false }], handle: "h0" },
+      { role: "assistant", text: "ok", toolUses: [], handle: "h1" },
+    ],
+  });
+  expect(rAt.skip).toBeUndefined();
+  expect(written["/home/.claude/compact-methods/s1/b400.txt"]).toBe(atMin);
+});
+
+test("F19: tilde (~~~) fenced code block round-trips cleanly", { options: { protectTokens: 100 } }, async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  const tildeBlock = `~~~ts\n${"const tilde = true;\n".repeat(150)}~~~`;
+  const r = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "assistant", text: `Intro\n${tildeBlock}\nOutro`, toolUses: [], handle: "h0" },
+      { role: "assistant", text: "tail", toolUses: [], handle: "h1" },
+    ],
+  });
+  expect(r.skip).toBeUndefined();
+  const path = /fenced ts code block moved to ([^;]+);/.exec(r.messages![0]!.text)![1]!;
+  expect(written[path]).toBe(tildeBlock);
+  expect(r.messages![0]!.text).toContain("Intro");
+  expect(r.messages![0]!.text).toContain("Outro");
+});
+
+test("F20: two distinct fenced blocks in the same message round-trip independently", { options: { protectTokens: 100 } }, async ($, on) => {
+  const written: Record<string, string> = {};
+  host(on, written);
+  on("session.compact", () => ({ skip: "native compaction should not run" }));
+
+  const first = `\`\`\`ts\n${"const one = 1;\n".repeat(160)}\`\`\``;
+  const second = `\`\`\`py\n${"two = 2\n".repeat(260)}\`\`\``;
+  const r = await $.session.compact({
+    trigger: "manual",
+    instructions: "shake",
+    messages: [
+      { role: "assistant", text: `Start\n${first}\nMiddle\n${second}\nEnd`, toolUses: [], handle: "h0" },
+      { role: "assistant", text: "tail", toolUses: [], handle: "h1" },
+    ],
+  });
+  expect(r.skip).toBeUndefined();
+  const matches = [...r.messages![0]!.text.matchAll(/moved to ([^;]+);/g)].map(m => m[1]!);
+  expect(matches).toHaveLength(2);
+  expect(matches[0]).not.toBe(matches[1]);
+  expect(written[matches[0]!]).toBe(first);
+  expect(written[matches[1]!]).toBe(second);
+  expect(r.messages![0]!.text).toContain("Start");
+  expect(r.messages![0]!.text).toContain("Middle");
+  expect(r.messages![0]!.text).toContain("End");
 });
