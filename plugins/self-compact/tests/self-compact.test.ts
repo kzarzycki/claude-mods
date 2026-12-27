@@ -35,10 +35,12 @@ function session(on: any, percent: number, registered?: string[], refuse = false
   const contexts: unknown[] = [];
   const toasts: string[] = [];
   const schemas: Record<string, any> = {};
+  const descriptions: Record<string, string> = {};
   on("tool.register", ($: unknown, e: any) => {
     if (refuse) throw new Error("refused");
     registered?.push(e.name);
     schemas[e.name] = e.inputSchema;
+    descriptions[e.name] = String(e.description ?? "");
     return { value: { tool: `mcp__self-compact__${e.name}` } };
   });
   on("session.start", ($: unknown, e: any) => ({ cwd: e.cwd }));
@@ -48,7 +50,7 @@ function session(on: any, percent: number, registered?: string[], refuse = false
   on("command.run", ($: unknown, e: any) => (compacts.push(e.args), { text: "" }));
   on("prompt.submit", ($: unknown, e: any) => (prompts.push(e.text), contexts.push(e.context), { text: e.text, context: e.context }));
   on("turn.complete", ($: unknown, e: any) => ({ text: e.answer }));
-  return { compacts, prompts, contexts, toasts, schemas };
+  return { compacts, prompts, contexts, toasts, schemas, descriptions };
 }
 const complete = ($: any, answer: string) => $.turn.complete({ turnId: "t", answer, durationMs: 1, isAborted: false, reason: "answer" });
 
@@ -184,11 +186,15 @@ test("a declined nudge still compacts once the session sits idle", { plugins: [f
   expect(s.compacts).toEqual([""]);
 });
 
-test("compact_after_turn registers method enum (shake, handoff, native) and focus in inputSchema", async ($, on) => {
+test("compact_after_turn registers method enum (shake, handoff, native), focus, and 3-way guidance", async ($, on) => {
   const s = session(on, 50);
   await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
   expect(s.schemas.compact_after_turn.properties.method.enum).toEqual(["shake", "handoff", "native"]);
   expect(s.schemas.compact_after_turn.properties.focus.type).toBe("string");
+  expect(s.descriptions.compact_after_turn).toContain("shakeableTokens >= 35k");
+  expect(s.descriptions.compact_after_turn).toContain("mid-task");
+  expect(s.descriptions.compact_after_turn).toContain("task boundary");
+  expect(s.descriptions.compact_after_turn).toContain("coordinators");
 });
 
 test("method: shake, handoff, and native (empty focus) pass the right /compact args", async ($, on) => {
@@ -229,7 +235,7 @@ test("invalid method on compact_after_turn returns an error and does not compact
   expect(s.compacts).toEqual([]);
 });
 
-test("prompt hint proposes shake first when shakeableTokens >= 35000 and handoff/native when prose dominates", async ($, on) => {
+test("prompt hint proposes shake first when shakeableTokens >= 35000 and defaults to shake when omitted", async ($, on) => {
   // ~40k tokens (160k chars) of old tool output outside the 20k protected tail
   const heavyMessages = [
     { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
@@ -242,6 +248,7 @@ test("prompt hint proposes shake first when shakeableTokens >= 35000 and handoff
   expect(hint).toContain("75% full");
   expect(hint).toContain("shakeableTokens");
   expect(hint).toContain('method: "shake" first');
+  expect(hint).toContain("0 LLM tokens");
 
   // Omitting method when shakeableTokens >= 35000 defaults to "shake"
   await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
@@ -250,7 +257,7 @@ test("prompt hint proposes shake first when shakeableTokens >= 35000 and handoff
   expect(s.compacts).toEqual(["shake"]);
 });
 
-test("prompt hint recommends handoff or native when shakeableTokens < 35000", async ($, on) => {
+test("prompt hint guides handoff (task boundary / coordinator) vs native (mid-task) when shakeableTokens < 35000", async ($, on) => {
   const proseMessages = [
     { role: "user", text: "lots of prose ".repeat(200), toolUses: [] },
     { role: "assistant", text: "more prose ".repeat(200), toolUses: [] },
@@ -260,7 +267,11 @@ test("prompt hint recommends handoff or native when shakeableTokens < 35000", as
   await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
   const hint = String(s.contexts.at(-1));
   expect(hint).toContain("shakeableTokens");
-  expect(hint).toContain('method: "handoff" or "native"');
+  expect(hint).toContain('method: "handoff"');
+  expect(hint).toContain("task boundary");
+  expect(hint).toContain("coordinators");
+  expect(hint).toContain('method: "native" when mid-task');
+  expect(hint).toContain("background precomputed compaction");
   expect(hint).not.toContain('method: "shake" first');
 });
 

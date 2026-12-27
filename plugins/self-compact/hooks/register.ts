@@ -22,7 +22,7 @@ type CompactMethod = "shake" | "handoff" | "native";
 const VALID_METHODS = new Set<string>(["shake", "handoff", "native"]);
 
 const DESCRIPTION =
-  "Compact the conversation once this turn ends. Call it after finishing a task when the next task won't need this one's details. Pick `method`: use `\"shake\"` first when old tool outputs dominate (fast, zero LLM tokens), or `\"handoff\"` / `\"native\"` when prose dominates. `focus` tells the summary what to keep (capped to 1500 chars; omit for `shake` or to let `native` reuse background precomputed compaction). Nothing changes until the turn ends, so finish your reply as usual.";
+  "Compact the conversation once this turn ends. Pick `method` using this 3-way rule: (1) `\"shake\"` first whenever old tool outputs dominate (`shakeableTokens >= 35k`: <10ms, 0 LLM tokens, lossless prose); (2) `\"native\"` when `shakeableTokens < 35k` and mid-task (same debugging/design problem where disproved hypotheses and narrative trail matter — omit `focus` when possible so background precomputed compaction can be reused); (3) `\"handoff\"` (bounded <= 8k tokens) when `shakeableTokens < 35k` at a task boundary (task A -> task B) or for long-lived coordinators whose durable state lives in external trackers/GitHub/board files. `focus` is capped to 1500 chars. Nothing changes until the turn ends, so finish your reply as usual.";
 
 const FINISHED_TASK = {
   type: "noul",
@@ -111,14 +111,15 @@ function clampFocus(raw: string, maxChars: number): { focus: string; truncated: 
 function buildHint(percent: number, shakeable: number, shakeThreshold: number, maxFocusChars: number, forNudgeTurn: boolean): string {
   const pct = Math.round(percent);
   const preferShake = shakeable >= shakeThreshold;
+  const twoWay = `use method: "handoff" (bounded <= 8k tokens) at a task boundary or for long-lived coordinators whose durable state lives in external trackers/GitHub, or method: "native" when mid-task (keeping disproved hypotheses and narrative trail; omit focus when possible so background precomputed compaction can be reused, or keep focus <= ${maxFocusChars} chars)`;
   if (forNudgeTurn) {
     return preferShake
-      ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks) and this looks like the end of a task. If it is, call the ${TOOL} tool with method: "shake" first (fast, zero LLM tokens) — or method: "handoff" / "native" if prose dominates — then reply only "ok". If the work isn't finished, reply only "no".`
-      : `Context is ${pct}% full (~${shakeable} shakeableTokens) and this looks like the end of a task. If it is, call the ${TOOL} tool with method: "handoff" or "native" (prose dominates; keep focus concise <= ${maxFocusChars} chars, or omit focus for native precomputed compaction), then reply only "ok". If the work isn't finished, reply only "no".`;
+      ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks) and this looks like the end of a task. If it is, call the ${TOOL} tool with method: "shake" first (<10ms, 0 LLM tokens, lossless prose) — otherwise ${twoWay} — then reply only "ok". If the work isn't finished, reply only "no".`
+      : `Context is ${pct}% full (~${shakeable} shakeableTokens) and this looks like the end of a task. If it is, call the ${TOOL} tool: ${twoWay}, then reply only "ok". If the work isn't finished, reply only "no".`;
   }
   return preferShake
-    ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks). When you finish the task this prompt starts, call the ${TOOL} tool with method: "shake" first (fast, zero LLM tokens) to offload old tool outputs; use method: "handoff" or "native" (focus <= ${maxFocusChars} chars, or omit focus for native) only when prose dominates.`
-    : `Context is ${pct}% full (~${shakeable} shakeableTokens). When you finish the task this prompt starts, if the next task won't need its details, call the ${TOOL} tool with method: "handoff" or "native" (prose dominates; keep focus concise <= ${maxFocusChars} chars, or omit focus for native precomputed compaction).`;
+    ? `Context is ${pct}% full (~${shakeable} shakeableTokens in old tool outputs/code blocks). When you finish the task this prompt starts, call the ${TOOL} tool with method: "shake" first (<10ms, 0 LLM tokens, lossless prose); if prose still dominates afterward, ${twoWay}.`
+    : `Context is ${pct}% full (~${shakeable} shakeableTokens). When you compact via ${TOOL}, ${twoWay}.`;
 }
 
 /** Whether this turn looks like a finished task, by the decision model. */
@@ -195,7 +196,7 @@ export const register: Register = (on, options) => {
             method: {
               type: "string",
               enum: ["shake", "handoff", "native"],
-              description: "Compaction method: 'shake' (fast, zero-LLM offload of old tool outputs; use first when shakeableTokens >= 35000), 'handoff' (capped handoff summary), or 'native' (built-in compaction)",
+              description: "3-way choice: 'shake' first when shakeableTokens >= 35k (<10ms, 0 LLM tokens, lossless prose); 'native' when shakeableTokens < 35k and mid-task (preserves disproved hypotheses/narrative trail; omit focus for background precompute); 'handoff' (bounded <= 8k tokens) when shakeableTokens < 35k at a task boundary or for long-lived coordinators with external tracker state",
             },
             focus: {
               type: "string",
