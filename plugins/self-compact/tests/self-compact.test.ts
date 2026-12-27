@@ -29,22 +29,26 @@ const routesNouns = async ($: any) => {
 declare const setTimeout: (f: () => void, ms: number) => unknown;
 const settle = () => new Promise<void>(r => setTimeout(r, 20));
 
-function session(on: any, percent: number, registered?: string[], refuse = false) {
+function session(on: any, percent: number, registered?: string[], refuse = false, messages?: unknown[]) {
   const compacts: unknown[] = [];
   const prompts: string[] = [];
   const contexts: unknown[] = [];
+  const toasts: string[] = [];
+  const schemas: Record<string, any> = {};
   on("tool.register", ($: unknown, e: any) => {
     if (refuse) throw new Error("refused");
     registered?.push(e.name);
+    schemas[e.name] = e.inputSchema;
     return { value: { tool: `mcp__self-compact__${e.name}` } };
   });
   on("session.start", ($: unknown, e: any) => ({ cwd: e.cwd }));
   on("session.usage", () => ({ value: { startedAt: 0, context: { percent }, rateLimits: {}, cost: {} } }));
-  on("ui.toast", () => ({ value: undefined }));
+  if (messages !== undefined) on("session.messages", () => ({ value: messages }));
+  on("ui.toast", ($: unknown, e: any) => (toasts.push(String(e.message ?? e.text ?? e ?? "")), { value: undefined }));
   on("command.run", ($: unknown, e: any) => (compacts.push(e.args), { text: "" }));
   on("prompt.submit", ($: unknown, e: any) => (prompts.push(e.text), contexts.push(e.context), { text: e.text, context: e.context }));
   on("turn.complete", ($: unknown, e: any) => ({ text: e.answer }));
-  return { compacts, prompts, contexts };
+  return { compacts, prompts, contexts, toasts, schemas };
 }
 const complete = ($: any, answer: string) => $.turn.complete({ turnId: "t", answer, durationMs: 1, isAborted: false, reason: "answer" });
 
@@ -178,4 +182,98 @@ test("a declined nudge still compacts once the session sits idle", { plugins: [f
   await complete($, "no");
   await clock.passIdle();
   expect(s.compacts).toEqual([""]);
+});
+
+test("compact_after_turn registers method enum (shake, handoff, native) and focus in inputSchema", async ($, on) => {
+  const s = session(on, 50);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  expect(s.schemas.compact_after_turn.properties.method.enum).toEqual(["shake", "handoff", "native"]);
+  expect(s.schemas.compact_after_turn.properties.focus.type).toBe("string");
+});
+
+test("method: shake, handoff, and native (empty focus) pass the right /compact args", async ($, on) => {
+  const s = session(on, 50);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+
+  // method: "shake" ignores focus and sends "shake"
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "shake", focus: "ignored" } as never);
+  await complete($, "Done 1.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+
+  // One turn between compactions (turns - compactedAt >= 2)
+  await complete($, "Intermediate turn.");
+
+  // method: "handoff" sends "handoff <focus>"
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "handoff", focus: "keep PR #120 state" } as never);
+  await complete($, "Done 2.");
+  await settle();
+  expect(s.compacts).toEqual(["shake", "handoff keep PR #120 state"]);
+
+  await complete($, "Intermediate turn.");
+
+  // method: "native" with empty focus sends "" so Claude Code can reuse native precomputed compaction
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native" } as never);
+  await complete($, "Done 3.");
+  await settle();
+  expect(s.compacts).toEqual(["shake", "handoff keep PR #120 state", ""]);
+});
+
+test("invalid method on compact_after_turn returns an error and does not compact", async ($, on) => {
+  const s = session(on, 50);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "bogus" } as never);
+  expect(r.isError).toBe(true);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual([]);
+});
+
+test("prompt hint proposes shake first when shakeableTokens >= 35000 and handoff/native when prose dominates", async ($, on) => {
+  // ~40k tokens (160k chars) of old tool output outside the 20k protected tail
+  const heavyMessages = [
+    { role: "user", text: "", toolUses: [], toolResults: [{ tool_use_id: "t1", text: "x".repeat(160_000), isError: false }] },
+    { role: "assistant", text: "done", toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, heavyMessages);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  const hint = String(s.contexts.at(-1));
+  expect(hint).toContain("75% full");
+  expect(hint).toContain("shakeableTokens");
+  expect(hint).toContain('method: "shake" first');
+
+  // Omitting method when shakeableTokens >= 35000 defaults to "shake"
+  await $.tool.call({ tool: "mcp__self-compact__compact_after_turn" } as never);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toEqual(["shake"]);
+});
+
+test("prompt hint recommends handoff or native when shakeableTokens < 35000", async ($, on) => {
+  const proseMessages = [
+    { role: "user", text: "lots of prose ".repeat(200), toolUses: [] },
+    { role: "assistant", text: "more prose ".repeat(200), toolUses: [] },
+  ];
+  const s = session(on, 75, undefined, false, proseMessages);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  await $.prompt.submit({ text: "next", wait: false, origin: { kind: "composer" } } as never);
+  const hint = String(s.contexts.at(-1));
+  expect(hint).toContain("shakeableTokens");
+  expect(hint).toContain('method: "handoff" or "native"');
+  expect(hint).not.toContain('method: "shake" first');
+});
+
+test("oversized focus is capped to 1500 chars with a warning toast (anti-snowball guard)", async ($, on) => {
+  const s = session(on, 50);
+  await $.session.start({ cwd: "/repo", surface: null, isInteractive: false });
+  const bloated = "A".repeat(4000);
+  const r = await $.tool.call({ tool: "mcp__self-compact__compact_after_turn", method: "native", focus: bloated } as never);
+  expect(r.isError).toBeFalsy();
+  expect(String(r.result)).toContain("truncated from 4000 to 1500 chars");
+  expect(s.toasts.some(t => t.includes("truncated from 4000 to 1500 chars"))).toBe(true);
+  await complete($, "Done.");
+  await settle();
+  expect(s.compacts).toHaveLength(1);
+  expect(String(s.compacts[0]).length).toBe(1500);
 });

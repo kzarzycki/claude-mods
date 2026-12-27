@@ -85,8 +85,8 @@ async function runHandoff($: EngineInterface, messages: readonly SessionMessage[
 
 export const register: Register = (on, options) => {
   const autoMethod = String(options.autoMethod ?? "native");
-  const protectTokens = Number(options.protectTokens ?? 16000);
-  const minSavings = Number(options.minSavings ?? 4000);
+  const protectTokens = Number(options.protectTokens ?? 20000);
+  const minSavings = Number(options.minSavings ?? 35000);
 
   on("session.compact", async ($, e, next) => {
     if (e.trigger === "precompute" || e.agentId) return next(e);

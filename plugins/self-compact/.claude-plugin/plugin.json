@@ -1,7 +1,7 @@
 {
   "name": "self-compact",
-  "version": "0.1.2",
-  "description": "Compaction at task boundaries: the model can ask to compact once its turn ends. Above a fill threshold it is asked whether to, after a turn decision-model judges a finished task, or, without decision-model, with each prompt.",
+  "version": "0.2.0",
+  "description": "Compaction at task boundaries: the model can ask to compact once its turn ends, choosing shake, handoff, or native. Above a fill threshold it is advised to shake first when old tool outputs dominate, and focus strings are capped to prevent summary snowballing.",
   "userConfig": {
     "threshold": {
       "type": "number",
@@ -23,9 +23,30 @@
     },
     "method": {
       "type": "string",
-      "title": "Compaction method",
-      "description": "native, or handoff / shake when compact-methods is installed",
+      "title": "Default compaction method",
+      "description": "native, or handoff / shake when compact-methods is installed (used when the model omits method and shakeableTokens is below shakeThreshold)",
       "default": "native"
+    },
+    "shakeThreshold": {
+      "type": "number",
+      "title": "Shake recommendation threshold",
+      "description": "Estimated shakeable tokens above which self-compact recommends and defaults to method: shake first",
+      "default": 35000,
+      "min": 0
+    },
+    "protectTokens": {
+      "type": "number",
+      "title": "Shake estimation protected tail",
+      "description": "Recent tokens excluded when estimating shakeableTokens (matches compact-methods default)",
+      "default": 20000,
+      "min": 0
+    },
+    "maxFocusChars": {
+      "type": "number",
+      "title": "Maximum focus length",
+      "description": "Maximum characters kept from a compact_after_turn focus string (anti-snowball guard)",
+      "default": 1500,
+      "min": 100
     },
     "idleSeconds": {
       "type": "number",
