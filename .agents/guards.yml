@@ -1,0 +1,6 @@
+# The guards' config (the pack's guards skill, `.agents/guards.yml`): which branches its hooks stand down on. It moved out
+# of .agents/loop.yml's `loop.ignore_branches` (agent-skills#4756), which `lint:loop-config` now refuses. A spike is
+# throwaway, and a project branch holds a team's own work, whose PRs into it follow `branches: "project/*"` in
+# .gatekeeper.yml. One checkout's own values go in the gitignored .agents/guards.local.yml.
+
+ignore_branches: [spike/*, project/*]

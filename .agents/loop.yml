@@ -1,8 +1,8 @@
 # The loop's operational config: which agents run the loop and where (omnigent-agents' loop_config.py; `uv run
 # .agents/skills/omnigent-agents/scripts/loop_config.py show` prints what it resolves, and `lint:loop-config` checks
-# this file on commit). Every key is optional and this seed sets none, so the pack's defaults apply: uncomment a key to
-# change it. Model ids go in your own ~/.agents/loop.yml, never here; one checkout's own values go in the gitignored
-# .agents/loop.local.yml. The repo's gatekeeping policy is .gatekeeper.yml.
+# this file on commit). Every key is optional and this seed sets only `workflow.max_passes`, so the pack's defaults apply to the
+# rest: uncomment a key to change it. Model ids go in your own ~/.agents/loop.yml, never here; one checkout's own values go in the gitignored
+# .agents/loop.local.yml. The repo's gatekeeping policy is .gatekeeper.yml; the branches the guards leave alone are in .agents/guards.yml.
 
 # backend: native              # the orchestration backend: native, omnigent or herdr-link
 # agents:
@@ -20,6 +20,15 @@
 #   setup_script: .agents/scripts/cloud-setup.sh
 # ledger:
 #   path: docs/ledger.md       # the file that lists known limitations, one line each
+<<<<<<< before updating
 
 workflow:
   session_field_id: 50381584   # the `Session` issue field's REST id
+=======
+# The loop's own workflow settings (they moved out of .gatekeeper.yml: the gatekeeper no longer counts passes). The default
+# (or integration) branch keeps the full loop, at most `max_passes` verifier rounds.
+workflow:
+  max_passes: 3
+  # stage_skills:              # the skill that fills a stage this project changes, one key each
+  #   spec: brainstorming      # a stage left out runs its default
+>>>>>>> after updating
