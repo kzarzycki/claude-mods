@@ -1,6 +1,6 @@
 
 [tasks."ci:narrowed"]
-description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml names a `checks.affected` command, as the pack reads it."
+description = "Says in CI's step output whether a PR or a push runs the narrowed check: .gatekeeper.yml names a `checks.changed` command, as the pack reads it."
 # The pack's own reader (gatekeeper.py narrowing) judges the text, so the grammar is the pack's. It runs under
 # uv with the dependencies the pack declares in its script header (it imports PyYAML, which a bare python3 may lack).
 # A PR reads .gatekeeper.yml from its base (HEAD^1, the first parent of the merge commit CI checks out), so a PR cannot loosen
@@ -45,7 +45,7 @@ run = '''
 checker=.agents/skills/omnigent-agents/scripts/loop_config.py
 if [ ! -f "$checker" ]; then
   [ -f .gatekeeper.yml ] || exit 0
-  echo "lint:loop-config: $checker is missing, so .gatekeeper.yml and .agents/loop.yml go unchecked; run mise run agent:sync and commit its output" >&2
+  echo "lint:loop-config: $checker is missing, so .gatekeeper.yml and .agents/loop.yml go unchecked; run mise run agent:sync" >&2
   exit 1
 fi
 uv run -q --script "$checker" check
@@ -69,12 +69,13 @@ description = "Checks the loop's proofs on GitHub: approved spec, verdict, Evide
 usage = '''
 arg "<point>" help="build or merge"
 arg "[pr]" help="the PR number; default: this branch's PR"
+flag "--json" help="one JSON document in place of the lines (the gate rehearsal reads it)"
 '''
 # Add the project's own checks as more lines; the task stops at the first that fails.
 # ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
 run = [
-  'test -f .agents/skills/gatekeeper/scripts/gatekeeper.py || { echo "loop:approvals: the gatekeeper skill is not installed; run mise run agent:sync and commit its output" >&2; exit 1; }',
-  'uv run .agents/skills/gatekeeper/scripts/gatekeeper.py check "${usage_point}" ${usage_pr:-}',
+  'test -f .agents/skills/gatekeeper/scripts/gatekeeper.py || { echo "loop:approvals: the gatekeeper skill is not installed; run mise run agent:sync" >&2; exit 1; }',
+  'uv run .agents/skills/gatekeeper/scripts/gatekeeper.py check "${usage_point}" ${usage_pr:-} $([ "${usage_json:-false}" = true ] && echo --json)',
 ]
 
 [tasks."loop:land"]
@@ -85,7 +86,7 @@ flag "--wait" help="wait until the PR merges or needs someone"
 '''
 # ponytail: the path is the codex target's copy; without codex, point it at .claude/skills.
 run = [
-  'test -f .agents/skills/gatekeeper/scripts/gatekeeper.py || { echo "loop:land: the gatekeeper skill is not installed; run mise run agent:sync and commit its output" >&2; exit 1; }',
+  'test -f .agents/skills/gatekeeper/scripts/gatekeeper.py || { echo "loop:land: the gatekeeper skill is not installed; run mise run agent:sync" >&2; exit 1; }',
   'uv run .agents/skills/gatekeeper/scripts/gatekeeper.py land "${usage_pr}" $([ "${usage_wait:-false}" = true ] && echo --wait)',
 ]
 
@@ -119,13 +120,13 @@ if [ "$ACTION" = synchronize ]; then
   esac
 fi
 code=0
-out="$(mise run --quiet --skip-tools loop:approvals merge "$PR")" || code=$?
+out="$(sh .agents/scripts/gate-judge.sh "$PR")" || code=$?
 printf '%s\n' "$out"
 first="$(printf '%s\n' "$out" | sed -n 1p)"
 case "$code" in
   0) post "$head" success "${first:-every proof holds}" ;;
   3) post "$head" pending "$first" ;;
-  # a PR with no loop trail where .gatekeeper.yml sets `required: false` under `loop`: the gatekeeper doesn't judge it
+  # a PR with no loop trail where .gatekeeper.yml sets `require_trail: false` under `land`: the gatekeeper doesn't judge it
   4) post "$head" success "${first:-outside the loop; its checks and labels decide}" ;;
   *) post "$head" failure "${first:-loop:approvals exited $code}"; exit 1 ;;
 esac
@@ -133,8 +134,16 @@ esac
 # each with the agent's own token, so the default branch's push workflows run on every merge.
 '''
 
+[tasks."ci:gate-rehearsal"]
+description = "CI's gate rehearsal: judges the PR (PR) as if it had merged, when it changes the gate's setup."
+run = 'sh .agents/scripts/gate-check.sh rehearse "$PR"'
+
+[tasks."ci:gate-canary"]
+description = "CI's gate canary: after a push (from BEFORE) that changes the gate's setup, judges one open PR."
+run = 'sh .agents/scripts/gate-check.sh canary "$BEFORE"'
+
 [tasks."setup:github"]
-description = "Writes GitHub settings (the ruleset and head branch deletion; on a plan without rulesets, squash-only merges and head branch deletion), then syncs the labels with the pack's labels.py and the issue forms' dropdowns with its issue_forms.py, from the repo's files; runs no checks. --dry-run prints the checks the ruleset would require, the label plan and the forms' drift, and writes nothing; --revert deletes the ruleset."
+description = "Writes GitHub settings (the ruleset, head branch deletion and the PR title as the squash title; on a plan without rulesets, squash-only merges in place of the ruleset), then syncs the labels with the pack's labels.py and the issue forms' dropdowns with its issue_forms.py, from the repo's files; runs no checks. --dry-run prints the checks the ruleset would require, the label plan and the forms' drift, and writes nothing; --revert deletes the ruleset."
 usage = '''
 flag "--revert" help="Delete the loop-merge-queue ruleset; the repository settings are restored with the command apply printed"
 flag "--dry-run" help="Print the checks the ruleset would require, what labels.py would change and the issue forms' drift (.github/ISSUE_TEMPLATE/); write nothing (no ruleset, settings, labels or forms)"
@@ -163,7 +172,7 @@ sync_forms() {
 if [ "${usage_revert:-false}" = true ]; then
   if [ "${usage_dry_run:-false}" = true ]; then echo "error: --dry-run and --revert cannot be combined" >&2; exit 2; fi
 elif [ ! -f "$labels" ]; then
-  echo "setup:github: the github-tracker skill is not installed; run mise run agent:sync and commit its output" >&2
+  echo "setup:github: the github-tracker skill is not installed; run mise run agent:sync" >&2
   exit 1
 fi
 # A dry run makes the reads a real run makes and stops before its first write, so it prints what that run would.
@@ -183,12 +192,12 @@ fi
 if [ "$free" = true ]; then
   # Squash-only merges and head branch deletion are what Free allows; the ruleset is skipped.
   # A standalone assignment, so a failed read stops the task before the PATCH loses the previous values.
-  settings="$(gh api 'repos/{owner}/{repo}' --jq '.allow_merge_commit, .allow_rebase_merge, .allow_squash_merge, .delete_branch_on_merge')"
+  settings="$(gh api 'repos/{owner}/{repo}' --jq '.allow_merge_commit, .allow_rebase_merge, .allow_squash_merge, .delete_branch_on_merge, .squash_merge_commit_title')"
   set -- $settings
   gh api -X PATCH 'repos/{owner}/{repo}' -F allow_merge_commit=false -F allow_rebase_merge=false \
-    -F allow_squash_merge=true -F delete_branch_on_merge=true >/dev/null
-  echo "allow_merge_commit was $1, allow_rebase_merge was $2, allow_squash_merge was $3, delete_branch_on_merge was $4;" \
-    "restore: gh api -X PATCH 'repos/{owner}/{repo}' -F allow_merge_commit=$1 -F allow_rebase_merge=$2 -F allow_squash_merge=$3 -F delete_branch_on_merge=$4"
+    -F allow_squash_merge=true -F delete_branch_on_merge=true -f squash_merge_commit_title=PR_TITLE >/dev/null
+  echo "allow_merge_commit was $1, allow_rebase_merge was $2, allow_squash_merge was $3, delete_branch_on_merge was $4, squash_merge_commit_title was $5;" \
+    "restore: gh api -X PATCH 'repos/{owner}/{repo}' -F allow_merge_commit=$1 -F allow_rebase_merge=$2 -F allow_squash_merge=$3 -F delete_branch_on_merge=$4 -f squash_merge_commit_title=$5"
   echo "GitHub enforces nothing on the default branch here (this plan has no rulesets): no ruleset applied, mise run loop:land is the only gate"
 else
   id="$(gh api --paginate 'repos/{owner}/{repo}/rulesets' --jq '.[] | select(.source_type == "Repository" and .name == "loop-merge-queue") | .id')"
@@ -277,9 +286,12 @@ PY
     gh api -X POST 'repos/{owner}/{repo}/rulesets' --input "$ruleset" --jq '"created ruleset loop-merge-queue (\(.id))"'
   fi
   # GitHub deletes the merged head branch. allow_auto_merge is left as it is: loop:land merges directly.
-  delete="$(gh api 'repos/{owner}/{repo}' --jq .delete_branch_on_merge)"
-  gh api -X PATCH 'repos/{owner}/{repo}' -F delete_branch_on_merge=true >/dev/null
-  echo "delete_branch_on_merge was $delete, now true; restore: gh api -X PATCH 'repos/{owner}/{repo}' -F delete_branch_on_merge=$delete"
+  # squash_merge_commit_title=PR_TITLE: by default a one-commit PR lands its commit's subject, which CI did not check.
+  settings="$(gh api 'repos/{owner}/{repo}' --jq '.delete_branch_on_merge, .squash_merge_commit_title')"
+  set -- $settings
+  gh api -X PATCH 'repos/{owner}/{repo}' -F delete_branch_on_merge=true -f squash_merge_commit_title=PR_TITLE >/dev/null
+  echo "delete_branch_on_merge was $1, now true; squash_merge_commit_title was $2, now PR_TITLE;" \
+    "restore: gh api -X PATCH 'repos/{owner}/{repo}' -F delete_branch_on_merge=$1 -f squash_merge_commit_title=$2"
   echo "revert the ruleset: mise run setup:github --revert"
 fi
 uv run "$labels"
@@ -296,7 +308,7 @@ gatekeeper=.agents/skills/gatekeeper/scripts/gatekeeper.py
 # A pack older than the issue linter has gatekeeper.py without lint-issue: issue_lint.py beside it says the verb is there.
 linter=.agents/skills/gatekeeper/scripts/issue_lint.py
 if [ ! -f "$gatekeeper" ] || [ ! -f "$linter" ]; then
-  echo "ci:issue-lint: the issue linter is not installed; run mise run agent:sync, or upgrade the gatekeeper pack, and commit its output. Nothing linted."
+  echo "ci:issue-lint: the issue linter is not installed; run mise run agent:sync, or upgrade the gatekeeper pack. Nothing linted."
   exit 0
 fi
 [ -n "${ISSUE_NUMBER:-}" ] || { echo "ci:issue-lint: no ISSUE_NUMBER for this run" >&2; exit 2; }

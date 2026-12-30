@@ -11,4 +11,4 @@ Claude Code mods: hooks, tools and panels that change how Claude Code works.
 - Work in a worktree of your own, never in another session's: `.agents/loop.md` § Worktree has the command.
 - The README's "What the spike found about the platform" and "Not done or not verified" sections hold what's known about the platform and the mods' limits. Update them when a change proves or breaks one.
 
-Every change that lands as a PR runs the `engineering-loop` skill, unless `CLAUDE.local.md` or `AGENTS.local.md` says `Engineering loop: off`. Its project facts are in `.agents/loop.md`, its policy in `.gatekeeper.yml`.
+Every change that lands as a PR runs the `engineering-loop` skill, unless `.agents/loop.local.yml` sets `workflow.enabled: false`. Its project facts are in `.agents/loop.md`, its policy in `.gatekeeper.yml`.
