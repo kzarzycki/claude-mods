@@ -3952,7 +3952,7 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:4d5dc33d0163a7e2fea25842f315cabe1e3cc503be2823afd318a863921d7478
+  content_hash: sha256:2fe451b198efcc8b22a9aa90e1aed675ad7b7253e7adaa4a893b14b0654417ff
 - kind: project-relative
   target: claude
   value: .claude/skills/agent-hygiene
@@ -6580,10 +6580,10 @@ deployments:
   owners:
   - .
   active_owner: .
-  content_hash: sha256:082168ee0a9c9e6a011bacb8602cee0f9d5632c46ad31018ac4a98d065c4d75d
+  content_hash: sha256:043c7aabd107fd421699d40fb2cad0f1a9a7a1daf807e3a0d5aa4c65464ab0fe
 local_deployed_files:
 - .agents/rules/project.md
 - .claude/rules/project.md
 local_deployed_file_hashes:
-  .agents/rules/project.md: sha256:082168ee0a9c9e6a011bacb8602cee0f9d5632c46ad31018ac4a98d065c4d75d
-  .claude/rules/project.md: sha256:4d5dc33d0163a7e2fea25842f315cabe1e3cc503be2823afd318a863921d7478
+  .agents/rules/project.md: sha256:043c7aabd107fd421699d40fb2cad0f1a9a7a1daf807e3a0d5aa4c65464ab0fe
+  .claude/rules/project.md: sha256:2fe451b198efcc8b22a9aa90e1aed675ad7b7253e7adaa4a893b14b0654417ff
