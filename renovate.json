@@ -7,7 +7,6 @@
   ],
   "timezone": "UTC",
   "pre-commit": { "enabled": true },
-  "copier": { "enabled": false },
   "labels": ["dependencies"],
   "lockFileMaintenance": {
     "description": "Routine: refreshes the lock files once a week, so a package pinned only there (a transitive one in uv.lock) updates too.",
@@ -108,6 +107,21 @@
       "automerge": false
     },
     {
+      "description": "Verify: the template, one draft PR a night, which an agent reviews before it lands. Its own branch: copier refuses a tree another manager already changed.",
+      "matchManagers": ["copier"],
+      "groupName": "template",
+      "schedule": ["* 0-5 * * *"],
+      "minimumReleaseAge": null,
+      "addLabels": ["verify"],
+      "draftPR": true,
+      "automerge": false,
+      "ignoreScripts": false,
+      "postUpgradeTasks": {
+        "commands": ["mise run agent:sync -- --refresh"],
+        "executionMode": "branch"
+      }
+    },
+    {
       "description": "Routine: agent packages, one PR a night; Renovate automerges it once its checks and the tag-pin lane pass (where the project has no verifier gate, it only opens the PR). Its own branch: copier refuses a tree another manager already changed.",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["apm.yml", "**/apm.yml"],
@@ -149,6 +163,12 @@
       "matchDatasources": ["conda"],
       "matchPackageNames": ["!/\\//"],
       "overridePackageName": "conda-forge/{{{packageName}}}"
+    },
+    {
+      "description": "Copier records gh:owner/repo, which Renovate's git-tags lookup cannot read.",
+      "matchManagers": ["copier"],
+      "matchPackageNames": ["/^gh:/"],
+      "overridePackageName": "https://github.com/{{{replace '^gh:' '' packageName}}}"
     }
   ]
 }
