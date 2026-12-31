@@ -206,7 +206,7 @@ fi
 base="${XDG_CACHE_HOME:-$HOME/.cache}/renovate"
 export RENOVATE_TOKEN="$token" RENOVATE_PLATFORM=github RENOVATE_ONBOARDING=false RENOVATE_REQUIRE_CONFIG=required \\
   RENOVATE_REPOSITORIES="$(gh repo view --json nameWithOwner --jq .nameWithOwner)" \\
-  RENOVATE_ALLOW_SCRIPTS=true RENOVATE_ALLOWED_COMMANDS='["^mise run agent:sync -- --refresh$"]' \\
+  RENOVATE_ALLOW_SCRIPTS=true RENOVATE_ALLOWED_COMMANDS='["^sh -c .files=[$][(]grep -rIl .* exit 1; [}].$","^mise run agent:sync -- --refresh$"]' \\
   RENOVATE_BINARY_SOURCE=global RENOVATE_BASE_DIR="$base" \\
   RENOVATE_GIT_AUTHOR="$(git config user.name) <$(git config user.email)>" \\
   MISE_TRUSTED_CONFIG_PATHS="$base${MISE_TRUSTED_CONFIG_PATHS:+:$MISE_TRUSTED_CONFIG_PATHS}"
@@ -228,12 +228,12 @@ run_renovate "$@"
 """
 
 [tasks."deps:renovate-weekly"]
-description = "The weekly workflow's step: runs deps:renovate with the RENOVATE_TOKEN secret, and fails where it is unset."
+description = "The Renovate workflow's step: runs deps:renovate with the RENOVATE_TOKEN secret, and fails where it is unset."
 # A PR opened with the workflow's own github.token starts no CI, so the workflow passes a token or
 # App secret instead. Without it nothing can be opened, so the run fails rather than looking green.
 run = """
 if [ -z "${RENOVATE_TOKEN:-}" ]; then
-  echo "::error title=Renovate cannot run::The RENOVATE_TOKEN secret is not set, so no dependency PRs are opened. Add a token with contents and pull-requests write as a repo or org secret named RENOVATE_TOKEN, or, if another Renovate (such as the hosted App) serves this repo, set the Actions variable RENOVATE_WORKFLOW to off; see https://github.com/kzarzycki/project-templates#weekly-run-in-github-actions-agent-layer"
+  echo "::error title=Renovate cannot run::The RENOVATE_TOKEN secret is not set, so no dependency PRs are opened. Add a token with contents and pull-requests write as a repo or org secret named RENOVATE_TOKEN, or, if another Renovate (such as the hosted App) serves this repo, set the Actions variable RENOVATE_WORKFLOW to off; see https://github.com/kzarzycki/project-templates#manual-run-in-github-actions-agent-layer"
   exit 1
 fi
 export GH_TOKEN="$RENOVATE_TOKEN"

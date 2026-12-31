@@ -1,12 +1,10 @@
-# Weekly automated Copier template update: normalizes local _src_path, runs
+# Manual Copier template update (Renovate's copier manager is the scheduled one): normalizes local _src_path, runs
 # `copier update --defaults --trust --conflict inline`, and opens/updates a single rolling PR.
 # Clean updates open a ready PR; conflict markers keep it Draft with `template-sync`.
-# Setup: https://github.com/kzarzycki/project-templates#automated-weekly-copier-updates
+# Setup: https://github.com/kzarzycki/project-templates#manual-copier-update-workflow
 name: Copier Update
 
 on:
-  schedule:
-    - cron: "17 5 * * 1" # Monday morning UTC
   workflow_dispatch:
 
 permissions: {}
