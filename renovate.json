@@ -117,7 +117,14 @@
       "automerge": false,
       "ignoreScripts": false,
       "postUpgradeTasks": {
+<<<<<<< before updating
         "commands": ["mise run agent:sync -- --refresh"],
+=======
+        "commands": [
+          "sh -c 'files=$(grep -rIl --exclude-dir=.git --exclude-dir=node_modules \"^<<<<<<< \" .); [ -z \"$files\" ] || { echo \"copier left conflict markers in:\" >&2; echo \"$files\" >&2; exit 1; }'",
+          "mise run agent:sync -- --refresh"
+        ],
+>>>>>>> after updating
         "executionMode": "branch"
       }
     },
