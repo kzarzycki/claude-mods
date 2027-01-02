@@ -60,7 +60,10 @@ is set: a command prefix, split as a shell splits it and never run through one (
 the gate (`lint-changed`, pre-commit) stays bare. The gatekeeper never reads what the prefix does: its exit is the
 step's, one that can't be split is refused naming the variable, and one that can't be started is refused, the step not
 run. The step's own environment carries no `GATEKEEPER_RUN_PREFIX`, so a check nested in it runs behind none. Unset, every
-check runs bare, with no wait. `local-ci --record` makes one on HEAD with no PR. On a checkout with changes `--record` is refused at once, listing the changed files, before any step runs, since such a run could record nothing: commit or remove them (a log or pid file written into the worktree root counts) and run it again.
+check runs bare, with no wait. Once a check's command exits, its exit code stands: a process it left running has 5
+seconds to end, then is named on stderr and killed, whatever `timeouts.run` has left (where the check's output is
+piped, as `pre_land`'s is, one holding the pipe is still waited for), so start a service that later
+steps need outside the gate. `local-ci --record` makes one on HEAD with no PR. On a checkout with changes `--record` is refused at once, listing the changed files, before any step runs, since such a run could record nothing: commit or remove them (a log or pid file written into the worktree root counts) and run it again.
 Unless it already leads its own session, `local-ci` starts itself again in a new one, stdin from /dev/null, and follows
 it, exiting with its exit code: a caller killed with its process group (a harness capping a background command) leaves
 the check running, and it still records its pass or failure. Beside the records it writes `<head>.log` (its output),

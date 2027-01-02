@@ -72,6 +72,8 @@ SESSION_LINK_ENVS = ("LOOP_SESSION_URL", "OMNIGENT_SESSION_URL", "OMNIGENT_SESSI
 SESSION_LINK_FORM = re.compile(
     r"https?://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/c/[A-Za-z0-9_-]+"
 )
+# the form a public repository's brief and records give a private host's session (posted_link)
+HOSTLESS_FORM = re.compile(r"/c/[A-Za-z0-9_-]+")
 
 
 def valid_session_url(token: str | None) -> bool:
@@ -92,17 +94,36 @@ def valid_session_url(token: str | None) -> bool:
 
 
 def session_links() -> list[str]:
-    """Each session link this run was given, `<server>/c/<session id>` without a trailing slash, in SESSION_LINK_ENVS
-    order: every variable that holds a link of the right form. `OMNIGENT_RUNNER_PRIMARY_SESSION_ID` is never read:
+    """Each session link this run was given, `<server>/c/<session id>` or the hostless `/c/<session id>` (#5741),
+    without a trailing slash, in SESSION_LINK_ENVS order: every variable that holds a link of the right form. `OMNIGENT_RUNNER_PRIMARY_SESSION_ID` is never read:
     it names the root of the session tree, a manager when the lead was started under it, so a claim built on it
     would credit the manager with the lead's work (#4287)."""
     given = (os.environ.get(name, "").strip().rstrip("/") for name in SESSION_LINK_ENVS)
-    return [link for link in given if SESSION_LINK_FORM.fullmatch(link) and valid_session_url(link)]
+    return [link for link in given if HOSTLESS_FORM.fullmatch(link) or valid_session_url(link)]
 
 
 def session_link() -> str | None:
     """The lead's session link, the first of session_links(); None where the run was given none."""
     return next(iter(session_links()), None)
+
+
+def hostless(link: str) -> str:
+    """`link` as `/c/<session id>`, which still names the session to every reader of a record and names no server."""
+    return f"/c/{link.rstrip('/').rpartition('/c/')[2]}"
+
+
+def spellings(links: list[str]) -> set[str]:
+    """Each way a record may name one of `links`' sessions: the link itself, or hostless (posted_link)."""
+    return {*links, *map(hostless, links)}
+
+
+def posted_link(link: str) -> str:
+    """`link` as a record or the `Session` field may say it: hostless where its host is private
+    (gatekeeper.private_link) and the forge does not say the repository is private, since what a public one shows
+    stays in its edit history (#5739)."""
+    if gatekeeper.private_link(link) and gatekeeper.public_repo():
+        return hostless(link)
+    return link
 
 
 def own_link(issues: list[dict[str, Any]]) -> str | None:
@@ -111,8 +132,10 @@ def own_link(issues: list[dict[str, Any]]) -> str | None:
     first link alone would refuse the claiming session as another one (#5118)."""
     links = session_links()
     for issue in issues:
-        if (holder := claim_holder(issue)) and holder[1] in links:
-            return holder[1]
+        if holder := claim_holder(issue):
+            for link in links:
+                if holder[1] in spellings([link]):
+                    return link
     return session_link()
 
 
@@ -301,28 +324,72 @@ def merged_after_satisfied(pull: dict[str, Any]) -> tuple[int, str] | None:
     return last, since
 
 
+def pass_budget_extensions(pull: dict[str, Any], number: int) -> int:
+    """How many extra passes (#5566) recorded owner `Approved: pass` comments on `pull` grant, strictly +1 per
+    recorded go (never unlimited). Only comments by an approver (`gatekeeper.approver_note`) with `By: owner` count;
+    an optional `Pass: <n>` line must be a positive integer <= `number` and is deduplicated per pass number so a
+    repeated record for the same pass cannot grant a second extra pass. An approver's `Withdrawn: pass` (`By: owner`)
+    cancels its named `Pass:` or the newest extension."""
+    unnumbered = 0
+    numbered: set[int] = set()
+    for note in gatekeeper.notes(pull):
+        if not gatekeeper.approver_note(note):
+            continue
+        body = note.get("body") or ""
+        if (found := gatekeeper.parsed_withdrawn(body, "pass")) is not None:
+            if found.get("by") != "owner":
+                continue
+            raw_pass = found.get("pass")
+            if raw_pass is None:
+                if unnumbered > 0:
+                    unnumbered -= 1
+                elif numbered:
+                    numbered.remove(max(numbered))
+            elif re.fullmatch(r"[1-9]\d*", raw_pass):
+                numbered.discard(int(raw_pass))
+            continue
+        if (found := gatekeeper.parsed(body, "pass")) is None or found.get("by") != "owner":
+            continue
+        raw_pass = found.get("pass")
+        if raw_pass is None:
+            unnumbered += 1
+        elif re.fullmatch(r"[1-9]\d*", raw_pass):
+            target = int(raw_pass)
+            if target <= number:
+                numbered.add(target)
+    return unnumbered + len(numbered)
+
+
 def over_budget(pull: dict[str, Any], number: int, loop: str | None) -> str | None:
-    """Why pass `number` may not start: past `workflow.max_passes` plus one scoped pass, the lead stops or redirects
-    (narrow the change and file the rest as a follow-up issue, escalate for a go, or park or close the PR) instead of
-    spending another pass. Passes the family policy cannot land (unlandable_passes) and passes on a commit the head
-    no longer contains (a force-push, as Renovate does onto a reused PR, replaced the change they reviewed) are not
-    counted, nor are passes on a head that only takes the base in (base_only_passes) or a re-check after a satisfied
-    pass when every added commit is a merge of the base (merged_after_satisfied), which still need their verdict; the
-    numbering stays as it is."""
+    """Why pass `number` may not start: past `workflow.max_passes` plus one scoped pass (and any recorded owner
+    `Approved: pass` extensions, strictly +1 pass per recorded go), the lead stops or redirects (narrow the change and
+    file the rest as a follow-up issue, escalate for a go, or park or close the PR) instead of spending another pass.
+    Passes the family policy cannot land (unlandable_passes) and passes on a commit the head no longer contains (a
+    force-push, as Renovate does onto a reused PR, replaced the change they reviewed) are not counted, nor are passes
+    on a head that only takes the base in (base_only_passes) or a re-check after a satisfied pass when every added
+    commit is a merge of the base (merged_after_satisfied), which still need their verdict; the numbering stays as it
+    is."""
     budget = max_passes()
     if number <= budget + 1 or merged_after_satisfied(pull) is not None:
         return None
     every, kept = contained_passes(pull)
     free = base_only_passes(pull, number)
+    extensions = pass_budget_extensions(pull, number)
     if (
         number - len((every - kept) | free) - unlandable_passes(pull, loop, kept - free)
-        <= budget + 1
+        <= budget + 1 + extensions
     ):
         return None
+    extra = (
+        f" and {extensions} recorded owner extension{'s' if extensions != 1 else ''}"
+        if extensions
+        else ""
+    )
     return (
-        f"pass {number} is past `workflow.max_passes` ({budget}) plus its one scoped pass: stop or redirect"
-        " (SKILL.md, The pass budget): narrow the change and file the rest as a follow-up issue, escalate for a go,"
-        " or park or close the PR"
+        f"pass {number} is past `workflow.max_passes` ({budget}) plus its one scoped pass{extra}: stop or redirect"
+        " (SKILL.md, The pass budget): narrow the change and file the rest as a follow-up issue, escalate to the"
+        " owner to record `Approved: pass` (`By: owner`) on this PR for one more pass, or park or close the PR"
+        " (never open a replacement PR to reset the pass budget)"
     )
 
 
@@ -386,6 +453,7 @@ def session_field(number: int, link: str) -> str | None:
     field the account lacks, or one no lookup can read, is said once a run and asked no more (unfielded), so an account
     without the field pays one lookup."""
     global unfielded
+    link = posted_link(link)  # the field shows wherever the issue does
     if unfielded is not None or gatekeeper.port("tracker") is not gatekeeper.github.tracker:
         return None
     missing = f"the account has no `{SESSION_FIELD}` issue field"
@@ -516,7 +584,7 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
     for issue in issues:
         number, owners = issue["number"], gatekeeper.assignees(issue)
         record = claim_record(issue)
-        if record is not None and link and record[1] not in ("", *links):
+        if record is not None and link and record[1] not in {"", *spellings(links)}:
             held |= owners  # another session's claim: held_claims refuses it, and claim() leaves it alone
             continue
         login = (
@@ -529,7 +597,9 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
             continue
         if record is None:
             by = "By: claim\nPreassigned: yes" if owners else "By: loop"
-            details = f"{by}\nPR: #{pull['number']}" + (f"\nSession: {link}" if link else "")
+            details = f"{by}\nPR: #{pull['number']}" + (
+                f"\nSession: {posted_link(link)}" if link else ""
+            )
             try:
                 gatekeeper.comment(number, gatekeeper.fold(f"{ASSIGNED}{login}", details=details))
             except subprocess.CalledProcessError as exc:
@@ -546,7 +616,7 @@ def claim(pull: dict[str, Any], issues: list[dict[str, Any]], loop: str | None =
                 # an early claim wrote its record with no assignee: the assignment made now is the loop's, and says so
                 # (a person who assigned themselves in between is not, and release must keep them)
                 details = f"By: loop\nPR: #{pull['number']}" + (
-                    f"\nSession: {link}" if link else ""
+                    f"\nSession: {posted_link(link)}" if link else ""
                 )
                 try:
                     gatekeeper.comment(
@@ -597,7 +667,7 @@ def owner_record(pull: dict[str, Any]) -> list[str]:
     link = own_link(gatekeeper.closing_issues(pull))
     if not link:
         return []
-    body = f"{OWNER}{link}\n"
+    body = f"{OWNER}{posted_link(link)}\n"
     kept = [n for n in gatekeeper.notes(pull) if n["body"].startswith(OWNER)]
     if kept and kept[-1]["body"].strip() == body.strip():
         return []
@@ -712,7 +782,7 @@ def held_claims(issues: list[dict[str, Any]]) -> list[str]:
         return []
     found = []
     for issue in issues:
-        if (holder := claim_holder(issue)) and holder[1] not in links:
+        if (holder := claim_holder(issue)) and holder[1] not in spellings(links):
             found.append(
                 f"#{issue['number']}: claimed by {holder[0].split(': ', 1)[1]} (session {holder[1]}): "
                 "ask them to `claim --release`, or take it over with `claim --takeover`"
@@ -746,7 +816,7 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         )
     details = "By: claim"
     owners = gatekeeper.assignees(issue)
-    mine = holder is not None and holder[1] == link
+    mine = holder is not None and holder[1] in spellings([link])
     if release:
         if holder is None:
             print(f"#{number}: no claim to release")
@@ -772,7 +842,8 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         gatekeeper.comment(
             number,
             gatekeeper.fold(
-                f"{HANDOVER}{login}", details=f"{details}\nFrom: {holder[1]}\nSession: {link}"
+                f"{HANDOVER}{login}",
+                details=f"{details}\nFrom: {posted_link(holder[1])}\nSession: {posted_link(link)}",
             ),
         )
         print(f"#{number}: taken over from session {holder[1]}")
@@ -780,7 +851,8 @@ def claim_verb(number: int, takeover: bool = False, release: bool = False) -> in
         # an issue already assigned is a person's, whoever wrote the record: release never undoes it (claim() says the same)
         by = f"{details}\nPreassigned: yes" if owners else details
         gatekeeper.comment(
-            number, gatekeeper.fold(f"{ASSIGNED}{login}", details=f"{by}\nSession: {link}")
+            number,
+            gatekeeper.fold(f"{ASSIGNED}{login}", details=f"{by}\nSession: {posted_link(link)}"),
         )
         print(f"#{number}: claimed")
     if said := session_field(number, link):  # claim and claim --pr alone write the field (#4287)
@@ -1247,7 +1319,7 @@ def release(number: int) -> int:
 
 STAMPED = re.compile(r"(Verifier|Head|VERDICT|SATISFIED):")
 NOT_RUN = re.compile(r"Not run:(?!\s*none\.?\s*$)", re.IGNORECASE)
-# a line of the closing block stamp's lines open: one `verdict` reads only after `Head:` (Scope:, Rerun:, Behaviour change:), one it reads
+# a line of the closing block stamp's lines open: one `verdict` reads only after `Head:` (Scope:, Door:, Rerun:, Behaviour change:), one it reads
 # anywhere (Risk:, Logic change:, Not run:, Accepted on evidence:), or one verifier.md places beside them (Out of scope:,
 # After merge: and its list); any case, since gatekeeper reads `Not run:` in any case and a stray case only widens the block
 CLOSING = re.compile(
@@ -1255,6 +1327,7 @@ CLOSING = re.compile(
         re.escape(key)
         for key in (
             "Risk:",
+            "Door:",
             "Scope:",
             f"{gatekeeper.LOGIC}:",
             f"{gatekeeper.BEHAVIOUR}:",
@@ -1375,7 +1448,9 @@ RUNBOOK = Path(".agents/loop.md")
 TOOL_CALL_BUDGET = 40
 FILE_LIST_CAP = 120
 # lines of a PR body a verifier gains nothing from, since no criterion is about them
-NOISE = re.compile(r"^(?:Token estimate|Tokens spent):.*\n?", re.MULTILINE)
+NOISE = gatekeeper.pr_lint.NOISE
+# the gatekeeper's one parser of a PR body reads its `Spec deviations:` line (pr_lint.py)
+deviations_gap = gatekeeper.pr_lint.deviations_gap
 
 
 def host_only_lines(body: str) -> list[str]:
@@ -1461,59 +1536,6 @@ def repeat_counts(pull: dict[str, Any], last: int) -> dict[str, int]:
 def fid(text: str) -> str:
     """The id (`F1`) a posted finding's comment heads itself with."""
     return (re.match(r"\**Verifier \([^)]*\), pass \d+ · (\S+?)\*\*", text) or [None, ""])[1]
-
-
-# the label, plain or in the template's other labels' styles: a list bullet, and bold or underscore around the label with
-# its colon inside or outside (`- **Spec deviations:** none`), so a body written in either reads the same (#3967)
-DEVIATIONS_LABEL = re.compile(
-    r"^(?P<indent>[ \t]*)(?P<bullet>[-*][ \t]+)?"
-    r"(?:(?P<mark>\*\*|__)Spec deviations(?::(?P=mark)|(?P=mark):)|Spec deviations:)[ \t]*(?P<value>.*?)[ \t]*$",
-    re.IGNORECASE,
-)
-FENCE = re.compile(r"^[ \t]*(?:```|~~~)")
-DEVIATIONS_FIX = (
-    "write the plain line `Spec deviations: none` in the PR body, or each deviation with a link to the owner's"
-    " decision; deviations are measured against the spec as last approved, so an amendment the owner re-approved is"
-    " `none`"
-)
-
-
-def deviations_gap(body: str) -> str | None:
-    """Why the PR body's `Spec deviations:` line (lead.md step 7) can't start a verifier, else None: the line is absent,
-    or a deviation it lists (inline, or as the `- ` bullets under it) carries no link to the owner's decision (a URL or
-    `#n`), read outside fenced code blocks. `none` inline is fine, and ends the line: a list after it is the body's, never a deviation. A label in a
-    bullet reads only the bullets nested under it. Each refusal names the PR body, since a report's line never counts
-    (#3967)."""
-    lines, fenced = NOISE.sub("", body).splitlines(), False
-    for at, line in enumerate(lines):
-        if FENCE.match(
-            line
-        ):  # a code block quotes text, as a diff of the template does: never the body's line
-            fenced = not fenced
-        elif not fenced and (found := DEVIATIONS_LABEL.match(line)):
-            break
-    else:
-        return f"the PR body has no `Spec deviations:` line (the report's line doesn't count): {DEVIATIONS_FIX}"
-    value = found["value"].strip()
-    if value.strip("`*_ .").lower() == "none":
-        return None
-    nested = len(found["indent"].expandtabs()) if found["bullet"] else -1
-    items = [value] if value.strip("`*_ ") else []
-    for line in lines[at + 1 :]:
-        stripped = line.lstrip()
-        if not stripped.startswith(("- ", "* ")) or len(line) - len(stripped) <= nested:
-            break
-        items.append(stripped[2:])
-    if items and [item.strip("`*_ .").lower() for item in items] == ["none"]:
-        return None
-    if not items:
-        return f"the PR body's `Spec deviations:` line lists nothing: {DEVIATIONS_FIX}"
-    if bare := [item for item in items if not re.search(r"https?://|(?<![\w&])#\d+", item)]:
-        return (
-            f"the PR body's `Spec deviations:` line lists a deviation with no link to the owner's decision: {bare[0]}"
-            " (a change the owner re-approved in the spec is no deviation: write `none`)"
-        )
-    return None
 
 
 def deviations(pr: int) -> int:

@@ -42,6 +42,7 @@ GUARDS = {
         ("leak_guard.py", 10),
     ),
     ("PreToolUse", "Read"): (("mega_file_guard.py", 10),),
+    ("PostToolUse", "Bash"): (("secret_output_redact.py", 10),),
 }
 
 # --- the same in every hooks package from here on ---

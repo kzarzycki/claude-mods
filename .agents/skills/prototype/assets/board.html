@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prototype board</title>
+<!-- PROTOTYPE, throwaway. A made-up task list shows the harness: replace THE APP, keep THE HARNESS. BOARD.md has the contract. -->
+<style>
+:root { color-scheme: light dark; --bg: light-dark(#e6e6e1, #121412); --ink: light-dark(#23271f, #eeeee6); --dim: light-dark(#565c50, #b4bbad); --card: light-dark(#fffefa, #232823); --line: light-dark(#d5d8cd, #414a41); --acc: light-dark(#2d5a45, #b0ceb4); --on-acc: light-dark(#ffffff, #14211a); }
+:root[data-theme=light] { color-scheme: light }
+:root[data-theme=dark] { color-scheme: dark }
+* { box-sizing: border-box; min-width: 0 }
+html, body { height: 100%; margin: 0 }
+body { display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, sans-serif }
+button, input { font: inherit; color: inherit }
+button { background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
+:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px }
+h1, h2, h3, p, ol, ul { margin: 0; padding: 0 }
+/* harness */
+header { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; background: var(--card); border-bottom: 1px solid var(--line) }
+.pill { padding: 6px 12px; border-radius: 8px }
+.pill:hover { background: var(--bg) }
+[aria-pressed=true].pill { background: var(--acc); color: var(--on-acc) }
+main { flex: 1; min-height: 0; display: flex }
+#guide { width: 270px; flex: none; padding: 14px; overflow: auto; background: var(--card); border-right: 1px solid var(--line) }
+#guide h2 { font-size: 15px; margin: 14px 0 6px }
+#guide h2:first-child { margin-top: 0 }
+#guide h3 { font-size: 14px; font-weight: 400; color: var(--dim) }
+#guide .pill { display: block; width: 100%; margin: 2px 0 }
+#guide ol { padding: 4px 0 8px 28px }
+#guide li { color: var(--dim) }
+#guide li.now { color: var(--ink); font-weight: 600 }
+#guide li.ok { text-decoration: line-through }
+#stage { flex: 1; position: relative; overflow: hidden }
+#stage.board { overflow: auto; padding: 16px }
+#fit { position: absolute; transform-origin: 0 0 }
+.frame { background: var(--card); border-radius: 14px; box-shadow: 0 0 0 1px var(--line); overflow: hidden }
+.grid { display: grid; gap: 20px; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)) }
+.tile h2 { font-size: 14px }
+.tile .shot { position: relative; overflow: hidden; cursor: pointer }
+.tile .frame { transform-origin: 0 0 }
+.aim { outline: 3px solid #d9730d !important; outline-offset: 2px }
+@media (max-width: 760px) { main { flex-direction: column-reverse } #guide { width: auto; max-height: 40%; border-right: 0; border-top: 1px solid var(--line) } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important } }
+/* the app */
+.app { height: 100%; padding: 20px; display: flex; flex-direction: column; gap: 12px; overflow: auto }
+.app h1 { font-size: 24px }
+.app ul { list-style: none; display: grid; gap: 8px }
+.row { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px; touch-action: pan-y; user-select: none }
+.row > :first-child { flex: 1 }
+.app button { min-height: 44px }
+.app .btn { background: var(--acc); color: var(--on-acc); border-radius: 10px; padding: 0 16px; align-self: flex-start }
+.app input { min-height: 44px; width: 100%; padding: 0 10px; border: 1px solid var(--dim); border-radius: 8px; background: var(--card) }
+.dim { color: var(--dim) }
+</style>
+</head>
+<body>
+<header id="top"></header>
+<main><section id="guide" aria-label="Variants and scenarios"></section><section id="stage" aria-label="Prototype"></section></main>
+<script>{
+const $ = q => document.querySelector(q);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const btn = (action, label, cls = '', attrs = '') => '<button data-a="' + action + '" class="' + cls + '" ' + attrs + '>' + label + '</button>';
+
+/* ===== THE APP: replace this part ===== */
+const DEVICES = {
+  desktop: { label: 'Desktop', w: 900, h: 640 },
+  phone: { label: 'Phone', w: 390, h: 700, touch: true },
+};
+// pick 'one': exclusive choice, one option always on. pick 'any': independent toggles.
+const VARIANTS = [
+  { id: 'add', label: 'Adding a task', pick: 'one', options: [['page', 'On its own page'], ['inline', 'Inside the list']] },
+  { id: 'list', label: 'Task list: one, both or none', pick: 'any', options: [['count', 'Show how many are open'], ['hint', 'Show a short hint']] },
+];
+// A screen with no 'when' is shared: same id in every combination. One that a choice replaces gets its own id.
+const SCREENS = [
+  { id: 'list', name: 'Task list' },
+  { id: 'add-page', name: 'Adding on its own page', when: v => v.add === 'page' },
+  { id: 'add-inline', name: 'Adding inside the list', when: v => v.add === 'inline' },
+  { id: 'task', name: 'One task' },
+  { id: 'empty', name: 'Everything done' },
+];
+const fresh = () => ({ screen: 'list', task: 1, draft: '', tasks: [{ id: 1, name: 'Order the paint' }, { id: 2, name: 'Call the plumber' }] });
+// The state behind each still on the board.
+const snap = id => ({ ...fresh(), screen: id === 'empty' ? 'list' : id, ...(id === 'empty' ? { tasks: [] } : {}) });
+const screenOf = s => s.screen === 'list' && !s.tasks.length ? 'empty' : s.screen;
+const form = s => '<label>Task name<input id="draft" data-in="draft" autocomplete="off" value="' + esc(s.draft) + '"></label>' + btn('save', 'Save', 'btn');
+// Variant parts carry data-variant and come after the shared parts, so the shared parts keep their place.
+const draw = (s, v) => {
+  if (s.screen === 'task') return '<div class="app"><h1>' + esc(s.tasks.find(t => t.id === s.task).name) + '</h1><p class="dim">Due this week</p>' + btn('finish:' + s.task, 'Finish', 'btn') + btn('go:list', 'Back to the list') + '</div>';
+  if (s.screen === 'add-page') return '<div class="app"><h1>New task</h1>' + form(s) + btn('go:list', 'Cancel') + '</div>';
+  return '<div class="app"><h1>Tasks</h1>' + (s.tasks.length ? '<ul>' + s.tasks.map(t => '<li class="row" data-swipe="finish:' + t.id + '">' + btn('open:' + t.id, esc(t.name)) + btn('finish:' + t.id, 'Finish', '', 'aria-label="Finish: ' + esc(t.name) + '"') + '</li>').join('') + '</ul>' : '<p class="dim">Nothing left to do.</p>') +
+    (s.screen === 'add-inline' ? form(s) : btn('new', 'Add a task', 'btn')) +
+    (v.count ? '<p data-variant="count">' + s.tasks.length + ' open</p>' : '') + (v.hint ? '<p data-variant="hint" class="dim">Swipe a task to the left to finish it.</p>' : '') + '</div>';
+};
+const ACTIONS = {
+  go: (s, id) => { s.screen = id },
+  open: (s, id) => { s.task = +id; s.screen = 'task' },
+  new: s => { s.draft = ''; s.screen = 'add-' + V.add },
+  save: s => { if (s.draft.trim()) { s.tasks.push({ id: Date.now(), name: s.draft.trim() }); s.screen = 'list' } },
+  finish: (s, id) => { s.tasks = s.tasks.filter(t => t.id !== +id); s.screen = 'list' },
+};
+// A step ticks itself off when done(state) is true. do: 'press' (default), 'type' with text, or 'swipe' with dx.
+const SCENARIOS = [
+  { name: 'Add a task', steps: [
+    { text: 'Press Add a task', sel: '[data-a=new]', done: s => s.screen.startsWith('add-') },
+    { text: 'Type a name', sel: '#draft', do: 'type', value: 'Buy brushes', done: s => s.draft.length > 2 },
+    { text: 'Save it', sel: '[data-a=save]', done: s => s.tasks.length === 3 },
+  ] },
+  { name: 'Look at a task and finish it', steps: [
+    { text: 'Open the first task', sel: '[data-a="open:1"]', done: s => s.screen === 'task' },
+    { text: 'Press Finish', sel: '[data-a="finish:1"]', done: s => s.tasks.length === 1 },
+  ] },
+  { name: 'Finish a task with a swipe', only: 'phone', steps: [
+    { text: 'Swipe the first task to the left', sel: '[data-swipe="finish:1"]', do: 'swipe', dx: -120, done: s => s.tasks.length === 1 },
+  ] },
+];
+
+/* ===== THE HARNESS: keep this part ===== */
+let S = fresh(), V = {}, device = Object.keys(DEVICES)[0], board = false, run = null; // run: {i, step}
+for (const g of VARIANTS) if (g.pick === 'one') V[g.id] = g.options[0][0]; else for (const [o] of g.options) V[o] = false;
+const screens = () => SCREENS.filter(x => !x.when || x.when(V));
+const scenarios = () => SCENARIOS.filter(x => !x.only || x.only === device);
+const steps = () => run ? scenarios()[run.i].steps : [];
+const isOn = (g, o) => g.pick === 'one' ? V[g.id] === o : V[o];
+
+function paintGuide() {
+  while (run && run.step < steps().length && steps()[run.step].done(S)) run.step++;
+  $('#top').innerHTML = Object.entries(DEVICES).map(([k, d]) => btn('h-device:' + k, d.label, 'pill', 'aria-pressed="' + (k === device) + '"')).join('') + btn('h-board', 'All screens', 'pill', 'aria-pressed="' + board + '"') + btn('h-reset', 'Start over', 'pill');
+  $('#guide').innerHTML = '<h2>Variants</h2>' + VARIANTS.map(g => '<div role="group" aria-label="' + esc(g.label) + '"><h3>' + g.label + '</h3>' + g.options.map(([o, label]) => btn('h-variant:' + g.id + ':' + o, label, 'pill', 'id="v-' + g.id + '-' + o + '" aria-pressed="' + isOn(g, o) + '"')).join('') + '</div>').join('') +
+    '<h2>Scenarios</h2>' + scenarios().map((x, i) => btn('h-run:' + i, x.name, 'pill', 'aria-pressed="' + (run?.i === i) + '"') + (run?.i === i ? '<ol>' + x.steps.map((t, j) => '<li class="' + (j < run.step ? 'ok' : j === run.step ? 'now' : '') + '">' + t.text + '</li>').join('') + '</ol>' + (run.step < x.steps.length ? btn('h-next', 'Do this step for me', 'pill') : '<p role="status">Scenario complete</p>') : '')).join('');
+  document.querySelectorAll('.aim').forEach(e => e.classList.remove('aim'));
+  const step = steps()[run?.step];
+  if (step && !board) $('#fit ' + step.sel)?.classList.add('aim');
+}
+function paint() {
+  const stage = $('#stage'), focus = document.activeElement?.dataset?.a;
+  stage.className = board ? 'board' : '';
+  const { w, h } = DEVICES[device], frame = html => '<div class="frame" style="width:' + w + 'px;height:' + h + 'px">' + html + '</div>';
+  // Stills drop their inner ids and are inert, so an id stays unique and a tile holds one control.
+  stage.innerHTML = board
+    ? '<div class="grid">' + screens().map(x => '<div class="tile" id="tile-' + device + '-' + x.id + '"><h2>' + btn('h-see:' + x.id, x.name) + '</h2><div class="shot" data-a="h-see:' + x.id + '" style="aspect-ratio:' + w + '/' + h + '"><div inert>' + frame(draw(snap(x.id), V)).replace(/ id="[^"]*"/g, '') + '</div></div></div>').join('') + '</div>'
+    : '<div id="fit"><div id="' + device + '-' + screenOf(S) + '">' + frame(draw(S, V)) + '</div></div>';
+  if (!board) try { history.replaceState(null, '', '#' + device + '-' + screenOf(S)) } catch {} // a sandboxed frame may refuse
+  paintGuide(); size();
+  if (focus) document.querySelector('[data-a="' + focus + '"]')?.focus({ preventScroll: true });
+}
+function size() {
+  const { w, h } = DEVICES[device], stage = $('#stage');
+  for (const t of document.querySelectorAll('.shot')) t.querySelector('.frame').style.transform = 'scale(' + t.clientWidth / w + ')';
+  if (board) return;
+  const z = Math.min((stage.clientWidth - 24) / w, (stage.clientHeight - 24) / h, 1), f = $('#fit').style;
+  f.transform = 'scale(' + z + ')'; f.left = (stage.clientWidth - w * z) / 2 + 'px'; f.top = (stage.clientHeight - h * z) / 2 + 'px';
+}
+function see(id) { S = snap(id); run = null; board = false }
+const HARNESS = {
+  'h-device': k => { device = k; run = null; if (!board) S = fresh() },
+  'h-board': () => { board = !board; run = null },
+  'h-reset': () => { S = fresh(); run = null; board = false },
+  'h-see': see,
+  'h-run': i => { S = fresh(); board = false; run = { i: +i, step: 0 } },
+  'h-variant': (group, option) => {
+    const g = VARIANTS.find(x => x.id === group);
+    if (g.pick === 'one') V[group] = option; else V[option] = !V[option];
+    // Stay on the screen, unless the new choice replaces it.
+    if (!screens().some(x => x.id === screenOf(S))) { S = fresh(); run = null }
+  },
+  'h-next': () => {
+    const step = steps()[run.step], e = $('#fit ' + step.sel);
+    if (step.do === 'type') { e.value = step.value; e.dispatchEvent(new Event('input', { bubbles: true })) }
+    else act(step.do === 'swipe' ? e.dataset.swipe : e.dataset.a);
+  },
+};
+function act(a) {
+  const [name, ...args] = a.split(':');
+  if (HARNESS[name]) HARNESS[name](...args); else ACTIONS[name](S, ...args);
+  paint();
+}
+let from = null;
+document.addEventListener('pointerdown', e => { const row = e.target.closest?.('#fit [data-swipe]'); from = row && { a: row.dataset.swipe, x: e.clientX } });
+document.addEventListener('pointerup', e => { const start = from; from = null; if (start && e.clientX - start.x < -50) act(start.a) });
+document.addEventListener('pointercancel', () => { from = null });
+document.addEventListener('click', e => { const a = e.target.closest('[data-a]')?.dataset.a; if (a) act(a) });
+document.addEventListener('input', e => { const k = e.target.dataset.in; if (k) { S[k] = e.target.value; paintGuide() } });
+addEventListener('resize', size);
+// What scripts/check_board.py reads. It presses the real controls; only 'see' jumps.
+window.PROTOTYPE = {
+  devices: Object.fromEntries(Object.entries(DEVICES).map(([k, d]) => [k, { touch: !!d.touch }])),
+  variants: VARIANTS.map(g => ({ id: g.id, pick: g.pick, options: g.options.map(o => o[0]) })),
+  screens: () => screens().map(x => ({ id: x.id, shared: !x.when })),
+  scenarios: () => scenarios().map(x => x.name),
+  see: id => { see(id); paint() },
+  step: () => run && { at: run.step, of: steps().length, text: steps()[run.step]?.text, do: steps()[run.step]?.do || 'press', value: steps()[run.step]?.value, dx: steps()[run.step]?.dx },
+};
+const [d, ...rest] = location.hash.slice(1).split('-');
+if (DEVICES[d]) { device = d; if (screens().some(x => x.id === rest.join('-'))) S = snap(rest.join('-')) }
+paint();
+}</script>
+</body>
+</html>

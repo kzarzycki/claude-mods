@@ -5,11 +5,18 @@
 """Scaffold a repo's files for one rung of the progressive adoption ladder, additively (#4598).
 
     init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade]
+            [--approval-friction low-friction|bugs-only|manual]
 
 Writes `.gatekeeper.yml` only: rung 1 (gatekeeper) the merge check and a person's review, rung 2 (solo) the same with
-`reviewed_by: either` (an agent shares the developer's login, whose own approval the forge refuses), rung 3 (team) the
-risk levels and the cross-family verifier gate. The loop's own files are another package's to scaffold
+`reviewed_by: either` (an agent shares the developer's login, whose own approval the forge refuses), rung 3 (team)
+the risk levels, the cross-family verifier gate and, where the file sets no `spec`, a spec preset. The loop's own files are another package's to scaffold
 (docs/progressive-adoption.md, Scaffolding a rung), since the gatekeeper reads and names none of them.
+
+`--approval-friction` picks who approves a spec: `low-friction` (the default) `spec: auto`, with a `high` level
+(`risk:high`) whose spec asks an approval and whose merge asks its gates; `bugs-only` `spec: [bug, follow-up,
+sub-issue]`; `manual` `spec: approval`. The default is written only into a new file, since a file that omits `spec`
+asks an approval of every spec and a rerun must not loosen that; in an existing file, only where the flag is given or
+at rung 3, which turns it on for a repo that sets no `spec`.
 
 A key the repo already sets is never changed, a file's comments survive (a round-trip YAML edit), and a run at the
 rung a repo is already at writes nothing. A lower rung than the repo's own, and a file that is not a YAML mapping,
@@ -35,6 +42,13 @@ RUNGS = {"1": 1, "gatekeeper": 1, "2": 2, "solo": 2, "3": 3, "team": 3}
 NAMES = {1: "gatekeeper", 2: "solo", 3: "team"}
 DEFAULT_GATE = "mise run check"
 POLICY = ".gatekeeper.yml"
+# `--approval-friction`: the `spec` value each writes
+FRICTION: dict[str, str | list[str]] = {
+    "low-friction": "auto",
+    "bugs-only": ["bug", "follow-up", "sub-issue"],
+    "manual": "approval",
+}
+DEFAULT_FRICTION = "low-friction"
 
 NEXT_STEPS = {
     1: [
@@ -57,7 +71,10 @@ NEXT_STEPS = {
             "A cross-family verifier needs two model families among the loop's agents;"
             " with one, lower `verifier.cross_family` or drop it."
         ),
-        "Rate paths and labels into the risk levels (`risk.levels[].when`) to decide what needs a go.",
+        (
+            "`spec` says which specs pass by policy, and a green merge needs no go; rate paths and labels into the"
+            " `high` level (`risk.levels[].when`) to decide which specs wait for an approval."
+        ),
     ],
 }
 
@@ -134,6 +151,29 @@ def ensure_level(policy: Any, name: str, row: dict[str, Any]) -> None:
     levels.append({"name": name, **row})
 
 
+def set_spec(policy: Any, friction: str, reviewed_by: str) -> bool:
+    """Write `friction`'s `spec` where the repo set none. `low-friction` also adds the `high` level that holds a risky
+    change's spec, right above the lowest, where no level is named `high`. Whether it made every spec pass by policy."""
+    spec = policy.get("spec")
+    if spec is None:
+        policy["spec"] = FRICTION[friction]
+    elif hasattr(spec, "items") and "auto" not in spec and "default" not in spec:
+        spec["default"] = FRICTION[friction]
+    else:
+        return False
+    if friction != "low-friction":
+        return False
+    row = {"label": "risk:high", "spec": "approval", "merge": "gates"}
+    levels = lookup(policy, "risk", "levels")
+    if isinstance(levels, list) and not any(
+        hasattr(level, "get") and level.get("name") == "high" for level in levels
+    ):
+        levels.insert(1, {"name": "high", **row, "reviewed_by": reviewed_by})
+    else:
+        ensure_level(policy, "high", row)
+    return True
+
+
 def current_rung(root: Path) -> int:
     """The highest rung the policy already shows: 0 none, 1 a merge check, 3 a team gate (rung 2 sets no key of its own)."""
     policy = read_mapping(root / POLICY)
@@ -142,8 +182,9 @@ def current_rung(root: Path) -> int:
     return 1 if lookup(policy, "checks", "full") else 0
 
 
-def plan(root: Path, rung: int, gate_cmd: str) -> dict[str, str]:
-    """The new text of each file the rung changes, from what the repo has."""
+def plan(root: Path, rung: int, gate_cmd: str, friction: str | None) -> tuple[dict[str, str], bool]:
+    """The new text of each file the rung changes, from what the repo has, and whether it made every spec pass by
+    policy."""
     changes: dict[str, str] = {}
 
     def stage(name: str, before: Any, after: Any) -> None:
@@ -154,14 +195,18 @@ def plan(root: Path, rung: int, gate_cmd: str) -> dict[str, str]:
     existing = read_mapping(root / POLICY)
     policy = existing if existing is not None else yaml_loader().load("{}")
     ensure(policy, "checks", "full", value=gate_cmd)
-    ensure_level(policy, "low", {"reviewed_by": "person" if rung == 1 else "either"})
+    reviewed_by = "person" if rung == 1 else "either"
+    ensure_level(policy, "low", {"reviewed_by": reviewed_by})
+    opened = False
+    if friction or existing is None or rung == 3:
+        opened = set_spec(policy, friction or DEFAULT_FRICTION, reviewed_by)
     if rung == 3:
         ensure(policy, "verifier", "cross_family", value="required")
         ensure_level(policy, "low", {"merge": "gates"})
-        ensure_level(policy, "high", {"label": "risk:high", "merge": "go"})
+        ensure_level(policy, "high", {"label": "risk:high", "spec": "approval", "merge": "gates"})
     stage(POLICY, existing, policy)
 
-    return changes
+    return changes, opened
 
 
 def check(root: Path) -> int:
@@ -190,7 +235,7 @@ def run(args: argparse.Namespace) -> int:
             f"this repo is at rung {have} ({NAMES[have]}); rung {rung} ({NAMES[rung]}) would be a downgrade:"
             " pass --allow-downgrade to add the lower rung's keys (nothing is removed); nothing written"
         )
-    changes = plan(root, rung, args.gate_cmd)
+    changes, opened = plan(root, rung, args.gate_cmd, args.approval_friction)
     for name, text in changes.items():
         print(f"{'would write' if args.dry_run else 'write'}: {name}")
         if not args.dry_run:
@@ -202,6 +247,11 @@ def run(args: argparse.Namespace) -> int:
     print(f"Next steps for rung {rung} ({NAMES[rung]}):")
     for step in NEXT_STEPS[rung]:
         print(f"  - {step}")
+    if opened and rung < 3:
+        print(
+            "  - Every spec passes by policy (`spec: auto`): give the `high` level a `when` (paths, labels) for the"
+            " specs that should wait for your approval."
+        )
     print("Then validate: init.py --rung N --check")
     return 0
 
@@ -214,6 +264,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--gate-cmd", default=DEFAULT_GATE, help=f"the merge check (default: {DEFAULT_GATE!r})"
+    )
+    parser.add_argument(
+        "--approval-friction",
+        choices=list(FRICTION),
+        help=f"who approves a spec (default in a new file: {DEFAULT_FRICTION})",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print the planned files, write none"

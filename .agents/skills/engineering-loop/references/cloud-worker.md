@@ -78,8 +78,9 @@ or the owner's private network.
   cloud.
 - **Nothing on GitHub names a host or a path, except an Omnigent session link**: not the report,
   the verdict, the evidence or a brief's text quoted there, since a public repo publishes them. A
-  session link (`<scheme>://<host>[:port]/c/<32 hex id>`) may go in issues, PRs and comments, and the
-  deny-list check lets a term inside one through; the same host name outside a link, and any
+  session link may go in issues, PRs and comments, written `/c/<32 hex id>`, with its server only for a public host
+  or on a repository the forge says is private (agent-tracking.md, The session link; #5741). The
+  deny-list check lets a term inside a link through; the same host name outside a link, and any
   filesystem path, still stay off GitHub.
 - **Verifier in the worker's VM.** With `placement: same machine` (the default) and `cloud.verifier: worker session`, the verifier of a
   Claude-written PR is Codex run in the kept worker's VM, in its checkout, so a pass reuses the clone, the
@@ -174,3 +175,10 @@ or the owner's private network.
 - **Auto-fix stays off on loop PRs** (a cloud session that subscribes to its own PR), since it
   pushes fixes and replies on threads by its own judgment, which is the lead's triage, and the
   lead already briefs the worker on each fix.
+- **Multi-PR merge-gate queue on `agy-cloud` (#5506).** To run a repo's cloud merge gate sequentially across a pinned
+  batch of PRs on one `agy-cloud` VM, use the `cloud-run` skill's reusable template (`references/agy-cloud-gate-queue.md`)
+  or render it with `scripts/gate_queue_brief.py`, and always pass `--model <model>` explicitly when launching the
+  `agy-cloud` session so it never inherits a mismatched role default.
+- **End turns between queue items (#5607).** Any cloud session working a multi-item queue over an ACP bridge
+  MUST end its turn cleanly between items — never stay inside one mega-turn polling background scripts — because
+  queued steers and priority updates reach the model only at turn boundaries.

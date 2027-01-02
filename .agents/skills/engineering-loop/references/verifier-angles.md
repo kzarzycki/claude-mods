@@ -57,7 +57,7 @@ verifier:
 
 Without this, an angle's findings hold the merge only through their open threads. To require the verdict itself, list the angle on a risk level in `.gatekeeper.yml`: `angles: [security]` (the gatekeeper skill's policy.md, `risk.levels`). `check merge` then asks each PR at that level for a satisfied `Angle: security` verdict on its head. Triggers stay here, so give the level a `when` that covers them, or a PR can be held for an angle `angles-due` did not name. A `skip_label` does not satisfy the gate; an approver's waiver on the head does.
 
-Only the functional pass's `Risk:` line rates the PR. When an angle's report says `Risk: high`, put `risk:high` on the PR yourself.
+Only the functional pass's `Risk:` line rates the PR. When an angle's report says `Risk: high`, put `risk:high` on the PR yourself; when it says `Door: one-way`, write `**Door:** one-way` in the PR body.
 
 ## Why `security-review` is the default skill
 

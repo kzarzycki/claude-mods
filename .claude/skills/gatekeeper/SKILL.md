@@ -21,6 +21,7 @@ it exits with one line saying so. It needs Python 3.9 or later and `gh`, logged 
 | `check build\|merge` | whether the change may be built, or merge |
 | `record approval\|verdict\|checks` | records a person's approval, a verifier report as a review, or a check pass on the head |
 | `land [<pr>... [--only\|--all]] [--wait]` | every merge proof, then marks the PR ready and merges it, pinned to the head (named PRs default to `--only`; bare `land` or `--all` batch-lands) |
+| `batch-run <pr>...` | one gate run on several PRs' combined merge, so they `land` together on one record (references/verbs-land.md, Combined runs) |
 | `auto-land <pr> [--dry-run]` | opt-in forge auto-land: squash-merges `<pr>` pinned to its head only when `origin/<base>` sets `land.auto_land: true`, no `land.queue` is set, and `check merge` passes with `merge: gates` |
 | `report [--json]` | reads a verifier report as the gatekeeper does; `--json` prints its facts |
 | `durations --record <log> --out <file> [--tests-out <file>]\|--check <file> [--tests <file>]` | the nightly's per-file (and per-test) durations; `--check` lists the slowest and exits 1 naming each file or test over `timeouts.file_budget` or `timeouts.test_budget`, judging by neither a test the log's `budget-exempt <node id>` lines name |
@@ -38,7 +39,7 @@ A PR carrying `needs-owner` or `loop:hold` is refused at merge, by `land` and `c
 label: `loop:hold` is a lead's hold, or another coordinator's claim, and its PR comment says who and why. So is one an
 open ask names; `needs-owner` is the GitHub ask store's label, never set by hand.
 
-When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking for a go; only `merge: go` or `merge: approval` (high-risk or critical paths, unless delegated) requires an approver's go on the head (`approve merge <pr> --head <sha>`).
+When `check merge <pr>` exits `0` against `origin/<base>`'s `.gatekeeper.yml` with `merge: gates` (deterministic checks/paths and cross-family verifier risk evaluation), that machine-checked pass is the owner's standing repo policy authorization to run `land <pr>` without asking for a go; only `merge: go` or `merge: approval` (high-risk or critical paths) requires an approver's go on the head (`approve merge <pr> --head <sha> --reason <line>`), given for that head or in advance by a standing instruction (references/verbs-approvals.md).
 
 The gatekeeper reads no agent bookkeeping: which agent or session built a change, who claimed its issue and which
 agent tree owns its PR decide nothing here. Those records (claims, the PR's `Owner:` and `Waiting on:`, the issue
@@ -52,7 +53,7 @@ them, and the verbs that wrote them left this script (`claim` and `record waitin
 - `scripts/ask.py`: `uv run <this skill's folder>/scripts/ask.py open|close|list|check`, the one record of live work
   blocked on the owner, in one store per setup. Read [references/ask.md](references/ask.md) before opening or closing
   an ask, or writing a store adapter.
-- `scripts/init.py`: `uv run init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade]` scaffolds `.gatekeeper.yml` for one rung of the adoption ladder (the merge check and `reviewed_by`; at rung 3 the risk levels and `verifier.cross_family`). It only adds keys the repo has not set, keeps comments, writes nothing on a rerun, and refuses a lower rung than the repo's or a file that is no YAML mapping (exit 1). Run it on a repo's first day or to move it up a rung; `--check` runs `check setup` on the result.
+- `scripts/init.py`: `uv run init.py --rung <1|2|3|gatekeeper|solo|team> [--repo DIR] [--gate-cmd CMD] [--dry-run] [--check] [--allow-downgrade] [--approval-friction low-friction|bugs-only|manual]` scaffolds `.gatekeeper.yml` for one rung of the adoption ladder (the merge check and `reviewed_by`; at rung 3 the risk levels and `verifier.cross_family`, and a preset even in an existing file that sets no `spec`; who approves a spec, policy-keys.md, The `spec` value: `low-friction`, the default in a new file, `spec: auto` with a `high` level asking an approval; `bugs-only` the three spec classes; `manual` `approval`; below rung 3 an existing file gets one only with the flag). It only adds keys the repo has not set, keeps comments, writes nothing on a rerun, and refuses a lower rung than the repo's or a file that is no YAML mapping (exit 1). Run it on a repo's first day or to move it up a rung; `--check` runs `check setup` on the result.
 - `scripts/select_affected.py`: `uv run <this skill's folder>/scripts/select_affected.py --base <ref>`, the tests a
   change affects in a repo of any language, from targets it declares in `.agents/affected-tests.yml`; `full` whenever it
   can't tell. Read [references/select-affected.md](references/select-affected.md) before writing that config or wiring
@@ -63,11 +64,23 @@ them, and the verbs that wrote them left this script (`claim` and `record waitin
   beside itself.
 - `scripts/denylist.py`: the local deny list (`LOOP_DENY_LIST`), the one check `gatekeeper.py`, the loop's nightly run and the agent runner run on a text before posting it; a chat link is let through. Read it to change the rule.
 - `scripts/folding.py`: builds and reads the folded comments the gatekeeper and the loop post.
+- `scripts/landing_timing.py`: each gate step run's ref (`refs/loop/run/`, or a `loop-run/` branch) and the timing entry `land` posts on a PR before deleting its records, which `loop_metrics.py` reads. A `GATEKEEPER_RUN_PREFIX` that queues a run writes the seconds it waited to the file `GATEKEEPER_WAIT_FILE` names; one that does not leaves the wait unknown. Read it to change what a landed PR keeps.
 - `scripts/verdict_otel.py`: the verifier-verdict OTLP/HTTP span `record verdict` sends when `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) is set: the pass number, whether it is satisfied, the blocker, major and minor counts, whether the PR is a revert, the verifier's family, the repo and the PR number. The span is named `verifier.verdict` unless `GATEKEEPER_VERDICT_SPAN_NAME` names it, and `GATEKEEPER_VERDICT_ATTRIBUTES` (a JSON object, attribute key to name) renames the attributes. Unset, it sends nothing; a collector that is down is one stderr warning, never a failed verdict. Read it to change the span.
 - `scripts/gatekeeper_otel.py`: the timing spans sent over OTLP/HTTP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set (with `OTEL_EXPORTER_OTLP_HEADERS`): `gatekeeper.command` for `check`, `land` and `record`, and `gatekeeper.step` for each check the gatekeeper runs, with `gatekeeper.command`, `.step`, `.exit_code` and `.outcome`, never a command line or its output. A span joins the trace `TRACEPARENT` names. Unset, it does nothing; a collector that fails is silent, costs at most a second once per process, and changes no result. Read it to change the spans.
 - `scripts/issue_lint.py`: the tracker-agnostic linter of an issue or its spec (rule ids `HYG`, `LBL`, `INT`, `SPEC` in
   its docstring), which `gatekeeper.py lint-issue` runs, and the Stage 2 spec verifier's seam (`--json`, the folded
   `Spec Verdict` record). Read it to change a rule; references/verbs-lint-issue.md's `lint-issue` has the verb.
+- `scripts/hygiene_report.py` and [hygiene-report.yml](hygiene-report.yml): deterministic nightly backlog & PR hygiene report (`--issue <n>`, `--out <path>`, `--json`, `--measurements <path>`, `--wake-plan`, `--wake`, `--team-sessions <path>`, `--wake-cmd <cmd>`, `--restart-cmd <cmd>`, `--check-pr <n>`),
+  counting unparented issues, triage-inbox items, parents nearing 100 total sub-issues, closed parents with open children,
+  incomplete Goals/Promises, Goal/Promise ownership (`unowned` surfaced non-blocking) and 4 measurement states (`green`,
+  `near-limit`, `red`, `unknown` — missing/unproven/fake-only/future-dated/stale/errored never `green`, reading `.agents/hygiene-measurements.json` or `hygiene.measurements_file` when present) with one-message wake planning and hook-driven dispatch, stale
+  issues (exempting data-loss/privacy/security bugs), per-team open PRs (closest to done + blockers), and unmoved draft PRs
+  without modifying or closing any issue or PR. Copy `hygiene-report.yml` into `.github/workflows/hygiene-report.yml` to run it nightly.
+- `scripts/pr_lint.py`: the linter of a PR's text and the one parser of a PR body's fields (rule ids `DOOR`, `EVD`, `DEV`
+  in its docstring), which `gatekeeper.py lint-pr`, `check merge`, `land` and the loop's `brief` run. Read it to change a
+  rule; references/verbs-lint-pr.md has the verb.
+- `scripts/lint_core.py`: what the two linters share: headings and labelled lines, findings, the sticky comment and the
+  `off`/`warn`/`enforce` modes. Read it to change what both do.
 - `scripts/events.py` and [events.md](events.md): a step's state written as a small git ref
   (`emit`, `read`, `wait`, `clear`), which the gatekeeper reads and the loop and a runner write.
   events.md has the kinds, states, beat intervals and `event.json` fields; read it to write or
@@ -190,6 +203,9 @@ shape (anything else in it is prose the review carries):
 - at the end, `Head: <sha>`, the full commit reviewed, then `VERDICT: <n> blocker, <n>
   major, <n> minor`, `SATISFIED: yes|no` and `Risk: low — <reason>` or `Risk: high —
   <reason>`;
+- beside `Risk:`, `Door: two-way — <reason>` or `Door: one-way — <reason>`: whether a revert walks the merge back. A
+  `one-way` there, or in the PR body, rates the PR `critical` and holds it for an approver's explicit yes on its head
+  ([references/verbs-approvals.md](references/verbs-approvals.md), A one-way change). The last such line counts;
 - where it started the independent rerun a high-risk head needs, after the `Head:` line, a line `Rerun: <commit>`, the
   full commit of the record branch that rerun pushed ([references/policy-rerun.md](references/policy-rerun.md), Independent rerun), which the review
   carries;
@@ -197,7 +213,7 @@ shape (anything else in it is prose the review carries):
   verdict` carries that `Harnesses:` record (each candidate harness's availability) into the review's closing lines for
   `verifier.cross_family: preferred` ([policy.md](policy.md)); a repo that omits `cross_family` needs none.
 
-It refuses a report without the `Head:`, `Verifier:` or `Risk:` line, a `Rerun:` line naming no full commit, a `### ` heading with a
+It refuses a report without the `Head:`, `Verifier:` or `Risk:` line, a `Rerun:` line naming no full commit, a `Door:` line naming no one door or standing above `Head:`, a `### ` heading with a
 `(<severity>)` it can't read, and finding headings that don't add up to the `VERDICT:`
 counts. A question for the owner goes in `<report>.question` beside it, which `report --json`
 prints.

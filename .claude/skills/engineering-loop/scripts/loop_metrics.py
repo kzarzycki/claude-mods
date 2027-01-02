@@ -6,7 +6,7 @@
 """loop-metrics: one weekly number pair per repo, so a migration that makes the loop slower or dearer shows
 within a week (#2233, part of #2143). Read-only: it prints and posts nothing.
 
-    uv run scripts/loop_metrics.py <owner/repo> [<owner/repo> ...] --since <YYYY-MM-DD>
+    uv run scripts/loop_metrics.py <owner/repo> [<owner/repo> ...] --since <YYYY-MM-DD> [--prs]
 
 One line per repo for the 7 days from `--since`, with the 7 days before it beside it:
 
@@ -29,6 +29,15 @@ One line per repo for the 7 days from `--since`, with the 7 days before it besid
 - red-nights: red-nightly issues (`Nightly red since ...`, one search) created in the week whose body names the
   number of a merged PR (`#<n>`).
 
+After them the line says where the week's time went, from the timing entry `land` posts on each PR it lands (#5659,
+gatekeeper's landing_timing.py): the mean per merged PR of `review`, `fixing`, `checks`, `waiting for a machine`,
+`waiting to land` and `unknown`, which add up to the mean ready->merged time; the step runs and minutes per PR with an
+entry; and how often a step ran more than once for one PR. At each moment the first of these that applies is counted:
+a step was running (checks, or waiting for a machine during its queue wait); a red verdict or failed run had no new
+commit and no run on another head yet (fixing); the last proof had arrived (waiting to land); a verdict was still to come (review); else unknown.
+A phase no entry can tell is printed `unknown`, never 0; its time is in `unknown`. A PR landed before `land` kept
+entries is all `unknown`. `--prs` adds one such line per merged PR.
+
 A repo with no Actions workflows is skipped with a line that says so.
 
 Quota, per repo: one search for the two weeks' merged PRs (a page per 100), one search for the queue-batch
@@ -36,7 +45,7 @@ PRs, one for the red-nightly issues, one `pulls/<n>` and one `commits/<head>/sta
 head's `land` status), one `timeline` call per merged PR (the only source of its ready events, heads and merge commit; never
 per job), the runs listing in bulk, one day at a time (`created=<d>..<d>`, a page per 100 runs, indexed here by
 `head_sha`; from the oldest merged PR's creation, at most 14 days before the two weeks, to the day after the
-week's end), and one jobs listing per attributed run (`filter=all`, so every attempt). The runs listing serves
+week's end), one comments listing per merged PR of the week (its timing entry), and one jobs listing per attributed run (`filter=all`, so every attempt). The runs listing serves
 1000 results at most for a query and then answers empty pages without an error: a day with more runs than were
 paged exits 1 naming the day, never a figure that is too low. A failed API call exits 1 naming the call.
 Needs `gh`, nothing else.
@@ -52,6 +61,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
@@ -172,6 +182,138 @@ def landed_without_record(gh: Gh, repo: str, number: int) -> bool | None:
     return None
 
 
+TIMING = "<!-- loop-timing -->"
+PHASES = ("review", "fixing", "checks", "waiting for a machine", "waiting to land", "unknown")
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def timing_entry(gh: Gh, repo: str, number: int) -> dict[str, Any] | None:
+    """The newest readable timing entry on the PR, from a writer of the repo or its Actions bot (anyone can comment on
+    a public repo); None for a PR with none."""
+    for note in reversed(pages(gh, f"repos/{repo}/issues/{number}/comments")):
+        body = note.get("body") or ""
+        trusted = note.get("author_association") in TRUSTED or (
+            (note.get("user") or {}).get("login") == "github-actions[bot]"
+        )
+        if body.startswith(TIMING) and trusted and "```json\n" in body:
+            try:
+                return json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+            except ValueError:
+                continue
+    return None
+
+
+def phases(
+    entry: dict[str, Any] | None, ready: dt.datetime, merged: dt.datetime
+) -> dict[str, float | None]:
+    """Seconds of each of PHASES between `ready` and `merged`; None for one the entry can't tell. The known ones add up
+    to the whole time."""
+    total = max((merged - ready).total_seconds(), 0.0)
+    unknown = dict.fromkeys(PHASES, None) | {"unknown": total}
+    if entry is None:
+        return unknown
+    runs = entry.get("runs") or []
+    verdicts = entry.get("verdicts")
+    commits = sorted(parse_time(at) for at in entry.get("commits") or [])
+    spans: list[tuple[int, str, dt.datetime, dt.datetime]] = []  # (priority, phase, from, to)
+    waits_known = bool(runs)
+    for run in runs:
+        end = parse_time(run["at"])
+        start = end - dt.timedelta(seconds=run["seconds"])
+        wait = run.get("slot_wait")
+        if wait is None:
+            waits_known = False
+            spans.append((0, "unknown", start, end))
+            continue
+        ran = start + dt.timedelta(seconds=min(wait, run["seconds"]))
+        spans.append((0, "waiting for a machine", start, ran))
+        spans.append((0, "checks", ran, end))
+    reds = [(parse_time(r["at"]), r.get("head")) for r in runs if r["result"] == "failed"]
+    reds += [
+        (parse_time(v["at"]), v.get("head"))
+        for v in verdicts or []
+        if not v["satisfied"] and v["at"]
+    ]
+    starts = [
+        (parse_time(r["at"]) - dt.timedelta(seconds=r["seconds"]), r.get("head"))
+        for r in runs
+        if not r.get("combined")  # on the combined commit, so its head says nothing of a fix
+    ]
+    for red, head in reds:
+        # a rebase rewrites the commits' dates, so the first run on another head bounds the fix too
+        ends = [at for at in commits if at > red]
+        ends += [at for at, other in starts if at > red and head and other and other != head]
+        fixed = min(ends, default=None)
+        if fixed is not None:
+            spans.append((1, "fixing", red, fixed))
+    proof = parse_time(entry["proof"]) if entry.get("proof") else None
+    if proof is not None:
+        spans.append((2, "waiting to land", proof, merged))
+    if verdicts:
+        last = max((parse_time(v["at"]) for v in verdicts if v["at"]), default=None)
+        if last is not None:
+            spans.append((3, "review", ready, last))
+    cuts = sorted(
+        {ready, merged} | {at for _, _, a, b in spans for at in (a, b) if ready < at < merged}
+    )
+    found = dict.fromkeys(PHASES, 0.0)
+    for a, b in zip(cuts, cuts[1:]):
+        covering = [span for span in spans if span[2] <= a and span[3] >= b]
+        phase = min(covering, key=lambda span: span[0])[1] if covering else "unknown"
+        found[phase] += (b - a).total_seconds()
+    known = {
+        "review": bool(verdicts),
+        "fixing": bool(runs) and verdicts is not None and bool(commits),
+        "checks": bool(runs) and waits_known,
+        "waiting for a machine": waits_known,
+        "waiting to land": proof is not None,
+        "unknown": True,
+    }
+    result: dict[str, float | None] = {}
+    for phase in PHASES:
+        result[phase] = found[phase] if known[phase] else None
+        if not known[phase]:
+            found["unknown"] += found[phase]
+    result["unknown"] = found["unknown"]
+    return result
+
+
+def phase_text(rows: list[dict[str, Any]]) -> str:
+    """The mean of each phase per PR in `rows`: a PR whose phase is unknown has that time in `unknown`, so the phases
+    add up to the mean total."""
+    if not rows:
+        return "phases: no merged PR"
+    parts = []
+    for phase in PHASES:
+        values = [r["phases"][phase] for r in rows if r["phases"][phase] is not None]
+        if not values:
+            parts.append(f"{phase} unknown")
+            continue
+        text = f"{phase} {duration(sum(values) / len(rows))}"
+        parts.append(
+            text if len(values) == len(rows) else f"{text} (known for {len(values)} of {len(rows)})"
+        )
+    total = duration(sum(r["seconds"] for r in rows) / len(rows))
+    timed = [r["entry"] for r in rows if r["entry"] is not None and r["entry"].get("runs")]
+    if not timed:
+        runs = "step runs/PR unknown, step minutes/PR unknown, steps run more than once unknown"
+    else:
+        every = [run for entry in timed for run in entry["runs"]]
+        counts = [
+            count
+            for entry in timed
+            for count in Counter(run["step"] for run in entry["runs"]).values()
+        ]
+        runs = (
+            f"step runs/PR {len(every) / len(timed):.1f}, "
+            f"step minutes/PR {sum(run['seconds'] for run in every) / 60 / len(timed):.1f}, "
+            f"steps run more than once {sum(c > 1 for c in counts)} of {len(counts)}"
+        )
+        if len(timed) < len(rows):
+            runs += f" (from {len(timed)} of {len(rows)} PRs)"
+    return f"mean time per PR {total} = {', '.join(parts)}; {runs}"
+
+
 def red_nights(gh: Gh, repo: str, first: dt.date) -> list[dict[str, Any]]:
     query = f'repo:{repo} is:issue "Nightly red since" in:title created:>={first}'
     found = pages(gh, "search/issues?q=" + query.replace(" ", "+"), "items")
@@ -202,6 +344,8 @@ def collect(gh: Gh, repo: str, since: dt.date) -> dict[str, Any]:
     with ThreadPoolExecutor(8) as pool:  # the same calls, 8 at a time
         timelines = dict(zip(prs, pool.map(lambda n: read_timeline(gh, repo, n), prs)))
         norecord = dict(zip(prs, pool.map(lambda n: landed_without_record(gh, repo, n), prs)))
+        week = [n for n in prs if prs[n]["merged"].date() >= since]
+        entries = dict(zip(week, pool.map(lambda n: timing_entry(gh, repo, n), week)))
     owner_of_sha: dict[str, set[int]] = {}
     for number, timeline in timelines.items():
         for sha in timeline["shas"]:
@@ -252,6 +396,8 @@ def collect(gh: Gh, repo: str, since: dt.date) -> dict[str, Any]:
                 "minutes": minutes[number],
                 "revert": pr["title"].lstrip().lower().startswith("revert"),
                 "no_record": norecord[number],
+                "entry": entries.get(number),
+                "phases": phases(entries.get(number), ready, pr["merged"]),
             }
         )
     return {"rows": rows, "batched": batched, "nights": nights, "merged_numbers": set(prs)}
@@ -282,7 +428,7 @@ def summary(rows: list[dict[str, Any]], red_nights: int) -> str:
     )
 
 
-def line(gh: Gh, repo: str, since: dt.date) -> str:
+def line(gh: Gh, repo: str, since: dt.date, each: bool = False) -> str:
     if not has_actions(gh, repo):
         return f"{repo}: skipped, no Actions workflows"
     data = collect(gh, repo, since)
@@ -304,6 +450,10 @@ def line(gh: Gh, repo: str, since: dt.date) -> str:
     )
     if data["batched"]:
         text += " (batch minutes split evenly across each queue batch's PRs)"
+    text += f" | where the week's time went: {phase_text(week)}"
+    if each:
+        for row in sorted(week, key=lambda r: r["number"]):
+            text += f"\n{repo}#{row['number']}: {phase_text([row])}"
     return text
 
 
@@ -319,11 +469,12 @@ def main(argv: list[str] | None = None, gh: Gh = real_gh) -> int:
         type=dt.date.fromisoformat,
         help="first day of the week, YYYY-MM-DD",
     )
+    parser.add_argument("--prs", action="store_true", help="also one line of phases per merged PR")
     args = parser.parse_args(argv)
     code = 0
     for repo in args.repos:
         try:
-            print(line(gh, repo, args.since))
+            print(line(gh, repo, args.since, args.prs))
         except RuntimeError as error:
             print(f"{repo}: error, {error}", file=sys.stderr)
             code = 1

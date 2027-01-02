@@ -60,7 +60,7 @@ EVENTS = """timelineItems(last: 100, itemTypes: [LABELED_EVENT, ASSIGNED_EVENT])
 
 
 # an issue with its author and its native parent (an epic), which spec_policy() and stale_label() read, its assignees and events
-ISSUE = f"{SPECCED} author {{ login }} parent {{ {SPECCED} {EVENTS} }} {ASSIGNEES} {EVENTS}"
+ISSUE = f"{SPECCED} author {{ login }} issueType {{ name }} parent {{ {SPECCED} {EVENTS} }} {ASSIGNEES} {EVENTS}"
 
 
 # a PR's review threads, which PULL reads and rest_threads() asks for alone where GitHub's REST has none
@@ -655,6 +655,33 @@ def rest_notes(number: int) -> dict[str, Any]:
     return {"totalCount": len(nodes), "nodes": nodes}
 
 
+def comments_holding(text: str) -> list[tuple[int, dict[str, Any]]]:
+    """Every comment on the repo's issues and PRs that holds `text`, as rest_notes reads it, with the number it is on.
+    GitHub's search names the issues and PRs, whose comments are then read whole; the newest page of the repo's comments
+    adds the ones its index doesn't hold yet. Raises when the search can't answer for all of them, since a caller reads
+    an empty list as none."""
+    repo = rest("repos/{owner}/{repo}")["full_name"]
+    numbers: set[int] = set()
+    for kind in ("issue", "pull-request"):  # a search asks for one or the other
+        query = urllib.parse.quote(f'"{text}" repo:{repo} is:{kind}', safe="")
+        found = rest(f"search/issues?q={query}&per_page=100")
+        if found.get("incomplete_results") or found["total_count"] > len(found["items"]):
+            raise ValueError(f"GitHub's search for {text} did not list everything it found")
+        numbers |= {item["number"] for item in found["items"]}
+    newest = "repos/{owner}/{repo}/issues/comments?sort=created&direction=desc&per_page=100"
+    numbers |= {
+        int(comment["issue_url"].rsplit("/", 1)[1])
+        for comment in rest(newest)
+        if text in (comment.get("body") or "")
+    }
+    return [
+        (number, note)
+        for number in sorted(numbers)
+        for note in rest_notes(number)["nodes"]
+        if text in note["body"]
+    ]
+
+
 # REST timeline events as GraphQL's timelineItems types them
 TIMELINE = {
     "labeled": "LabeledEvent",
@@ -707,8 +734,12 @@ def rest_issue(number: int) -> dict[str, Any] | None:
         if "HTTP 404" not in (exc.stderr or ""):
             raise
         parent = None
+    issue_type = found.get("type")
     return rest_specced(found) | {
         "author": actor(found.get("user")),
+        "issueType": {"name": issue_type["name"]}
+        if isinstance(issue_type, dict) and issue_type.get("name")
+        else None,
         "parent": parent,
         "assignees": {"nodes": [actor(user) for user in found.get("assignees") or []]},
         "timelineItems": rest_timeline(number),
@@ -1137,6 +1168,12 @@ def pr_changes(number: int) -> list[dict[str, Any]]:
     if number not in files_read:
         files_read[number] = rest_pages(f"pulls/{number}/files?per_page=100")
     return files_read[number]
+
+
+def pull_times(number: int) -> tuple[str, str | None]:
+    """When PR #number was opened and merged (None for one GitHub does not show merged)."""
+    found = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/pulls/{number}"))
+    return found["created_at"], found.get("merged_at")
 
 
 def merged_pull(number: int) -> dict[str, Any] | None:
@@ -2046,8 +2083,15 @@ def commit_checks(ref: str) -> dict[str, dict[str, Any]]:
 
 
 def job_log(job: int) -> str:
-    """An Actions job's log, by its id, which is its check run's."""
-    return gh("api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs")
+    """An Actions job's log, by its id, which is its check run's. gh >= 2.108 prints a log holding terminal escapes only
+    with `--allow-escape-sequences`, which an older gh refuses as an unknown flag."""
+    path = f"repos/{{owner}}/{{repo}}/actions/jobs/{job}/logs"
+    try:
+        return gh("api", path, "--allow-escape-sequences")
+    except subprocess.CalledProcessError as exc:
+        if "unknown flag: --allow-escape-sequences" not in (exc.stderr or ""):
+            raise
+        return gh("api", path)
 
 
 def flaky_issue_ids() -> set[str]:
@@ -2185,8 +2229,10 @@ forge = Port(
     "flaky_issue_ids",
     "commit_tree",
     "repo_tags",
+    "pull_times",
     "tag_tree",
     "file_at",
     "pusher",
+    "comments_holding",
 )
 evidence = Port("statuses", "post_status", "post_review", "minimize")

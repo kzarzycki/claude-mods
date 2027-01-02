@@ -17,7 +17,14 @@ failure before the first turn (a cloud setup failure), which holds nothing to re
 **Follow-ups** (a fix pass, a merge of the base) are a fresh run whose brief points at the earlier
 report: after an idle hour the cache is cold, so the report is cheaper than the old
 transcript. That is a new pass with a new brief, not a dead child: a child that died before its
-report is resumed (above). A `run` may reuse the report path: a report already there counts only once
+report is resumed (above). For a Codex verifier on an unchanged PR head, a fresh pass is refused
+while an earlier pass is live or after `SATISFIED: yes` (including `same-family`), and permitted
+only once every earlier Codex session on that head is archived, every recorded Codex verdict has a
+valid timestamp with the latest ending `SATISFIED: no`, and a newly created (`created_at`) trusted
+non-verifier PR comment carrying an explicit evidence marker (`## Evidence`, `Manual:`, `Evidence:`,
+or `Proof:`) was posted strictly after every verdict timestamp and strictly after every earlier
+completed session's valid `created_at` (failing closed when session timestamps or PR metadata are
+missing, invalid, or unreadable). A `run` may reuse the report path: a report already there counts only once
 rewritten after the launch. `start` refuses one, since the `wait` after it has no launch
 time to compare.
 

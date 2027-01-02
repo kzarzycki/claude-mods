@@ -15,7 +15,10 @@ The shim makes each machine keep its own count, and the report names the caller.
 
 - [scripts/gh](scripts/gh), the logging shim. Installed ahead of the real gh on `PATH`, it
   appends one tab-separated line per call to its log and then `exec`s the real gh with the
-  same arguments and streams, so gh's stdout, stderr and exit code never change. It makes no
+  same arguments and streams, so gh's stdout, stderr and exit code never change (except on
+  macOS when the login keychain is locked and no token env var or plain-text `hosts.yml`
+  token is set for `github.com`, where the guard refuses with exit 1 instead of hanging in
+  `securityd`). It makes no
   GitHub call, so a call's `X-RateLimit-*` headers are not logged: read the bucket with `rate`
   below. Its own cost is a few forks (`date`, `hostname`, `ps`, `sed`), about 30-50 ms a call.
   - Line: UTC time, host, session (the `OMNIGENT_SESSION_ID` and
@@ -33,6 +36,17 @@ The shim makes each machine keep its own count, and the report names the caller.
   - Log: `$GH_QUOTA_LOG`, else `${XDG_STATE_HOME:-~/.local/state}/gh-quota/calls.log`.
   - Real gh: `$GH_QUOTA_REAL`, else the first gh on `PATH` that is not a copy of the shim. A
     failure to write the log never stops the call.
+  - macOS keychain guard: skips non-Darwin hosts, `GH_TOKEN`/`GITHUB_TOKEN`, commands that do
+    not need a keychain read (`--version`, `version`, `--help`, trailing `-h`, `help`, `config`,
+    `completion`, `auth login`), and plain-text `oauth_token` entries under `github.com:` in
+    `hosts.yml`. Otherwise it probes `security find-generic-password -s gh:github.com -w` (output
+    discarded) under an exclusive sibling flock (`<lock_file>.probe.lock`) so concurrent calls
+    do not stampede. On timeout or exit 36 it records a backoff timestamp in
+    `$GH_QUOTA_KEYCHAIN_LOCK_FILE` (default `${XDG_STATE_HOME:-~/.local/state}/gh-quota/keychain-locked`,
+    shared with `cloud-run`'s `claude_environments.py`) and refuses with exit 1; timeout and
+    backoff durations are `$GH_QUOTA_KEYCHAIN_TIMEOUT` (default `5`s) and
+    `$GH_QUOTA_KEYCHAIN_BACKOFF` (default `60`s). Unexpected errors inside the guard fail open
+    to the real `gh`.
   - A real gh that is a script may be a launcher that looks `gh` up on `PATH` again. It runs with
     every shim folder off its `PATH` (so with whatever else is in that folder); if it calls back into
     the shim anyway, the call is counted once and goes to the next gh, and a chain more than 8 deep

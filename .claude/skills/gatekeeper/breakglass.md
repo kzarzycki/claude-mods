@@ -10,13 +10,14 @@ blocks a PR the owner wants landed anyway, or when writing the proof.
 - `approvals.py breakglass-proof <pr> --head <sha> --failed-run <id> [--rerun <id>] [--smoke <id>] [--earlier <id>...]`:
   any writer or agent posts the proof comment. It names run ids only. The owner's record pins its hash, so an edit voids
   the approval.
-- `approvals.py approve breakglass <pr> --head <full-sha> --reason <line> [--expires <ISO time>]`: an approver's
-  word. It writes the `breakglass` commit status and an `Approved: breakglass` record (`By`, `Head`, `Proof`, `Expires`,
-  `Reason`, `Given`). `--withdraw` revokes it. A push moves
+- `approvals.py approve breakglass <pr> --head <full-sha> --reason <line> [--expires <ISO time>] [--question <text> --answer <text>]`: an approver's
+  word, asked in whatever way your tool asks: no agent runner, card or id is needed, and `--answer` quotes their own words
+  (references/verbs-approvals.md). It writes the `breakglass` commit status and an `Approved: breakglass` record (`By`, `Head`, `Proof`, `Expires`,
+  `Reason`, `Given`, and with an answer `PR`, `Question`, `Answer`, `Answered-by`). `--withdraw` revokes it. A push moves
   the head and voids it; the carry-over of a go (same tree, merge of base) does not apply.
 - `check merge`: where a required check is red or missing and the record is current, it prints
   `required check `qualify` red; break-glass approved by the owner on <sha>` and does not hold on that check. Every other
-  proof (spec, verifier, a `risk:high` go) is still required. With no record its output is unchanged.
+  proof (spec, verifier, a `risk:high` go, a one-way change's explicit yes) is still required. With no record its output is unchanged.
 
 The approval counts only when the account that created the status and wrote the comment is a person: the account running the
 gate or a writer, never a bot or an app. No policy key names who; an approval is a person's own act.

@@ -31,6 +31,18 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f \"${CLAUDE_PROJECT_DIR}/.claude/hooks/guards-hooks/hooks/dispatch.py\" ] || echo \"guards-hooks: hooks/dispatch.py is missing, so its guards are off\" >&2; [ -f \"${CLAUDE_PROJECT_DIR}/.claude/hooks/guards-hooks/hooks/dispatch.py\" ] || exit 0; python3 \"${CLAUDE_PROJECT_DIR}/.claude/hooks/guards-hooks/hooks/dispatch.py\" PostToolUse Bash",
+            "timeout": 30
+          }
+        ]
+      }
     ]
   }
 }

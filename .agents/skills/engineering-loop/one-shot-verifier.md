@@ -39,11 +39,12 @@ release), P1 (a major, as verifier.md's Major defines it, with its `breaks`, `pa
    {"check": "<mutation not run>", "command": "<exact test command>",
     "mutation": {"patch": "<the change to make>", "undo": "<command>", "redo": "<command>"}}],
  "overall_correctness": "patch is correct",
- "risk": "low — why"}
+ "risk": "low — why",
+ "door": "two-way — why"}
 ```
 
 `overall_correctness` is `"patch is correct"` or `"patch is incorrect"`. `acceptance_not_run` is `[]` when every check ran; every
-`check`, `command`, `patch`, `undo` and `redo` is a nonblank string. `one_shot.py verdict` maps it to a report `approvals.py report` reads (`Verifier:`, `## Criteria`, `### Fn (severity) path:line: title`, `VERDICT:`, `SATISFIED:`, `Risk:`; P0 blocker, P1 major, P2 and
+`check`, `command`, `patch`, `undo` and `redo` is a nonblank string. `one_shot.py verdict` maps it to a report `approvals.py report` reads (`Verifier:`, `## Criteria`, `### Fn (severity) path:line: title`, `VERDICT:`, `SATISFIED:`, `Risk:`, `Door:`; P0 blocker, P1 major, P2 and
 P3 minor), so `approvals.py verdict` is unchanged. A check you could not run goes in `acceptance_not_run` (the example above): the script then writes `<report>.question` for
 the lead's proof run (exit 3), never a report. A step only the owner can take goes in `owner_only_not_run`
 with `owner_action`. Over 30 model calls or 2 credits the `Verifier:` line says so; the pass is not stopped.

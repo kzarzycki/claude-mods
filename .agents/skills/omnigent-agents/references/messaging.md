@@ -3,9 +3,13 @@
 Read before a `relay`, `withdraw`, `owner-said` or `broadcast`. A section or name cited here without a file is listed in the
 index, [SKILL.md](../SKILL.md). A `scripts/` path is relative to this skill's folder.
 
-**Relaying to a lead.** `python3 scripts/omnigent_agent.py relay <session> <message-file>`
+**Relaying to a lead.** `python3 scripts/omnigent_agent.py relay <session|role:name> <message-file>`
 posts a message that owes no report, such as the owner's words for a top-level lead, and
 returns at once. It reads no file but the message, so the lead may run on another host.
+A `role:<name>` target (also accepted by `send`, `status`, `report`, `broadcast --include/--exclude`,
+and `resolve-role [--standalone]`) resolves through Omnigent's native role alias (`GET /v1/session-aliases/role:<name>`)
+first and falls back to the file-based role directory (`--roles-file`, `$ROLE_DIRECTORY_FILE`, or
+`roles.json`/`roles.yml` in the working directory).
 Exit 0: the message is in the lead's history, or a copy it has not replied to already is, so a
 rerun sends no second one. A message held only by the lead's current step (a long
 foreground command) is exit 0 too: the line says `queued until the session's current step

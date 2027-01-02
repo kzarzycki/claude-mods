@@ -213,6 +213,7 @@ import fcntl
 import hashlib
 import http.client
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -1965,7 +1966,7 @@ The owner authorized this task; do it now, without asking for a go-ahead. This i
 Your checkout is a clone of the branch checked out in the workspace this session started from, which need not be PR #{pr}'s branch; `git fetch origin pull/{pr}/head` gets the PR's.
 Read issues and PRs through REST too, since GraphQL answers 403 here: `gh api repos/{{owner}}/{{repo}}/issues/<n>` and `.../pulls/<n>`, never `gh issue view` or `gh pr view`; resolving a review thread is GraphQL only, so leave it to the lead.
 Push your commits to the `claude/…` branch this session started on, and nowhere else; your report names that branch and its head SHA, and the lead merges it into the PR.
-Your final report is one comment on PR #{pr}, posted once, when done, through REST: write it to a file, then `gh api repos/{{owner}}/{{repo}}/issues/{pr}/comments -F body=@<file> --jq .html_url` (`gh pr comment` goes through GraphQL too). Keep progress notes elsewhere, since that comment is read as your answer. It names no host or path outside a full Omnigent session link (`https://<server>/c/<id>`, which it may post), since the PR may be public.
+Your final report is one comment on PR #{pr}, posted once, when done, through REST: write it to a file, then `gh api repos/{{owner}}/{{repo}}/issues/{pr}/comments -F body=@<file> --jq .html_url` (`gh pr comment` goes through GraphQL too). Keep progress notes elsewhere, since that comment is read as your answer. It names no host or path, since the PR may be public: a session is `/c/<id>`, with its server only on a repository GitHub says is private or for a public host.
 A message that adds no task (a relay, a notice, a correction) is answered in the turn's ending line only: the report changes only through work on the task, and an acknowledgement never replaces an earlier report's results.
 A file under `tmp/loop/` that your report names (a repro, a log) goes in that comment too, since your files never reach the lead's host: a line `<!-- file: tmp/loop/<name> -->`, then the file in a fenced block (a fence longer than any it holds). A comment holds at most 65,536 characters: a file that would pass that goes as its last lines that fit, marked `<!-- file: tmp/loop/<name> (last lines) -->`.
 Demo: for a user-visible change, state in the report the command you ran and its output (or a recording of it); otherwise say `Demo: none`, since a reviewer judges a visible change without checking out the branch.
@@ -1981,7 +1982,7 @@ When done, reply with only the comment's URL. If posting fails (the session's to
 HELD_POST = (
     "Your final report is one comment on PR #{pr}, which you don't post: reply with the line `{unposted}`, then the"
     " comment body verbatim, and it is checked and posted for you."
-    " It names no host or path outside a full Omnigent session link (`https://<server>/c/<id>`, which it may post), since the PR may be public."
+    " It names no host or path, since the PR may be public: a session is `/c/<id>`, with its server only on a repository GitHub says is private or for a public host."
 )
 # The report paragraph is one line, so a sentence added after it survives the swap.
 SELF_POSTED = re.compile(r"Your final report is one comment on PR #\{pr\}, posted once[^\n]*")
@@ -2102,14 +2103,17 @@ CLOUD_NO_GITHUB = (
     " not post, for whoever started this session to post.\n"
 )
 # Every acp:claude-cloud session's preamble: the owner's GitHub quota is one bucket every VM and host spends, so each
-# cloud session logs its own gh calls with gh-quota's shim and posts the tally, which no host can read in the VM.
+# cloud session logs its own gh calls with gh-quota's shim and reports the tally, which no host can read in the VM.
+# Never on GitHub: the tally names the VM, parent command lines and session ids, and a post can't be taken back (#5733).
 CLOUD_GH_QUOTA = (
     "Before your first `gh` call, put gh-quota's logging shim ahead of the VM's gh: `python3"
     ' "$HOME/pack/github/skills/gh-quota/scripts/gh_quota.py" install` (from the pack clone named below; in a'
-    " checkout of the pack's own repo, from the checkout). Your report then ends with the output of `gh_quota.py"
-    " counts --minutes <the minutes this session ran>`, or `gh-quota: not installed` when the file is missing or"
-    " the install failed, and one line counting the `curl` calls you made to `api.github.com`, which the shim does"
-    " not see.\n"
+    " checkout of the pack's own repo, from the checkout). Your final session message or local report file then ends"
+    " with the output of `gh_quota.py counts --minutes <the minutes this session ran>`, or `gh-quota: not installed`"
+    " when the file is missing or the install failed, and one line counting the `curl` calls you made to"
+    " `api.github.com`, which the shim does not see. Never put that tally in a GitHub PR comment, review body or issue"
+    " comment, since it names the VM, command lines and sessions: a report that anyone will post on GitHub leaves it"
+    " out.\n"
 )
 # Every acp:claude-cloud session's first prompt (#1485): a cloud session pushes only to the branch it
 # started on unless its first user message grants more, and a later relayed grant is refused, so a
@@ -2555,6 +2559,30 @@ def pr_repo(
         ) from e
 
 
+def lead_link(og: Omnigent, sid: str, workspace: str | Path | None, host_id: str | None) -> str:
+    """Session ``sid``'s link for a lead's signature line, which the lead copies into its PR body: `/c/<id>`, with no
+    server, where the server's host is private (gatekeeper.private_link) and GitHub does not say the workspace's
+    repository is private, since what a public one shows stays in its edit history (#5741). Anything unread counts as
+    private host, public repository."""
+    link = f"{og.base}/c/{sid}"
+    try:
+        if not gatekeeper_module("a lead's session link").private_link(link):
+            return link
+        _, _, local, far = pr_where(og, 0, workspace, host_id)
+        if local:
+            slug = repo_slug(Path(workspace)) if workspace else repo_slug()
+        else:
+            slug = pr_repo(0, workspace, local, far)
+        if gh("api", f"repos/{slug}", "--jq", ".private").strip() == "true":
+            return link
+    except Fail as e:
+        print(
+            f"repository visibility not read, so {sid} is named without a server: {e}",
+            file=sys.stderr,
+        )
+    return f"/c/{sid}"
+
+
 def pr_where(
     og: Omnigent, pr: int, workspace: str | Path | None, host_id: str | None
 ) -> tuple[int, str | Path | None, bool, tuple[Omnigent, str] | None]:
@@ -2577,6 +2605,7 @@ class Fail(Exception):
 
     code = 1
     status: int | None = None
+    body: Any = None
 
 
 class OverCapacity(Fail):
@@ -2718,11 +2747,9 @@ def _omnigent_python() -> str:
     return str(Path.home() / ".local/share/uv/tools/omnigent/bin/python")
 
 
-def error_body(e: HTTPError) -> str:
-    """``: <reason>`` from at most ``ERROR_BODY_BYTES`` of an HTTP error's body: its JSON
-    ``detail``, or ``error`` (Omnigent's ``{"error": {"message": ...}}``), else its text; ``""``
-    for none. A body can stall past the call's timeout, so it is read in a thread given
-    ``ERROR_BODY_SECONDS``, and one not read by then is named as such."""
+def _read_error_body(e: HTTPError) -> tuple[str, Any]:
+    """Read at most ``ERROR_BODY_BYTES`` of an HTTP error's body in a bounded thread,
+    returning ``(formatted_suffix, parsed_json_or_text)``."""
     got: list[bytes] = []
 
     def read() -> None:
@@ -2736,18 +2763,28 @@ def error_body(e: HTTPError) -> str:
     reader.start()
     reader.join(ERROR_BODY_SECONDS)
     if reader.is_alive():
-        return f" (body not read within {ERROR_BODY_SECONDS:g}s)"
-    text = (got[0] if got else b"").decode(errors="replace").strip()
+        return f" (body not read within {ERROR_BODY_SECONDS:g}s)", None
+    raw_text = (got[0] if got else b"").decode(errors="replace").strip()
     try:
-        data = json.loads(text)
+        data: Any = json.loads(raw_text)
     except ValueError:
         data = None
+    text = raw_text
     if isinstance(data, dict) and (data.get("detail") or data.get("error")):
         reason = data.get("detail") or data.get("error")
         if isinstance(reason, dict):
             reason = reason.get("message") or reason
         text = reason if isinstance(reason, str) else json.dumps(reason)
-    return f": {' '.join(text.split())}" if text else ""
+    suffix = f": {' '.join(text.split())}" if text else ""
+    return suffix, (data if data is not None else raw_text)
+
+
+def error_body(e: HTTPError) -> str:
+    """``: <reason>`` from at most ``ERROR_BODY_BYTES`` of an HTTP error's body: its JSON
+    ``detail``, or ``error`` (Omnigent's ``{"error": {"message": ...}}``), else its text; ``""``
+    for none. A body can stall past the call's timeout, so it is read in a thread given
+    ``ERROR_BODY_SECONDS``, and one not read by then is named as such."""
+    return _read_error_body(e)[0]
 
 
 # The query that leaves a session record without its items and spawn-tree usage.
@@ -2767,6 +2804,191 @@ def mcp_registry_services_for(services: Iterable[str] | None = None) -> list[str
         for item in services:
             raw.extend(item.split(","))
     return list(dict.fromkeys(s for s in (x.strip() for x in raw) if s))
+
+
+ROLE_PREFIX = "role:"
+ROLE_DIRECTORY_FILES = ("roles.json", "roles.yml", "roles.yaml")
+ROLE_DIRECTORY_ENV = ("ROLE_DIRECTORY_FILE", "COS_ROLES_FILE")
+_ROLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_NATIVE_ROLE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _is_native_role_slug(role_name: str) -> bool:
+    """Whether *role_name* matches Omnigent's native ``role:<slug>`` validator."""
+    return bool(_NATIVE_ROLE_SLUG_RE.fullmatch(role_name))
+
+
+def _is_absent_rebind_route(exc: Fail) -> bool:
+    """Whether a ``Fail`` from ``POST /v1/session-aliases/role:<name>/rebind`` means the
+    endpoint itself is absent (405/501, or 404 with FastAPI's plain ``{"detail": "Not Found"}``
+    / non-structured body) rather than a structured domain rejection (e.g. 404 Session not found)."""
+    if exc.status in (405, 501):
+        return True
+    if exc.status != 404:
+        return False
+    body = getattr(exc, "body", None)
+    if body is not None:
+        parsed: Any = body
+        if isinstance(body, str) and body.strip():
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
+                parsed = json.loads(body.strip())
+        if isinstance(parsed, dict):
+            if parsed.get("error"):
+                return False
+            detail = parsed.get("detail")
+            if isinstance(detail, str):
+                return "session" not in detail.lower()
+            return not ("code" in parsed or "session" in json.dumps(parsed).lower())
+        if isinstance(parsed, str):
+            lowered = parsed.lower()
+            return not ("session" in lowered or ('"error"' in lowered and '"code"' in lowered))
+        return False
+    # Fallback when Fail was raised without .body (e.g. unit-test stubs): inspect only the
+    # portion after "HTTP 404" so "/v1/session-aliases/" in the URL path never false-matches.
+    msg = str(exc)
+    tail = msg.split("HTTP 404", 1)[1] if "HTTP 404" in msg else msg
+    lowered_tail = tail.lower()
+    return not (
+        "session" in lowered_tail or ('"error"' in lowered_tail and '"code"' in lowered_tail)
+    )
+
+
+def _validate_role_name(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith(ROLE_PREFIX):
+        cleaned = cleaned[len(ROLE_PREFIX) :].strip()
+    if not cleaned or not _ROLE_NAME_RE.match(cleaned) or ".." in cleaned:
+        raise Fail(f"invalid role name {raw!r} (expected alphanumeric/._-, 1-64 chars)")
+    return cleaned
+
+
+def find_role_directory(
+    explicit: Path | str | None = None, *, start: Path | None = None
+) -> Path | None:
+    """Locate the file-based role routing directory (explicit path, env var, or cwd)."""
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    for env_var in ROLE_DIRECTORY_ENV:
+        configured = os.environ.get(env_var, "").strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+    base = (start or Path.cwd()).resolve()
+    for name in ROLE_DIRECTORY_FILES:
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _validate_role_single_line(value: str, field: str, role_name: str) -> str:
+    if any(ch in value for ch in ("\n", "\r", "\t")):
+        raise Fail(f"role {role_name!r}: invalid {field} (control characters are not allowed)")
+    cleaned = value.strip()
+    if not cleaned:
+        raise Fail(f"role {role_name!r}: {field!r} must be a non-empty string")
+    return cleaned
+
+
+def _validate_role_entry(role_name: str, entry: Any) -> dict[str, Any]:
+    if not isinstance(entry, dict):
+        raise Fail(f"role {role_name!r}: entry must be a mapping")
+    raw_backend = entry.get("backend", "omnigent")
+    if not isinstance(raw_backend, str) or not raw_backend.strip():
+        raise Fail(f"role {role_name!r}: 'backend' must be a non-empty string")
+    backend = _validate_role_single_line(raw_backend, "backend", role_name)
+
+    raw_target = entry.get("target_id")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        raise Fail(f"role {role_name!r}: 'target_id' must be a non-empty string")
+    target_id = _validate_role_single_line(raw_target, "target_id", role_name)
+
+    raw_prev = entry.get("previous_id")
+    if raw_prev is None:
+        previous_id: str | None = None
+    elif isinstance(raw_prev, str) and raw_prev.strip():
+        previous_id = _validate_role_single_line(raw_prev, "previous_id", role_name)
+    else:
+        raise Fail(f"role {role_name!r}: 'previous_id' must be null or a non-empty string")
+
+    return {"backend": backend, "target_id": target_id, "previous_id": previous_id}
+
+
+def load_role_directory(path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    """Load the file-based role routing directory (JSON or YAML), returning ``{role: entry}``.
+
+    JSON is stdlib-only; ``.yml``/``.yaml`` files require PyYAML (matching ``role_directory.py``).
+    Validates every role name and entry in the directory for parity with ``role_directory.py``.
+    """
+    resolved = find_role_directory(path)
+    if resolved is None or not resolved.is_file():
+        return {}
+    raw = resolved.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    if resolved.suffix.lower() in (".yml", ".yaml"):
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise Fail(
+                f"role directory {resolved} is YAML, which requires PyYAML "
+                "(or use a .json role directory file)"
+            ) from exc
+        try:
+            loaded = yaml.safe_load(raw)
+        except yaml.YAMLError as exc:
+            raise Fail(f"role directory {resolved}: malformed YAML ({exc})") from exc
+    else:
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise Fail(f"role directory {resolved}: malformed JSON ({exc})") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise Fail(f"role directory {resolved}: must be a mapping")
+    raw_version = loaded.get("schema_version", 1)
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raise Fail(
+            f"role directory {resolved}: invalid schema_version {raw_version!r} (expected integer)"
+        )
+    roles = loaded.get("roles")
+    if roles is None:
+        roles = {k: v for k, v in loaded.items() if k != "schema_version" and isinstance(v, dict)}
+    if not isinstance(roles, dict):
+        raise Fail(f"role directory {resolved}: 'roles' must be a mapping")
+    validated: dict[str, dict[str, Any]] = {}
+    for raw_k, entry in roles.items():
+        k = str(raw_k)
+        if not isinstance(raw_k, str) or not _ROLE_NAME_RE.match(k) or ".." in k:
+            raise Fail(
+                f"role directory {resolved}: invalid role name {raw_k!r} "
+                "(expected alphanumeric/._-, 1-64 chars)"
+            )
+        validated[k] = _validate_role_entry(k, entry)
+    return validated
+
+
+def resolve_role_target(
+    target: str,
+    og: Omnigent | None = None,
+    *,
+    roles_file: Path | str | None = None,
+) -> str:
+    """Resolve ``role:<name>`` through Omnigent's native role alias when available,
+    falling back to the file-based role directory (or using the file directory directly
+    when running standalone / outside Omnigent). Non-``role:`` targets pass through."""
+    if not target.startswith(ROLE_PREFIX):
+        return target
+    role_name = _validate_role_name(target)
+    if og is not None:
+        native = og.resolve_role_alias(role_name)
+        if native:
+            return native
+    roles = load_role_directory(roles_file)
+    if role_name in roles:
+        return str(roles[role_name]["target_id"])
+    where = "Omnigent role aliases or role directory" if og is not None else "role directory"
+    raise Fail(f"{target}: role {role_name!r} not found in {where}")
 
 
 class Omnigent:
@@ -2855,8 +3077,10 @@ class Omnigent:
                     print(f"{method} {path}: HTTP {e.code}; retrying", file=sys.stderr)
                     time.sleep(retries.pop(0))
                     continue
-                failure = Fail(f"{method} {path}: HTTP {e.code} {e.reason}{error_body(e)}")
+                suffix, payload = _read_error_body(e)
+                failure = Fail(f"{method} {path}: HTTP {e.code} {e.reason}{suffix}")
                 failure.status = e.code
+                failure.body = payload
                 raise failure from e
             except (
                 OSError,
@@ -2929,7 +3153,9 @@ class Omnigent:
         default with no error, so ``start`` refuses one."""
         found = self.model_options(name, host_id)
         ids = [str(i) for r in found["models"] for i in (r.get("id"), r.get("model")) if i]
-        return list(dict.fromkeys(ids + [str(i) for i in found.get("routable_models") or []]))
+        extra = [str(i) for i in found.get("routable_models") or []]
+        extra += _extract_model_ids(found.get("available_models"))
+        return list(dict.fromkeys(ids + extra))
 
     def model_options(self, name: str, host_id: str | None = None) -> dict:
         """The model picker of agent ``name``'s harness on the host it would run on, its ``models``
@@ -3264,11 +3490,63 @@ class Omnigent:
         cursor = f"&after={quote(after, safe='')}" if after else ""
         return self.call("GET", f"/v1/sessions/{sid}/items?limit=100&order=desc{cursor}")
 
+    def resolve_role_alias(self, role: str) -> str | None:
+        """Resolve a logical role name via Omnigent's native role alias endpoint.
+        Returns the bound session/target ID, or None if the role name is not a valid
+        native alias slug, the server does not support role aliases (HTTP 404/405/501),
+        or the role is unbound."""
+        if not _is_native_role_slug(role):
+            return None
+        try:
+            data = self.call("GET", f"/v1/session-aliases/role:{quote(role, safe='')}")
+        except Fail as e:
+            if e.status in (*NO_ROUTE, 501):
+                return None
+            raise
+        if isinstance(data, dict):
+            resolved = data.get("session_id") or data.get("target_id")
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+        return None
+
+    def rebind_role(
+        self,
+        role: str,
+        target_id: str,
+        previous_id: str | None = None,
+        *,
+        transfer_subscriptions: bool = True,
+        replay_pending_prompts: bool = True,
+    ) -> dict | None:
+        """Atomically rebind a role alias on Omnigent (which always transfers subscriptions
+        and replays pending prompts). Returns the response dict, or None if the role name is
+        not a valid native alias slug or the server does not yet expose the rebind route
+        (HTTP 404 missing route / 405 / 501). Raises ``Fail`` on structured 404 domain errors
+        (e.g. session not found) or other HTTP errors."""
+        if not transfer_subscriptions or not replay_pending_prompts:
+            raise Fail("native rebind always transfers subscriptions and replays pending prompts")
+        if not _is_native_role_slug(role):
+            return None
+        body: dict[str, Any] = {"new_session_id": target_id}
+        if previous_id:
+            body["previous_session_id"] = previous_id
+        try:
+            return self.call(
+                "POST", f"/v1/session-aliases/role:{quote(role, safe='')}/rebind", body
+            )
+        except Fail as e:
+            if _is_absent_rebind_route(e):
+                return None
+            raise
+
     def session_id(self, sid: str) -> str:
-        """The session ``sid`` names: a hex string shorter than a whole id is a prefix, resolved
-        among every session the caller sees (archived ones, sub-agents and side chats included,
-        since a lead relays to its children and to other leads); anything else is taken as it
-        is. A prefix no session or several sessions share fails, naming the matches."""
+        """The session ``sid`` names: ``role:<name>`` resolves through Omnigent's native role alias
+        (falling back to the file-based role directory); a hex string shorter than a whole id is a
+        prefix, resolved among every session the caller sees (archived ones, sub-agents and side
+        chats included, since a lead relays to its children and to other leads); anything else is
+        taken as it is. A prefix no session or several sessions share fails, naming the matches."""
+        if sid.startswith(ROLE_PREFIX):
+            return resolve_role_target(sid, self, roles_file=getattr(self, "roles_file", None))
         if not re.fullmatch(r"[0-9a-f]{1,31}", sid):
             return sid
         path = "/v1/sessions?kind=any&include_archived=true&include_side_chats=true&limit=1000"
@@ -4537,7 +4815,7 @@ def own_id() -> str:
 def starter_mode(og: Omnigent, cloud: bool = False) -> tuple[str, str]:
     """The ``--permission-mode`` the session this runs in was launched with, and where it came
     from: the fallback of a Claude child's start. ``("", "")`` outside Omnigent, for a starter that
-    is not a Claude session, or one launched with no mode. With ``cloud`` it is a cloud child's
+    is not a Claude session, or one launched with no mode. With ``cloud`` it is a claude-cloud child's
     fallback: any starter's granted mode, mapped to what a cloud create takes, bypass to bypass and
     any other named mode to auto, so the child never gets more than its starter has."""
     if not (sid := own_id()):
@@ -5135,6 +5413,8 @@ def relay(
     sent, not an answer, opens with a ``RELAYED`` line. With ``unarchive``, an archived session is
     unarchived first and resumes with its history. ``exclude``: sessions an
     archived session's note never lists as its sub-agents."""
+    if sid.startswith(ROLE_PREFIX):
+        sid = resolve_role_target(sid, og, roles_file=getattr(og, "roles_file", None))
     if source:
         text = f"{RELAY_FROM.format(source=source)}\n{text}"
     info = og.info(sid)
@@ -6225,38 +6505,68 @@ def _can_write(login: str) -> bool:
 
 
 def earlier_codex_pass(
-    reviews: list[Any], comments: list[Any], head: str, logins: Any = ()
+    reviews: list[Any],
+    comments: list[Any],
+    head: str,
+    logins: Any = (),
+    *,
+    allow_evidence_reverify: bool = True,
 ) -> tuple[str, str] | None:
     """The (family, pass) of the newest Codex verifier pass already on `head`, else None, by verifier_pass.py's
     predicate (the heading first, a trusted author), the one cloud_verifier.py's guard uses too."""
     shared = _load_verifier_pass()
-    return (
-        shared.earlier_codex_pass(reviews, comments, head, logins, _can_write) if shared else None
-    )
+    if not shared:
+        return None
+    if not allow_evidence_reverify:
+        try:
+            params = inspect.signature(shared.earlier_codex_pass).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "allow_evidence_reverify" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return shared.earlier_codex_pass(
+                reviews, comments, head, logins, _can_write, allow_evidence_reverify=False
+            )
+    return shared.earlier_codex_pass(reviews, comments, head, logins, _can_write)
 
 
 def codex_pass_on_head(pr: int | None) -> str | None:
     """Why a Codex verifier start on ``pr`` is refused, or None: its head already has a Codex pass. An answer from
-    GitHub that can't be read is no refusal, since the start itself is what the lead asked for."""
+    GitHub that can't be read is no refusal, since the start itself is what the lead asked for; incomplete PR metadata
+    or blank/non-JSON paginated responses disable the evidence-only exception so it fails closed."""
     if not pr:
         return None
+    shared = _load_verifier_pass()
+    parse_arrays = getattr(shared, "parse_json_arrays", _json_arrays)
+    author_of = getattr(shared, "pr_author_login", _pr_author_login)
+    metadata_ok = True
     try:
 
         def get(path: str) -> list[Any]:
+            nonlocal metadata_ok
             out = subprocess.run(
                 ["gh", "api", "--paginate", f"repos/{{owner}}/{{repo}}/{path}"],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout
-            items, at, decoder = [], 0, json.JSONDecoder()
-            while at < len(out):
-                if out[at].isspace():
-                    at += 1
-                    continue
-                part, at = decoder.raw_decode(out, at)
-                items += part if isinstance(part, list) else []
-            return items
+            try:
+                return parse_arrays(out)
+            except (ValueError, TypeError):
+                metadata_ok = False
+                items: list[Any] = []
+                at, decoder = 0, json.JSONDecoder()
+                while at < len(out):
+                    if out[at].isspace():
+                        at += 1
+                        continue
+                    try:
+                        part, at = decoder.raw_decode(out, at)
+                    except ValueError:
+                        break
+                    items += part if isinstance(part, list) else []
+                return items
 
         pull = json.loads(
             subprocess.run(
@@ -6266,20 +6576,32 @@ def codex_pass_on_head(pr: int | None) -> str | None:
                 check=True,
             ).stdout
         )
+        if not isinstance(pull, dict):
+            return None
         head = pull["head"]["sha"]
-        logins = {pull["user"]["login"]}
+        if not isinstance(head, str) or not head.strip():
+            return None
+        author = author_of(pull)
+        if author:
+            logins = {author}
+        else:
+            logins = set()
+            metadata_ok = False
         try:  # the account running this: no answer only narrows who counts
-            logins.add(
-                json.loads(
-                    subprocess.run(
-                        ["gh", "api", "user"], capture_output=True, text=True, check=True
-                    ).stdout
-                )["login"]
+            me = json.loads(
+                subprocess.run(
+                    ["gh", "api", "user"], capture_output=True, text=True, check=True
+                ).stdout
             )
+            me_login = me.get("login") if isinstance(me, dict) else None
+            if isinstance(me_login, str) and me_login.strip():
+                logins.add(me_login)
         except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
             pass
+        reviews = get(f"pulls/{pr}/reviews")
+        comments = get(f"issues/{pr}/comments")
         again = earlier_codex_pass(
-            get(f"pulls/{pr}/reviews"), get(f"issues/{pr}/comments"), head, logins
+            reviews, comments, head, logins, allow_evidence_reverify=metadata_ok
         )
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
         return None
@@ -6287,7 +6609,8 @@ def codex_pass_on_head(pr: int | None) -> str | None:
         return None
     return (
         f"PR #{pr} head {head[:12]} already has a Codex verifier pass ({again[0]}, pass {again[1]}): a second pass on an"
-        " unchanged head repeats it. Push a fix and verify the new head, or start the verifier on another harness (--harness)"
+        " unchanged head repeats it. Push a fix and verify the new head, post new evidence after a SATISFIED: no"
+        " verdict, or start the verifier on another harness (--harness)"
     )
 
 
@@ -7507,6 +7830,15 @@ def timed_out(e: BaseException) -> bool:
     return False
 
 
+def ambiguous(e: Fail) -> bool:
+    """Whether a failed request may still have taken effect: the server gave no answer (timeout,
+    connection lost), or a gateway answered for it (502, 504). Any other status is the server's own
+    refusal, a 503 over capacity included (#5621)."""
+    if e.status is not None:
+        return e.status in (502, 504)
+    return any(isinstance(c, (OSError, http.client.HTTPException)) for c in _causes(e))
+
+
 def configures_cloud(row: dict, harness: str = CLOUD_HARNESS) -> bool | None:
     """Whether a ``GET /v1/hosts`` row configures ``harness`` (default ``CLOUD_HARNESS``; its
     ``configured_harnesses``, a map or a list of names); None when the row names no harnesses,
@@ -8069,21 +8401,35 @@ def harness_signature(env: dict[str, str] | None = None, home: Path | None = Non
     return signature("?", None)
 
 
+_CODEX_FRONTIER_SUFFIXES = frozenset({"astra"})
+
+
 def newer_generation(model: str, listed: list[str]) -> list[str]:
     """The listed models of the newest generation, when it is newer than ``model``'s: Codex's ids
-    are ``gpt-<generation>-<tier>`` and a generation may drop tiers (6.2 lists only sol and
-    astra), so any tier of a newer generation supersedes ``model``. Empty for an id of another
-    shape, since Claude's tiers carry versions of their own (fable 5.2 beside sonnet 5.5) and
-    never supersede each other. ponytail: Codex's naming only; add a family's pattern here when
-    another needs it."""
+    are ``gpt-<generation>-<tier>`` and a generation may drop tiers (6.2 lists only sol), so any
+    tier of a newer generation supersedes a tier ``model``. Frontier models above ``top`` (such as
+    ``astra``) are not tiers, so they compare only against other frontier models and never push a
+    tier model onto an older generation (#5865). Empty for an id of another shape, since Claude's
+    tiers carry versions of their own (fable 5.2 beside sonnet 5.5) and never supersede each other.
+    ponytail: Codex's naming only; add a family's pattern here when another needs it."""
 
-    def generation(i: str) -> tuple[int, ...] | None:
-        found = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-[a-z]+", i)
-        return tuple(map(int, found[1].split("."))) if found else None
+    def parse(i: str) -> tuple[tuple[int, ...], bool] | None:
+        found = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)-([a-z]+)", i)
+        if not found:
+            return None
+        return tuple(map(int, found[1].split("."))), found[2] in _CODEX_FRONTIER_SUFFIXES
 
-    mine = generation(model)
+    mine = parse(model)
+    if not mine:
+        return []
+    my_gen, my_frontier = mine
     newer = sorted(
-        ((g, i) for i in listed if mine and (g := generation(i)) and g > mine), reverse=True
+        (
+            (g, i)
+            for i in listed
+            if (p := parse(i)) and p[1] == my_frontier and (g := p[0]) > my_gen
+        ),
+        reverse=True,
     )
     return [i for g, i in newer if g == newer[0][0]]
 
@@ -8102,6 +8448,287 @@ def family_alias(
         if row.get("id") == family and resolved.startswith("claude-") and resolved != model:
             raise Fail(f"{agent}'s {family} resolves to {resolved}, not {model}")
     return family
+
+
+_CLAUDE_MODEL_RE = re.compile(r"^(?:claude(?:[-_.]|$)|(?:opus|sonnet|haiku|fable)(?:[-_.\[]|$))")
+_GEMINI_MODEL_RE = re.compile(r"^(?:gemini(?:[-_.]|$)|helium|neon|carbon|hydrogen|argon)")
+_CODEX_MODEL_RE = re.compile(r"^(?:gpt[-_.]|codex(?:[-_.]|$)|o[134](?:$|[-_.\da-z]))")
+
+
+def model_family(model: str | None) -> str:
+    """The vendor model family a model id belongs to (`claude`, `gemini`, `codex`), else ''."""
+    low = (model or "").strip().lower()
+    if not low:
+        return ""
+    if _CLAUDE_MODEL_RE.match(low):
+        return "claude"
+    if _GEMINI_MODEL_RE.match(low):
+        return "gemini"
+    if _CODEX_MODEL_RE.match(low):
+        return "codex"
+    return ""
+
+
+def target_harness_family(agent: str, harness: str = "") -> str:
+    """The expected model family for `agent`/`harness` (`claude`, `gemini`, `codex`), else ''."""
+    for candidate in (harness, agent):
+        if not candidate:
+            continue
+        bare = re.match(r"[^/,\s]*", candidate.strip())[0].lower().removeprefix("acp:")  # type: ignore[index]
+        if bare in LOOP_CONFIG.HARNESS_IDS["claude"]:
+            return "claude"
+        if bare in LOOP_CONFIG.HARNESS_IDS["agy"]:
+            return "gemini"
+        if bare in LOOP_CONFIG.HARNESS_IDS["codex"]:
+            return "codex"
+        canonical = harness_for(candidate)
+        if canonical in ("claude", "claude-cloud"):
+            return "claude"
+        if canonical in ("agy", "agy-cloud"):
+            return "gemini"
+        if canonical == "codex":
+            return "codex"
+    return ""
+
+
+def model_compatible_with_harness(model: str, agent: str, harness: str = "") -> bool:
+    """Whether `model` belongs to a model family compatible with `agent`/`harness`.
+    Returns True when either the model family or the target harness family is unknown."""
+    mf = model_family(model)
+    hf = target_harness_family(agent, harness)
+    if not mf or not hf:
+        return True
+    return mf == hf
+
+
+def refuse_incompatible_model(
+    model: str, agent: str, harness: str = "", source: str = "model"
+) -> None:
+    """Refuse a model from another vendor family pre-launch, naming both the model and target harness."""
+    if model_compatible_with_harness(model, agent, harness):
+        return
+    mf = model_family(model)
+    target = harness_for(harness) or harness_for(agent) or agent
+    raise Fail(
+        f"{source}: model {model!r} ({mf}) is incompatible with harness {target} ({agent});"
+        f" pass a compatible --model for {target}"
+    )
+
+
+def _extract_model_ids(raw: Any) -> list[str]:
+    """Extract string model ids from a list of model strings or model-option dicts."""
+    if not isinstance(raw, list):
+        return []
+    ids: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            ids.append(item.strip())
+        elif isinstance(item, dict):
+            for key in ("id", "model"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    ids.append(val.strip())
+    return list(dict.fromkeys(ids))
+
+
+def _host_harness_models(og: Omnigent, agent: str, harness: str, host_id: str | None) -> list[str]:
+    """Check selected host `/v1/hosts` info first, then the server agent record, for available
+    models when `/model-options` is unsupported (e.g., `agy-cloud`), returning [] when none are
+    exposed."""
+    target_host = host_id or getattr(og, "host_id", None)
+    keys = tuple(dict.fromkeys(k for k in (harness, harness.removeprefix("acp:"), agent) if k))
+    with contextlib.suppress(Fail, KeyError, TypeError, AttributeError):
+        rows = og.call("GET", "/v1/hosts").get("hosts") or []
+        ordered = (
+            [r for r in rows if isinstance(r, dict) and r.get("host_id") == target_host]
+            + [r for r in rows if isinstance(r, dict) and r.get("host_id") is None]
+            if target_host
+            else [r for r in rows if isinstance(r, dict)]
+        )
+        for row in ordered:
+            for container_key in (
+                "harness_models",
+                "available_models",
+                "harnesses",
+                "configured_harnesses",
+            ):
+                container = row.get(container_key)
+                if not isinstance(container, dict):
+                    continue
+                for k in keys:
+                    entry = container.get(k)
+                    if isinstance(entry, list):
+                        if found := _extract_model_ids(entry):
+                            return found
+                    elif isinstance(entry, dict):
+                        for sub in ("available_models", "models", "model_options"):
+                            if found := _extract_model_ids(entry.get(sub)):
+                                return found
+    if hasattr(og, "record"):
+        with contextlib.suppress(Fail, KeyError, TypeError, AttributeError):
+            rec = og.record(agent)
+            if isinstance(rec, dict):
+                for key in ("available_models", "models", "model_options"):
+                    if found := _extract_model_ids(rec.get(key)):
+                        return found
+    return []
+
+
+def _resolve_model_for_harness(
+    got: dict[str, tuple[Any, str]],
+    config: Any,
+    agent: str,
+    harness: str,
+    *,
+    explicit_model: str | None,
+    explicit_effort: str | None,
+    og: Omnigent | None = None,
+    host_id: str | None = None,
+    load_catalog: Callable[[], list[str] | None] | None = None,
+) -> dict[str, tuple[Any, str]]:
+    """Apply a role's default model from `loop.yml` only when it belongs to the harness being
+    started and is available in the target catalog (when exposed); otherwise fall back to a
+    compatible, available harness-specific default (`fallback` or `cloud.pools`), or fail fast
+    naming `--model` before launch (#5492)."""
+    if explicit_model:
+        return got
+    target = harness_for(harness) or harness_for(agent) or agent
+    target_fam = target_harness_family(agent, harness)
+    role_model, role_source = got["model"]
+    role_model_id = role_model.strip() if isinstance(role_model, str) else ""
+    role_harness = got.get("harness", (None, ""))[0]
+    role_harness_fam = target_harness_family(role_harness, role_harness) if role_harness else ""
+
+    def _in_catalog(candidate: str) -> bool:
+        if load_catalog is None:
+            return True
+        catalog = load_catalog()
+        if catalog is None:
+            return True
+        if candidate in catalog:
+            return True
+        if og is not None and re.fullmatch(r"claude-(sonnet|opus|haiku)-\d+(?:-\d+)*", candidate):
+            with contextlib.suppress(Fail):
+                return family_alias(og, agent, candidate, catalog, host_id) in catalog
+        return False
+
+    def _candidate_ok(candidate: str) -> bool:
+        return bool(
+            candidate
+            and model_compatible_with_harness(candidate, agent, harness)
+            and _in_catalog(candidate)
+        )
+
+    incompatible = bool(
+        role_model_id
+        and (
+            not model_compatible_with_harness(role_model_id, agent, harness)
+            or (role_harness_fam and target_fam and role_harness_fam != target_fam)
+        )
+    )
+    role_unavailable = bool(role_model_id and not incompatible and not _in_catalog(role_model_id))
+
+    fallback_entries, fb_layer = got.get("fallback", (None, ""))
+    has_target_fallback = any(
+        isinstance(entry, dict) and entry.get("harness") == target
+        for entry in (fallback_entries or [])
+    )
+    has_target_pool = False
+
+    def _find_harness_default() -> tuple[bool, str | None, str | None, str]:
+        nonlocal has_target_pool
+        for entry in fallback_entries or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("harness") != target:
+                continue
+            fb_model = entry.get("model")
+            fb_id = fb_model.strip() if isinstance(fb_model, str) else ""
+            if not fb_id:
+                continue
+            if _candidate_ok(fb_id):
+                return True, fb_id, entry.get("effort"), f"{fb_layer} fallback"
+        for pool in configured_cloud_pools(config):
+            matches_pool = target in (
+                pool.name,
+                harness_for(pool.harness_id),
+                harness_for(pool.agent),
+            ) or (harness and harness == pool.harness_id)
+            if matches_pool:
+                has_target_pool = True
+            pool_id = pool.model.strip() if isinstance(pool.model, str) else ""
+            if matches_pool and _candidate_ok(pool_id):
+                return True, pool_id, pool.effort, pool.source or "cloud.pools"
+        return False, None, None, ""
+
+    def _configured_incompatible_model() -> tuple[str, str] | None:
+        leaves_fn = getattr(config, "leaves", None)
+        if not callable(leaves_fn):
+            return None
+        for key, val, _src in leaves_fn():
+            if not (key.startswith("agents.") and key.endswith(".model")):
+                continue
+            if key.startswith("agents.verifier."):
+                continue
+            val_id = val.strip() if isinstance(val, str) else ""
+            if val_id and not model_compatible_with_harness(val_id, agent, harness):
+                return key, val_id
+        return None
+
+    if incompatible or role_unavailable:
+        found, fb_model, fb_effort, fb_source = _find_harness_default()
+        if found and fb_model:
+            updated = dict(got)
+            updated["model"] = (fb_model, fb_source)
+            updated["effort"] = (
+                (explicit_effort, "flag")
+                if explicit_effort
+                else (fb_effort, fb_source if fb_effort else "harness")
+            )
+            return updated
+        if incompatible:
+            mf = model_family(role_model_id) or role_harness_fam or "another harness"
+            raise Fail(
+                f"{role_source} model {role_model_id!r} ({mf}) is incompatible with harness {target}"
+                f" ({agent}), and loop.yml sets no compatible default model for {target}:"
+                f" pass --model <id> or configure a default for {target} in loop.yml"
+            )
+        catalog = load_catalog() if load_catalog is not None else None
+        listed_str = ", ".join(catalog) if catalog else "none"
+        raise Fail(
+            f"{role_source} model: {agent} lists no such model {role_model_id!r};"
+            f" it lists {listed_str}; pass --model <id> or configure a default for {target}"
+            " in loop.yml"
+        )
+
+    if not role_model_id:
+        found, fb_model, fb_effort, fb_source = _find_harness_default()
+        if found and fb_model:
+            updated = dict(got)
+            updated["model"] = (fb_model, fb_source)
+            if not explicit_effort and not got["effort"][0] and fb_effort:
+                updated["effort"] = (fb_effort, fb_source)
+            return updated
+        other = _configured_incompatible_model()
+        if has_target_fallback or has_target_pool or other is not None:
+            if other is not None:
+                detail = (
+                    f" (configured model {other[1]!r} at {other[0]} is incompatible with {target})"
+                )
+            elif has_target_fallback and has_target_pool:
+                detail = (
+                    f" (matching fallback and cloud.pools for {target} specify no usable model)"
+                )
+            elif has_target_pool:
+                detail = f" (matching cloud.pools for {target} specifies no usable model)"
+            else:
+                detail = f" (matching fallback for {target} specifies no usable model)"
+            raise Fail(
+                f"loop.yml sets no compatible default model for harness {target} ({agent})"
+                f"{detail}: pass --model <id> or configure a default for {target} in loop.yml"
+            )
+
+    return got
 
 
 def granted_mode(info: dict) -> str:
@@ -8195,7 +8822,7 @@ def start(
             agent == "claude"
             or (agent == "codex" and mode in (BYPASS, CODEX_DEFAULT))
             or (agy and mode == BYPASS)
-            or (cloud and mode in CLOUD_MODES)
+            or (harness == CLOUD_HARNESS and mode in CLOUD_MODES)
         )
 
     if cloud and not permission_mode and (named := os.environ.get("OMNIGENT_PERMISSION_MODE")):
@@ -8206,17 +8833,22 @@ def start(
         else:
             # the variable is often set for a host's native children: a cloud start takes its mode from the flag or its starter
             print(
-                f"OMNIGENT_PERMISSION_MODE={named} is not applied to a {harness} start;"
-                f" pass --permission-mode {' or '.join(CLOUD_MODES)} to set its mode",
+                f"OMNIGENT_PERMISSION_MODE={named} is not applied to a {harness} start"
+                + (
+                    f"; pass --permission-mode {' or '.join(CLOUD_MODES)} to set its mode"
+                    if harness == CLOUD_HARNESS
+                    else ""
+                ),
                 file=sys.stderr,
             )
-    # Neither flag nor variable: a Claude child takes its Claude starter's own mode. Neither flag: a cloud
+    # Neither flag nor variable: a Claude child takes its Claude starter's own mode. Neither flag: a claude-cloud
     # child (its own throwaway VM) takes any starter's, mapped to a cloud mode, so a lead that skips prompts
     # starts no child that stops on one (#3812). Any other harness keeps its own explicit opt-in (the agy
     # --role guard).
     claude_child = agent == "claude" and not os.environ.get("OMNIGENT_PERMISSION_MODE")
-    if not permission_mode and (claude_child or cloud):
-        inherited, from_sid = starter_mode(og, cloud=cloud)
+    claude_cloud = harness == CLOUD_HARNESS
+    if not permission_mode and (claude_child or claude_cloud):
+        inherited, from_sid = starter_mode(og, cloud=claude_cloud)
         if inherited:
             print(
                 f"permission mode {inherited} inherited from this session ({from_sid})",
@@ -8235,7 +8867,7 @@ def start(
             f" so a --role child blocks unattended; pass --permission-mode {BYPASS} to allow that"
         )
     # The flag was refused above, so a mode not applied here came from the environment (an inherited
-    # one is a Claude or cloud child's, always applied): the session starts in its harness's default stance,
+    # one is a Claude or claude-cloud child's, always applied): the session starts in its harness's default stance,
     # which a run counting on the mode is told (#987). Codex is left out: it starts in no-approvals
     # whatever the variable says, so there is nothing to tell.
     mode = permission_mode or (None if cloud else os.environ.get("OMNIGENT_PERMISSION_MODE"))
@@ -8259,6 +8891,26 @@ def start(
         lambda: job_attributes(role_name, brief, workspace or os.getcwd(), local, about),
         {"model": model, "effort": effort},
     )
+    catalog_loaded = False
+    catalog_models: list[str] | None = None
+    catalog_error: Fail | None = None
+
+    def _load_target_catalog() -> list[str] | None:
+        nonlocal catalog_loaded, catalog_models, catalog_error
+        if not catalog_loaded:
+            catalog_loaded = True
+            try:
+                catalog_models = og.models(agent, host_id)
+            except Fail as e:
+                # a current host answers an ACP harness with HTTP 501; an older one says "unsupported for harness" (#2797)
+                if e.status != 501 and "unsupported for harness" not in str(e):
+                    catalog_error = e
+                    catalog_models = None
+                else:
+                    found = _host_harness_models(og, agent, harness, host_id)
+                    catalog_models = found if found else None
+        return catalog_models
+
     if chosen is not None:
         # a verifier's candidate (verifier_candidates): its own entry's model and effort, never another harness's
         own_model, own_effort, own_source = chosen
@@ -8267,6 +8919,18 @@ def start(
         )
         got["effort"] = (
             (effort, "flag") if effort else (own_effort, own_source if own_effort else "harness")
+        )
+    else:
+        got = _resolve_model_for_harness(
+            got,
+            config,
+            agent,
+            harness,
+            explicit_model=model,
+            explicit_effort=effort,
+            og=og,
+            host_id=host_id,
+            load_catalog=_load_target_catalog,
         )
     (chosen, source), (picked, effort_source) = got["model"], got["effort"]
     print(
@@ -8277,14 +8941,13 @@ def start(
     model = chosen
     source = f"{source} model"
     if chosen:
-        try:
-            listed = og.models(agent, host_id)
-        except Fail as e:
-            # a current host answers an ACP harness with HTTP 501; an older one says "unsupported for harness" (#2797)
-            if e.status != 501 and "unsupported for harness" not in str(e):
-                raise Fail(
-                    f"{source}: can't read {agent}'s model list ({e}), so can't check it"
-                ) from e
+        refuse_incompatible_model(chosen, agent, harness, source)
+        listed_catalog = _load_target_catalog()
+        if catalog_error is not None:
+            raise Fail(
+                f"{source}: can't read {agent}'s model list ({catalog_error}), so can't check it"
+            ) from catalog_error
+        if listed_catalog is None:
             # An ACP agent's catalog comes from its own session/new, which the host can't ask
             # before a session exists; the agent refuses or ignores an id it doesn't take.
             print(
@@ -8292,6 +8955,8 @@ def start(
                 file=sys.stderr,
             )
             listed = [chosen]
+        else:
+            listed = listed_catalog
         try:
             named = family_alias(og, agent, chosen, listed, host_id)
         except Fail as e:
@@ -8512,7 +9177,9 @@ def start(
                 else:
                     raise failed(f"start failed: titles {title} to {name} are taken") from e
             break
-        if error:  # a timed-out create can have made the session: brief that one
+        if error:  # a create lost in transit can have made the session: brief that one
+            if not ambiguous(error):
+                raise failed(f"start failed: {error}") from error
             found = og.find(name, began, parentless)
             # the server can still be making a claude-cloud session on another host after the
             # timeout, so look again before a rerun creates a second one (#838)
@@ -8583,7 +9250,9 @@ def start(
             )
         # a lead's signature carries its session (`Impl: <signature> · Session: <link>`), so the one line it copies into
         # its PR body names the session behind the PR (#2825), a convention nothing gates on (#4679)
-        named = f" · Session: {og.base}/c/{sid}" if top_level and not pr else ""
+        named = (
+            f" · Session: {lead_link(og, sid, workspace, host_id)}" if top_level and not pr else ""
+        )
         full = f"AGENT_SIGNATURE={sig}{named}\n" + body
         text = message(full)
         if by_file:
@@ -10302,18 +10971,157 @@ def second_pass_refusal(og: Omnigent, label: str, head: str, first: dict) -> str
     return (
         f"PR {label} head {head[:12]} already has a verifier session, {og.base}/c/{first.get('id')}: {again}"
         " on an unchanged head repeats it. Read that session's report, push a fix and verify the new"
-        " head, or start the verifier on another harness (--harness)"
+        " head, post new evidence after a SATISFIED: no verdict, or start the verifier on another"
+        " harness (--harness)"
     )
 
 
-def briefed(og: Omnigent, sid: str) -> bool:
-    """Whether session ``sid`` started: its history holds an item past the opening ``resource_event`` (an ``error``
-    item, a runner that failed to launch, is no start), as ``started_late`` judges it. A history that can't be read
-    counts as started, so the guard that asks fails closed."""
+def _turn_ending_assistant_desc(
+    items_desc: list[dict], nxt: dict | None = None
+) -> tuple[bool, dict | None]:
+    """Scan a newest-first page ``items_desc`` for a completed assistant turn: a
+    ``phase="final_answer"`` message, or an unphased (not ``"commentary"``) assistant message
+    that ended a turn (at the end of non-``resource_event``/non-``reasoning`` items or followed
+    by a user message, not a mid-turn preamble before a tool call). Carries ``nxt`` (the
+    immediately following newer meaningful item) across page boundaries."""
+    for item in items_desc:
+        if item.get("type") in ("resource_event", "reasoning"):
+            continue
+        if item.get("type") == "message" and item.get("role") == "assistant":
+            phase = item.get("phase")
+            if phase == "final_answer":
+                return True, item
+            if phase != "commentary" and (
+                nxt is None or (nxt.get("type") == "message" and nxt.get("role") == "user")
+            ):
+                return True, item
+        nxt = item
+    return False, nxt
+
+
+def _turn_ending_assistant(items: list[dict]) -> bool:
+    """Whether chronological (oldest-first) ``items`` contain a completed assistant turn: a
+    ``phase="final_answer"`` message, or an unphased (not ``"commentary"``) assistant message
+    that ended a turn (at the end of non-``resource_event``/non-``reasoning`` items or followed
+    by a user message, not a mid-turn preamble before a tool call)."""
+    return _turn_ending_assistant_desc(list(reversed(items)))[0]
+
+
+def completed_pass(og: Omnigent, sid: str) -> bool:
+    """Whether archived session ``sid`` produced a completed assistant turn (``phase="final_answer"``
+    or a turn-ending unphased assistant reply, walking older history pages as needed). An archived
+    verifier that never got its brief (#4778), only emitted ``phase="commentary"`` messages, or
+    stalled after an unphased mid-turn preamble before a tool call (#5468) ran no pass. A history
+    (or any older page of it) that can't be read counts as a pass, so the guard fails closed."""
     try:
-        return any(i.get("type") not in ("resource_event", "error") for i in og.first_items(sid, 5))
+        after, nxt = "", None
+        while True:
+            page = og.older(sid, after)
+            data = page.get("data") or []
+            found, nxt = _turn_ending_assistant_desc(data, nxt)
+            if found:
+                return True
+            if not data or not page.get("has_more"):
+                return False
+            after = str(page.get("last_id") or data[-1].get("id") or "")
+            if not after:
+                return False
     except Exception:  # noqa: BLE001 - unread: counted as a pass
         return True
+
+
+def _pr_author_login(pull: Any) -> str | None:
+    """The non-empty PR author login from a GitHub pull object, else None."""
+    if not isinstance(pull, dict):
+        return None
+    user = pull.get("user")
+    if not isinstance(user, dict):
+        return None
+    login = user.get("login")
+    return login if isinstance(login, str) and login.strip() else None
+
+
+def _json_arrays(text: str) -> list[Any]:
+    """Decode ``gh api --paginate``'s concatenated JSON arrays; raises ``ValueError`` or ``TypeError`` on blank or
+    malformed JSON."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty JSON array response")
+    items: list[Any] = []
+    at, decoder = 0, json.JSONDecoder()
+    found = False
+    while at < len(text):
+        if text[at].isspace():
+            at += 1
+            continue
+        part, at = decoder.raw_decode(text, at)
+        if not isinstance(part, list):
+            raise TypeError("expected JSON array")
+        found = True
+        items.extend(part)
+    if not found:
+        raise ValueError("no JSON array in response")
+    return items
+
+
+def _parse_session_time(value: Any, parse_iso: Callable[[Any], datetime | None]) -> datetime | None:
+    """Parse an Omnigent session's ``created_at`` (ISO-8601 string with timezone or positive epoch seconds) to UTC,
+    else None (out-of-range epochs such as milliseconds or huge integers fail closed without raising)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            num = float(value)
+        except (ValueError, OverflowError, TypeError):
+            return None
+        if not math.isfinite(num) or num <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(num, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
+    return parse_iso(value)
+
+
+def evidence_reverify_timestamp(label: str, head: str) -> datetime | None:
+    """When PR ``label`` (``owner/name#N``) on ``head`` has a prior Codex verifier verdict ending ``SATISFIED: no``
+    (and no ``SATISFIED: yes`` verdict on ``head``) with a newly created trusted non-verifier PR evidence comment
+    posted strictly after every relevant verdict timestamp, return the newest such comment's UTC timestamp; otherwise
+    return None. Fails closed (returns None) whenever GitHub metadata cannot be read, validated, or parsed (#5470)."""
+    found = pr_label(label)
+    if not found or not head:
+        return None
+    shared = _load_verifier_pass()
+    if shared is None or not hasattr(shared, "evidence_reverify_at"):
+        return None
+    parse_arrays = getattr(shared, "parse_json_arrays", _json_arrays)
+    author_of = getattr(shared, "pr_author_login", _pr_author_login)
+    repo, number = found
+    try:
+        pull = json.loads(gh("api", f"repos/{repo}/pulls/{number}"))
+        if not isinstance(pull, dict):
+            return None
+        pull_head = pull.get("head", {}).get("sha") if isinstance(pull.get("head"), dict) else None
+        author_login = author_of(pull)
+        if not isinstance(pull_head, str) or pull_head != head:
+            return None
+        if not author_login:
+            return None
+        reviews = parse_arrays(gh("api", "--paginate", f"repos/{repo}/pulls/{number}/reviews"))
+        comments = parse_arrays(gh("api", "--paginate", f"repos/{repo}/issues/{number}/comments"))
+        logins = {author_login}
+    except (Fail, ValueError, KeyError, TypeError):
+        return None
+    try:  # the account running this: no answer only narrows who counts
+        logins.add(json.loads(gh("api", "user"))["login"])
+    except (Fail, ValueError, KeyError, TypeError):
+        pass
+
+    def writer(login: str) -> bool:
+        try:
+            got = gh("api", f"repos/{repo}/collaborators/{login}/permission", "--jq", ".permission")
+        except Fail:
+            return False
+        return bool(shared.can_write(got))
+
+    return shared.evidence_reverify_at(reviews, comments, head, logins, writer)
 
 
 def earlier_verifier_session(
@@ -10323,8 +11131,15 @@ def earlier_verifier_session(
     {} (#2987). A second Codex pass on an unchanged head repeats the first, and the review comment the other guard
     reads may not be posted yet, or ever. With ``harness``, a session known to run on another harness is no earlier
     pass: a cross-family pass may follow a same-family fallback on one head (#4566); a session whose harness can't be
-    read still counts. An archived session that never got its brief (``briefed``) ran no pass (#4778); a live one
-    still counts, since its start may be briefing it now. Sessions that can't be listed are none known."""
+    read still counts. An archived session whose status is ``awaiting_approval`` or that never produced a completed
+    assistant turn (``completed_pass``: ``phase="final_answer"`` or a turn-ending unphased reply, not
+    ``phase="commentary"`` or a mid-turn preamble before a tool call) ran no pass (#4778, #5468); a live one still
+    counts, since its start may be briefing it or waiting for approval now. When every earlier pass on ``head`` is
+    archived, every recorded Codex verdict on ``head`` has a valid timestamp, the latest ended ``SATISFIED: no``
+    (never ``SATISFIED: yes``, including ``same-family``), and a newly created trusted non-verifier PR evidence comment
+    was posted strictly after every verdict timestamp and strictly after every earlier completed session's valid
+    ``created_at``, a fresh evidence-only re-verify pass is permitted (#5470); missing/unparseable session timestamps
+    or unreadable/incomplete PR metadata fail closed. Sessions that can't be listed are none known."""
     try:
         page = og.call(
             "GET", "/v1/sessions?kind=any&include_archived=true&include_side_chats=true&limit=1000"
@@ -10341,13 +11156,27 @@ def earlier_verifier_session(
         and (not harness or harness_of_session(s) in ("", harness_for(harness)))
     ]
     found.sort(key=lambda s: (str(s.get("created_at") or ""), str(s.get("id"))))
+    completed: list[dict] = []
     for s in found:
         # with ``own`` (a session this start just made, not briefed yet): one named is another only when it came first
         if s.get("id") == own:
-            return {}
+            break
         # ponytail: an unbriefed live session is a start in flight, so creation order arbitrates two starts as before;
         # one whose archive failed blocks the head until reaped. Upgrade: a server-side claim on the head.
-        if not s.get("archived") or briefed(og, str(s.get("id"))):
+        if not s.get("archived"):
+            return s
+        if str(s.get("status")) != "awaiting_approval" and completed_pass(og, str(s.get("id"))):
+            completed.append(s)
+    if not completed:
+        return {}
+    evidence_at = evidence_reverify_timestamp(label, head)
+    if evidence_at is None:
+        return completed[0]
+    shared = _load_verifier_pass()
+    parse_iso = getattr(shared, "parse_timestamp", lambda _: None)
+    for s in completed:
+        created = _parse_session_time(s.get("created_at"), parse_iso)
+        if created is None or created >= evidence_at:
             return s
     return {}
 
@@ -11869,6 +12698,12 @@ def parser() -> argparse.ArgumentParser:
         default="",
         help="Omnigent server URL to act on; default: this session's ($RUNNER_SERVER_URL), else the one login",
     )
+    ap.add_argument(
+        "--roles-file",
+        type=Path,
+        default=None,
+        help="Path to file-based role routing directory (roles.json / roles.yml) for role:<name> resolution",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("run", "start"):
         p = sub.add_parser(
@@ -12092,6 +12927,28 @@ def parser() -> argparse.ArgumentParser:
         choices=("steer", "queue_on_idle"),
         default=None,
         help="delivery mode for the message event (default: server default)",
+    )
+    p.add_argument(
+        "--roles-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Path to file-based role routing directory (roles.json / roles.yml)",
+    )
+    p = sub.add_parser(
+        "resolve-role",
+        description="resolve a role:<name> routing target via Omnigent alias or file-based role directory",
+    )
+    p.add_argument("target", help="role:<name> target (or raw session id)")
+    p.add_argument(
+        "--roles-file",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="Path to file-based role routing directory (roles.json / roles.yml)",
+    )
+    p.add_argument(
+        "--standalone",
+        action="store_true",
+        help="resolve strictly from the file-based role directory without querying Omnigent",
     )
     p = sub.add_parser("broadcast", description="relay one message file to many sessions at once")
     p.add_argument("message", help="the message, a file or the text itself; it owes no report")
@@ -12675,7 +13532,18 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             )
             sys.stdout.write(body)
             return 0
+        if args.cmd == "resolve-role":
+            roles_file = getattr(args, "roles_file", None)
+            og_client: Omnigent | None = None
+            if not args.standalone:
+                try:
+                    og_client = Omnigent(args.server) if args.server else Omnigent()
+                except (Fail, OSError):
+                    og_client = None
+            print(resolve_role_target(args.target, og_client, roles_file=roles_file))
+            return 0
         og = Omnigent(args.server) if args.server else Omnigent()
+        og.roles_file = getattr(args, "roles_file", None)
         if args.cmd in ("send", "relay"):
             og.expires = args.expires
             og.delivery = args.delivery
@@ -12715,8 +13583,11 @@ def command(argv: list[str] | None, ended: dict[str, str]) -> int:
             ok, line = host_capacity(og, target, name, cpu=not args.cloud)
             print(unchecked(name, line) if ok is None else f"{name}: {line}")
             return 1 if ok is False else 0
-        if args.cmd in ("relay", "send", "report"):
+        if args.cmd in ("relay", "send", "report", "owner-said", "withdraw", "approve", "wait"):
             sid = args.session = og.session_id(args.session)
+        if args.cmd == "broadcast":
+            args.include = [og.session_id(s) for s in args.include]
+            args.exclude = [og.session_id(s) for s in args.exclude]
         if args.cmd == "status":
             args.sessions = [og.session_id(s) for s in args.sessions]
         if args.cmd == "usage":

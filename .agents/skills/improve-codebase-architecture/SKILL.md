@@ -36,7 +36,7 @@ Write one self-contained HTML file to `<tmpdir>/architecture-review-<timestamp>.
     <script src="https://cdn.tailwindcss.com"></script>
     <script type="module">
       import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
-      mermaid.initialize({ startOnLoad: true, theme: "neutral", securityLevel: "loose" });
+      mermaid.initialize({ startOnLoad: true, theme: "neutral" });
     </script>
     <style>
       /* small custom layer for things Tailwind doesn't cover cleanly */

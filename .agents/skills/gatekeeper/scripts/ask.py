@@ -286,16 +286,7 @@ class LocalStore:
 def installed_adapter() -> Path | None:
     """The adapter another package ships as `scripts/ask_store_adapter.py` in one of its skills: looked for by file
     name, in the places a sibling skill is installed (_installed.py), naming no package."""
-    own = HERE.parent
-    plugin = own.parent.parent
-    root = plugin.parent
-    folders = sorted(own.parent.glob("*"))
-    folders += sorted(root.glob("[!.]*/skills/*")) + sorted(root.glob(".agents/plugins/*/skills/*"))
-    if (plugin / installed.PLUGIN).is_file() and not (root / installed.MARKETPLACE).is_file():
-        folders += installed.newest(root.parent.glob("[!.]*/[!.]*/skills/*"))
-    cache = Path.home() / ".claude" / "plugins" / "cache"
-    folders += installed.newest(cache.glob("[!.]*/[!.]*/[!.]*/skills/*"))
-    for folder in folders:
+    for folder in (*installed.in_tree_folders(), *installed.cached_folders()):
         script = folder / "scripts" / ADAPTER
         if script.is_file() and installed.usable(folder):
             return script

@@ -54,12 +54,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 
@@ -726,14 +727,104 @@ def run_command(
     return int(found.group(1))
 
 
-def check(path: str = ".", say: Out | None = None) -> int:
-    """Whether ``run`` can run here: a cloud environment (``resolve``), a clean pushed HEAD. One line per finding; 0 when
-    it can. It pins nothing."""
+AGY_CLOUD_FALSY = frozenset({"", "0", "false", "no", "off"})
+AGY_REQUIRED_TOOLS = ("git", "python3", "gh")
+AGY_PRESET_SDK_VARS = (
+    "ANDROID_HOME",
+    "JAVA_HOME",
+    "GOPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "FLUTTER_HOME",
+    "DOTNET_ROOT",
+)
+
+
+def is_agy_cloud(env: Mapping[str, str] | None = None) -> bool:
+    """Whether this process is running inside an Antigravity cloud VM (``agy-cloud``).
+
+    Requires a positive cloud-VM signal: ``ANTIGRAVITY_CLOUD`` set to a truthy value
+    (rejecting empty/whitespace and ``0``/``false``/``no``/``off``) or ``JULES_SESSION_ID``
+    non-empty. Local desktop/CLI markers such as ``/opt/antigravity`` or
+    ``ANTIGRAVITY_APP_DATA_DIR`` alone do not trigger ``agy-cloud`` mode.
+    A Claude Code session (``CLAUDECODE`` or ``CLAUDE_CODE_REMOTE`` set) is never
+    treated as ``agy-cloud``.
+    """
+    environ = os.environ if env is None else env
+    if environ.get("CLAUDECODE") or environ.get("CLAUDE_CODE_REMOTE"):
+        return False
+    cloud_flag = environ.get("ANTIGRAVITY_CLOUD", "").strip().lower()
+    if cloud_flag not in AGY_CLOUD_FALSY:
+        return True
+    return bool(environ.get("JULES_SESSION_ID", "").strip())
+
+
+def check_agy_cloud(
+    path: str = ".",
+    say: Out | None = None,
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> int:
+    """Run local VM diagnostics on an ``agy-cloud`` VM: validate checkout and required baseline
+    tools, and print advisory notes for any preset VM SDK env vars.
+
+    Does not require a Claude Code login, ``claude`` CLI, or ``.claude/settings.local.json`` pin.
+    """
     say = say or Out()
+    environ = os.environ if env is None else env
+    try:
+        root = checkout(path)
+        branch = _run("git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        head = _run("git", "-C", str(root), "rev-parse", "HEAD").stdout.strip()
+        missing = [tool for tool in AGY_REQUIRED_TOOLS if not which(tool)]
+        if missing:
+            raise Refused(
+                f"missing required tools on agy-cloud VM: {', '.join(missing)};"
+                " install required CLI tools explicitly in your setup or gate script"
+            )
+    except (Refused, OSError, subprocess.CalledProcessError) as e:
+        say(f"claude-cloud check: {e}", err=True)
+        return 1
+    preset = []
+    for var in AGY_PRESET_SDK_VARS:
+        val = environ.get(var, "").strip()
+        if val:
+            try:
+                Path(val).stat()
+                suffix = ""
+            except FileNotFoundError:
+                suffix = " (missing)"
+            except OSError:
+                suffix = " (unavailable)"
+            preset.append(f"{var}={val}{suffix}")
+    if preset:
+        say(
+            f"claude-cloud check: note: preset VM env vars ({', '.join(preset)});"
+            " setup and gate scripts should explicitly export project-owned SDK paths"
+        )
+    ref_label = "detached" if branch == "HEAD" else branch
+    say(f"claude-cloud check: ok, agy-cloud VM, {ref_label} at {head[:12]}")
+    return 0
+
+
+def check(
+    path: str = ".",
+    say: Out | None = None,
+    env: Mapping[str, str] | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    agy_cloud: bool = False,
+) -> int:
+    """In Claude mode, checks whether ``run`` can run here (a Claude cloud environment via
+    ``resolve`` and a clean pushed HEAD). On an ``agy-cloud`` VM (or with ``agy_cloud=True``),
+    runs a local VM diagnostic (checkout, baseline tools, and advisory preset SDK env var notes).
+    One line per finding; 0 on pass. It pins nothing."""
+    say = say or Out()
+    if agy_cloud or is_agy_cloud(env=env):
+        return check_agy_cloud(path=path, say=say, env=env, which=which)
     try:
         root = checkout(path)
         refuse_unlisted(root)
-        env, found = resolve(root, _run, say)
+        env_id, found = resolve(root, _run, say)
         branch = _run("git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         head = _run("git", "-C", str(root), "rev-parse", "HEAD").stdout.strip()
         if branch == "HEAD":
@@ -742,7 +833,7 @@ def check(path: str = ".", say: Out | None = None) -> int:
     except (Refused, OSError, subprocess.CalledProcessError) as e:
         say(f"claude-cloud check: {e}", err=True)
         return 1
-    say(f"claude-cloud check: ok, environment {env} ({found}), {branch} at {head[:12]}")
+    say(f"claude-cloud check: ok, environment {env_id} ({found}), {branch} at {head[:12]}")
     return 0
 
 
@@ -872,8 +963,18 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument(
         "--checkout", default=".", help="the checkout to run on (default: the current one)"
     )
-    sub.add_parser("check", help="say whether `run` can run in this checkout").add_argument(
-        "--checkout", default="."
+    check_help = (
+        "in Claude mode, check whether `run` can run here; on an `agy-cloud` VM"
+        " (or with `--agy-cloud`), run local VM diagnostics (SDK path notes are advisory)"
+    )
+    c = sub.add_parser("check", help=check_help, description=check_help)
+    c.add_argument(
+        "--checkout", default=".", help="the checkout to check (default: the current one)"
+    )
+    c.add_argument(
+        "--agy-cloud",
+        action="store_true",
+        help="run local agy-cloud VM diagnostics instead of Claude cloud `run` readiness",
     )
     r.add_argument("command", nargs=argparse.REMAINDER)
     args = p.parse_args(argv)
@@ -885,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
             words[0] if len(words) == 1 else shlex.join(words), args.timeout, args.checkout
         )
     if args.cmd == "check":
-        return check(args.checkout)
+        return check(args.checkout, agy_cloud=args.agy_cloud)
     if args.cmd == "setup":
         return setup(args.secret_as_variable, proof=not args.no_proof)
     return start(args.task_file, args.branch)

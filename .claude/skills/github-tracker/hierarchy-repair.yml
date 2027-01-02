@@ -1,0 +1,41 @@
+# Pack template: copy to .github/workflows/hierarchy-repair.yml in adopting repositories (#5777).
+# Repairs missing native parent links on newly opened issues; never refuses creation.
+name: hierarchy repair
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hierarchy-repair
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  repair:
+    if: "!github.event.issue.pull_request"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Repair missing native parent link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          for dir in github/skills/github-tracker .agents/skills/github-tracker .claude/skills/github-tracker; do
+            if [ -f "$dir/scripts/hierarchy_repair.py" ]; then
+              uv run "$dir/scripts/hierarchy_repair.py" "$ISSUE_NUMBER"
+              exit 0
+            fi
+          done
+          echo "::warning title=hierarchy repair::hierarchy_repair.py not found in checkout"

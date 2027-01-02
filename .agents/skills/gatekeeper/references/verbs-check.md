@@ -54,16 +54,17 @@ label is anyone's with triage rights, so `approved:merge` there is no go, nor is
 an `owner` status an older gate wrote from the label (marked as from it). On a change whose level asks no go the
 label means nothing. Risk is a rating, and the policy's `risk.levels` say what each level asks (rating, levels): `high` is
 `risk:high` on the PR or an issue it names, or a risk rule matching (below); `critical` a path its rule names
-(below); `low` anything else. Each level asks `policy` or `approval` of the spec and `gates`, `go` (a person's go on the
+(below), or a one-way change (`Door: one-way` in the PR body or the newest verifier report), whose merge always asks an
+approver's explicit yes on the exact head (verbs-approvals.md, A one-way change); `low` anything else. Each level may set a `spec` value of its own (omitted, the top level's) and asks `gates`, `go` (a person's go on the
 head, as above) or `approval` (an explicit go on the head, into any branch, no label counting) of
-the merge; the merge takes the strictest any of its terms asks. The defaults are `low` {policy, gates}, `high`
-{policy, go}, or under `spec.auto: true` {approval, gates}, and `critical` {policy, approval}. A term the spec's hold never
+the merge; the merge takes the strictest any of its terms asks. By default each level takes the top level's
+`spec`, and merges ask `low` `gates`, `high` `go` and `critical` `approval`. A term the spec's hold never
 reads (the label, a revert, the `verifier` term) rates the change only after its spec was approved, and asks
-`go` where its level asks `approval` of the spec and `gates` of the merge, since the owner never saw that rating.
+`go` where its level asks `approval` or a list of the spec and `gates` of the merge, since the owner never saw that rating.
 `check merge` and `land` print the level and the merge action on stderr (`PR #7: risk: high (<why>); merge: go`). When
 the gate rates a change high or critical, `check merge` and `land` add `risk:high` to the PR, reporting a failure to
 add it and carrying on, except for a term the label, read back as a `high` rating after the spec, would ask more of:
-by default a rule that held the spec under `spec.auto: true`, whose level is {approval, gates}. On a PR into a feature branch (any base but the repository's default branch)
+that is, a rule that held the spec at a level asking `spec: approval` and `merge: gates`. On a PR into a feature branch (any base but the repository's default branch)
 `approved:merge` added after the head was pushed is a go too, the push time being GitHub's repository activity for
 the head branch; a label added before the push is no go, and the approvals workflow removes it on `synchronize`. There
 the label counts when a person added it (the label event's actor; a bot's never counts). A PR from a branch

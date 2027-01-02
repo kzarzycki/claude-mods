@@ -45,6 +45,27 @@ names the command that records it. `land <pr>` on a draft marks it ready, never 
 waits for the lock, so the holder's next batch includes it; while the checks that starts are required, it waits (exit 3).
 `land` takes several PRs: each named draft is marked ready the same way, and by default only the named PRs are candidates (leaving every other PR untouched: not marked ready, commented on, evicted or merged). `--only` is accepted for backward compatibility (and without a PR exits 2); pass `--all` (or omit PR numbers) to batch-land every landable PR into the base (`--only` and `--all` together exit 2).
 The check of each PR (`landable`) writes nothing to GitHub: `land`'s own path marks a ready draft ready and adds `risk:high`, so a probe that only reads never readies a draft.
+Each candidate needs a pass record on its own head, the one `affected-tests --record` writes (else `local-ci
+--record`, where the project has no narrowed run), or a combined run's (below). A head with neither is left out.
+
+**Combined runs** (`batch-run <pr>...`, local queue only): one run proves several waiting PRs that land together, so
+they cost about what one PR holding the same changes would. It merges the heads onto the base's tip in number order,
+in a throwaway worktree, leaving out by name one that conflicts; it selects steps and affected tests once from that
+commit and runs each once, then pushes the pass records as usual plus, per member head, a ref
+`refs/loop/batch/<head>-<commit>` (branch `loop-batch/...` where the ref is refused) naming the combined commit, whose
+merge commits name the members. A red run pushes nothing and runs the two halves separately, down to single PRs; a
+machine fault (`checks.not_ready_exit`) ends it. A green, complete run deletes each member head's refs to earlier
+combined commits, which it replaced, where origin lets it. `land` judges the newest combined commit of a head first,
+stops at the first that holds, and judges each commit's records once per invocation, so under `--wait` a record pushed
+later for a commit already judged counts from the next `land`. It exits 0 when every named PR is recorded, else 1. A step left for
+a host leaves the run incomplete: run it there with the same PRs while the base's tip is the same, since the combined
+commit is built the same way and its recorded passes are reused. `land` takes a combined record only when every
+member lands in the same `land` at the recorded head, or is on the base already, and names the missing or moved PR
+otherwise; a PR dropped from the batch (a refused proof, `pre_land`, a conflict) drops those that relied on it. A moved
+base is treated as for a head's own record. It runs no acceptance test, verdict or `land.head_proof`, which stay per PR.
+In a shallow clone, `batch-run` first deepens (as `local-ci` does, verbs-records.md) until the base's tip and every member
+head have a merge base with each other, so a PR forked further back than the clone's depth still merges.
+
 A named PR that is no candidate (or is closed, or targets another base than the first's) is left out and says why, and the rest still land: a missing proof exits 1,
 a wait for the owner or a pending required check 3, a red required check 1; with several PRs named the exit is the worst of them, 1 over 3 over 0.
 A named PR missing a required check, or a named draft, that GitHub reports conflicting exits 1 with the fix, `merge

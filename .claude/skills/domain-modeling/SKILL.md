@@ -15,6 +15,7 @@ A repo with a single [bounded context](https://martinfowler.com/bliki/BoundedCon
 
 - Call out a term that conflicts with `GLOSSARY.md` as soon as it is used.
 - Propose one canonical word for a vague or overloaded term ("account": the Customer or the User?).
+- Qualify a generic noun (action, event, status, type) with the concept that owns it when it would mean two things in one context (**Message Action**, not **Action**); across contexts leave it bare, since the context already qualifies it.
 - Probe the boundaries between concepts with concrete edge-case scenarios.
 - Check claims about how the system works against the code, and surface contradictions.
 - Write each resolved term into `GLOSSARY.md` when it settles rather than batching at the end, in the format of [GLOSSARY-FORMAT.md](./GLOSSARY-FORMAT.md). It is a glossary only: no implementation details, spec, or scratch notes.

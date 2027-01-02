@@ -12,10 +12,11 @@ Run one command in a Claude cloud session and get its exit code back. It needs t
 
 | Command | Does |
 |---|---|
-| `python3 scripts/claude_cloud.py check [--checkout DIR]` | says whether `run` can run here: a cloud environment, a clean pushed HEAD; exits 0 when it can and changes nothing |
+| `python3 scripts/claude_cloud.py check [--checkout DIR] [--agy-cloud]` | in Claude mode, says whether `run` can run here (a cloud environment and a clean pushed HEAD); on an `agy-cloud` VM (or with `--agy-cloud`), runs a local VM diagnostic (checkout, baseline tools, and advisory preset SDK env var notes); exits 0 on pass and changes nothing |
 | `python3 scripts/claude_cloud.py run [--checkout DIR] [--timeout S] -- <command...>` | runs the command in a cloud session on HEAD, prints the last 30 lines of its output and exits with its code; **125** when the cloud route itself failed or was refused (a command's own code is never 125 here) |
 | `python3 scripts/claude_cloud.py setup [--secret-as-variable] [--no-proof]` | makes or updates the project's cloud environment from the committed `.claude/claude-cloud-environment.json`, pins the checkout to it (the untracked `.claude/settings.local.json`) and proves it with one run |
 | `python3 scripts/claude_cloud.py start <task file> [--branch <b>]` | starts a cloud session on a task with no terminal; its results come back through the branch and its PR |
+| `python3 scripts/gate_queue_brief.py --repo <owner>/<repo> --gate-command <cmd> --pr <n>=<sha>...` | renders a parameterized multi-PR merge-check (cloud gate) queue brief for an `agy-cloud` session (see `references/agy-cloud-gate-queue.md`); always pass `--model <model>` explicitly when launching the session |
 
 `start`, `run` and `setup` send the checkout to Claude, so where the omnigent-agents skill is installed they refuse before
 anything is launched or changed when its `harnesses:` list, read for that checkout, leaves `claude` out, or with no list
@@ -57,3 +58,18 @@ ignore_branches: [spike/*]  # fnmatch globs of branches whose heavy runs stay on
 ```
 
 It reads no loop config and no Omnigent setting, so a project without the loop gets its heavy runs sent to the cloud too.
+
+## Antigravity cloud VMs (`agy-cloud`)
+
+Antigravity cloud VMs (`agy-cloud`) differ from Claude cloud VMs (`claude-cloud`) in both preinstalled tooling and preset environment variables. Repo setup scripts (`.agents/scripts/cloud-setup.sh`) and gate scripts that run across both cloud harnesses must follow two rules:
+
+- **Install required CLI tools explicitly.** Common utilities preinstalled on Claude cloud VMs (for example `bc`) may be absent on `agy-cloud` VMs. Never assume a CLI utility is preinstalled — install every tool your setup or gate script calls explicitly.
+- **Set and export project-owned SDK/tool paths explicitly.** `agy-cloud` VMs pre-populate VM-level tool and SDK variables (for example `ANDROID_HOME=/opt/android-sdk`, `JAVA_HOME`, `GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `FLUTTER_HOME`, `DOTNET_ROOT`) that can override a project's own SDK installation path. Always set and `export` project-owned SDK/tool paths explicitly in setup and gate scripts rather than trusting preset VM environment variables.
+
+### Environment check on `agy-cloud`
+
+In Claude mode, `check` predicts whether `run` can launch a Claude cloud session. When `python3 scripts/claude_cloud.py check [--checkout DIR] [--agy-cloud]` runs inside an `agy-cloud` VM (detected from a truthy `ANTIGRAVITY_CLOUD` or non-empty `JULES_SESSION_ID` when not in a Claude Code session) or with `--agy-cloud`, it instead runs a local VM diagnostic: it validates the git checkout and required baseline tools (`git`, `python3`, `gh`) and prints an advisory note listing any preset VM SDK environment variables (and whether each path is missing or unavailable) so scripts know to override them. It does not require a Claude Code login, `claude` CLI, or `.claude/settings.local.json` pin.
+
+### Turn boundaries on multi-item queues
+
+Any cloud session working a multi-item queue over an ACP bridge **MUST** end its turn cleanly between items — never stay inside one mega-turn polling background scripts — so queued steers and priority updates reach the model promptly at turn boundaries.
