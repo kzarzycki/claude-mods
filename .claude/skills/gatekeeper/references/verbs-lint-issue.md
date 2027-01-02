@@ -28,6 +28,12 @@ An issue created before `issue_lint.since` is reported exempt, `since:<date>`, i
 A `## Spec` comment is found as the gate finds it (`issue_lint.first_line`: a leading `> 🤖 AI` line with any
 words after it skipped, CRLF read as LF), so `spec_sha256` and `approve spec` always name the same text.
 
+### Title (INT-003)
+
+A warning, at either stage: the title's clause, after an optional `E18 —` or `E07-03 ·` ticket number and a one-word
+`<area>:`, opens with a verb of `issue_lint.py`'s `IMPERATIVES` (an optional `re-` aside). Add a verb the list lacks
+there. A `Flaky:` or `Nightly red` title is exempt, as is an empty one (INT-001's). `--strict` turns it into exit 1.
+
 ### Framing (FRM-001)
 
 The spec of a `kind:enhancement` of `size:M`, `size:L` or `size:XL` (an epic's too) needs a `## Framing` section with
@@ -40,8 +46,8 @@ issues through, since adding the section to one voids its approval.
 
 `approve spec <n>` (before it posts `Approved: spec` or adds the label) and `check build` (on every issue the PR
 closes, or the one `--issue <n>` names) lint each spec at the `spec` stage under the `issue_lint` section of the
-base's policy (policy.md), the labels checked against `tracker:`'s as `lint-issue <n>` checks them. `mode: off`,
-the default, runs nothing. `warn` prints each finding on stderr, `#<n>: issue_lint <severity> <rule>: <message>`, and
+base's policy (policy.md), the labels checked against `tracker:`'s as `lint-issue <n>` checks them. `mode: off`
+runs nothing. `warn`, the default (#5776), prints each finding on stderr, `#<n>: issue_lint <severity> <rule>: <message>`, and
 changes no exit code. `enforce` makes each error a refusal on stdout in the same words, then one line naming
 `lint-issue <n>` to recheck: `approve spec` exits 1 posting nothing and adding no label, `check build` exits 1 among
 its other refusals and claims nothing; a warning still goes to stderr. An issue created before `issue_lint.since` (both read as instants in UTC, an offset honoured) gets

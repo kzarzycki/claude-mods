@@ -5,7 +5,7 @@
 # ///
 """Issue authoring (github-tracker): create, edit or spec a GitHub issue, linted before it is posted.
 
-    uv run scripts/issue.py create --title <t> (--body <b> | --body-file <f>) [--label <l>...] [--stage S] [--strict] [--dry-run]
+    uv run scripts/issue.py create --title <t> (--body <b> | --body-file <f>) [--label <l>...] [--parent <n>] [--stage S] [--strict] [--dry-run]
     uv run scripts/issue.py edit <n> [--title <t>] [--body <b> | --body-file <f>] [--add-label <l>...]
                                      [--remove-label <l>...] [--stage S] [--strict] [--dry-run]
     uv run scripts/issue.py spec <n> (--body <b> | --body-file <f>) [--comment] [--strict] [--dry-run]
@@ -126,6 +126,11 @@ def plan(args: argparse.Namespace, body: str | None) -> Plan:
             f"body={body or ''}",
         ]
         call += [arg for label in labels for arg in ("-f", f"labels[]={label}")]
+        parent = getattr(args, "parent", None)
+        if parent is not None:
+            if parent < 1:
+                raise Refused("--parent must be a positive issue number")
+            return item, [[*call, "--jq", "{html_url, id}"]]
         return item, [[*call, "--jq", ".html_url"]]
     item = current(args.number)
     path = f"{REPO}/issues/{args.number}"
@@ -224,9 +229,48 @@ def run(args: argparse.Namespace) -> int:
         print("issue.py: posting anyway; fix the lines above, or --strict refuses", file=sys.stderr)
     if refused:
         return 1
+    parent = getattr(args, "parent", None) if args.command == "create" else None
     if args.dry_run:
         for call in calls:
             print("would run: " + shlex.join(["gh", *call]))
+        if parent is not None:
+            link_call = [
+                "api",
+                "-X",
+                "POST",
+                f"{REPO}/issues/{parent}/sub_issues",
+                "-F",
+                "sub_issue_id=<created_issue_id>",
+                "--silent",
+            ]
+            print("would run: " + shlex.join(["gh", *link_call]))
+        return 0
+    if parent is not None:
+        raw = gh(*calls[0]).strip()
+        created = json.loads(raw)
+        url = str(created.get("html_url") or "").strip()
+        if url:
+            print(url)
+        sub_id = created.get("id")
+        if not isinstance(sub_id, int):
+            raise Refused(f"created issue response lacked integer id for --parent #{parent}")
+        try:
+            gh(
+                "api",
+                "-X",
+                "POST",
+                f"{REPO}/issues/{parent}/sub_issues",
+                "-F",
+                f"sub_issue_id={sub_id}",
+                "--silent",
+            )
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or "").strip() or str(exc)
+            print(
+                f"issue.py: created {url or f'issue id {sub_id}'}, but linking to --parent #{parent} failed (only the parent link is missing): {err}",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     for call in calls:
         if out := gh(*call).strip():
@@ -255,6 +299,11 @@ def main(argv: list[str]) -> int:
             "--dry-run", action="store_true", help="check, print the gh calls, post nothing"
         )
     create.add_argument("--label", action="append")
+    create.add_argument(
+        "--parent",
+        type=int,
+        help="optional parent issue number to link natively as a sub-issue",
+    )
     edit.add_argument("--add-label", action="append")
     edit.add_argument("--remove-label", action="append")
     for sub in (create, edit):

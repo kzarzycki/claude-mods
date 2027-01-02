@@ -169,6 +169,18 @@ def run_gh(*args: str, stdin: str | None = None) -> str:
     return done.stdout
 
 
+def job_log(gh: Callable[..., str], repo: str, job: str) -> str:
+    """An Actions job's log, read through ``gh``. gh >= 2.108 prints a log holding terminal escapes only with
+    ``--allow-escape-sequences``, which an older gh refuses as an unknown flag."""
+    path = f"repos/{repo}/actions/jobs/{job}/logs"
+    try:
+        return gh("api", path, "--allow-escape-sequences")
+    except Exception as e:  # each caller's gh raises its own type
+        if "unknown flag: --allow-escape-sequences" not in str(e):
+            raise
+        return gh("api", path)
+
+
 def write(env: dict[str, str], gh: Callable[..., str], out=sys.stdout) -> int:
     """The workflow's whole job for one Mergify comment, given by ``env`` (see the module docstring): read it as a
     queue entry, read the failing jobs' logs through ``gh``, and post the record once. 0 when it posted or had
@@ -198,7 +210,7 @@ def write(env: dict[str, str], gh: Callable[..., str], out=sys.stdout) -> int:
     entry["tests"], unread = [], []
     for name, _, job in entry["checks"]:
         try:
-            log = gh("api", f"repos/{repo}/actions/jobs/{job}/logs")
+            log = job_log(gh, repo, job)
         except RuntimeError as e:  # gone or unreadable: the check's name stands for it
             print(f"job {job} ({name}) log not read: {e}", file=out)
             unread.append(name)

@@ -4,6 +4,15 @@ Issue bodies and milestone descriptions are read twice: by the owner, to accept 
 
 Voice: plain technical English, short sentences, bullets over lists-in-sentences, a term the reader may not know gets a short reminder in brackets the first time. No openers, no sentences about the text itself, no aphorisms. If the owner has a writing-style guide, it governs the voice; this file governs the structure.
 
+Titles are imperative (`<area>: <Verb> ...`, `<Verb> ...`, `Exx-yy · <Verb> ...`): they name the change to make. A bug
+opens with a repair verb (`Fix`, `Stop`, `Prevent`), the rest with a build or change verb (`Add`, `Support`, `Move`).
+Bare declarative titles are banned, since a reader can't tell a broken state from a wanted one.
+
+- Good: `E07-03 · Stop duplicate connections on reconnect`, `android: add push notifications`.
+- Bad: `A reconnect opens a second connection`, `Push notifications arrive while the app is closed`.
+
+The loop's own `Flaky:` and `Nightly red` titles are exempt.
+
 Fixed sections, same titles, same order, every time. An empty section says "none" instead of disappearing — a missing section reads as forgotten.
 
 Reference numbers (finding ids, other issues) always come with a plain phrase: *duplicate WebSocket connection (CH03)*.

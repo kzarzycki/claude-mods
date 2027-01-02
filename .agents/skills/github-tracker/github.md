@@ -12,7 +12,7 @@ those skills' folders, wherever the host installed them.
 Create, edit and spec an issue with `uv run <this skill's folder>/scripts/issue.py`, so its text is
 checked before GitHub keeps it:
 
-- Create: `issue.py create --title "..." (--body "..." | --body-file <f>) --label kind:<kind> --label area:<component>`
+- Create: `issue.py create --title "..." (--body "..." | --body-file <f>) --label kind:<kind> --label area:<component> [--parent <n>]` (optional `--parent` links the new issue natively as a sub-issue; never required)
 - Edit: `issue.py edit <number> [--title "..."] [--body "..." | --body-file <f>] [--add-label ...] [--remove-label ...]`
 - Spec: `issue.py spec <number> (--body "..." | --body-file <f>)` replaces the body; `--comment` posts it as a
   comment whose first line is `## Spec`, added when the text lacks it.
@@ -45,7 +45,12 @@ The rules it holds:
   No parent yet:
   `gh api graphql -f p=<parent id> -f s=<sub-issue id> -f query='mutation($p:ID!,$s:ID!){addSubIssue(input:{issueId:$p,subIssueId:$s}){subIssue{parent{number}}}}'`.
   Already that parent: done. Another parent: it belongs to that epic; `replaceParent:true`
-  moves it only when that one is wrong.
+  moves it only when that one is wrong — an automated triage-inbox parent placed by
+  `hierarchy-repair.yml` is always replaced when linking to the intended epic. To enable
+  automatic repair on issue open, copy this skill's `hierarchy-repair.yml` into
+  `.github/workflows/hierarchy-repair.yml` (GitHub Actions does not trigger `issues: [opened]`
+  for issues opened with a workflow's own `GITHUB_TOKEN`; pass `--parent <n>` there or let the
+  nightly report surface them).
 - Write access, which `spec.auto`'s `sub-issue` asks of a sub-issue's author: GitHub's
   collaborator permission, `gh api 'repos/{owner}/{repo}/collaborators/<login>/permission' --jq .permission`,
   is `admin`, `maintain` or `write`. It covers access through a team, which an issue's

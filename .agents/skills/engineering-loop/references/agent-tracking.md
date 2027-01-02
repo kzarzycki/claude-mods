@@ -18,13 +18,20 @@ Each exits 0 done, 1 refused with the reason.
 ## The session link
 
 A run names its session by the first of `LOOP_SESSION_URL`, `OMNIGENT_SESSION_URL` and `OMNIGENT_SESSION_LINK` that
-holds a `<server>/c/<id>` link (an http(s) scheme, a host, a port that parses, no query, credentials or fragment);
+holds a `<server>/c/<id>` link (an http(s) scheme, a host, a port that parses, no query, credentials or fragment)
+or the hostless `/c/<id>`;
 never `OMNIGENT_RUNNER_PRIMARY_SESSION_ID`, which names a manager when the lead runs under one. A run with no link
 writes and reads no session, and nothing refuses it, so a project that does not use sessions changes nothing.
 
 A claim is this run's when **any** of the three holds the claim's link, a trailing slash ignored on both sides, and the
 run then writes that link (#5118): a runner's own `OMNIGENT_SESSION_URL` would otherwise win over the
 `OMNIGENT_SESSION_LINK` a lead sets, and refuse the lead its own claim.
+
+On a repository the forge does not say is private, a link to a private host (loopback, RFC 1918 or tailnet address,
+a private zone such as `.ts.net`, `.local` or `.internal`, a bare host name) is posted as `/c/<id>`, with no server:
+in `Session:`, `From:`, `Owner:` and the `Session` field (#5739). That form is the same session to every check here.
+The same holds for any link written by hand, a PR body's `Impl:` line and a report included; the driver writes a lead's
+brief that way (#5741).
 
 ## Claims
 
@@ -70,6 +77,6 @@ the record arms its own wake for it (lead.md, Waiting), and past it asks on the 
 ## The `Impl:` line
 
 A PR body ends with `Impl: <harness>/<model>/<effort>`, the signature of the agent that did most of the work, its
-`· Session: <link>` part included for a lead (lead.md step 3). It is a convention: the gatekeeper reads its harness to
+`· Session: <link>` part included for a lead (lead.md step 3; hostless as The session link says). It is a convention: the gatekeeper reads its harness to
 tell the author's family from the verifier's, and reads the line as a loop trail under `land.require_trail: false`, but no
 check refuses a PR for its form.

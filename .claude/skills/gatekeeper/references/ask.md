@@ -17,7 +17,7 @@ uv run ask.py session
 `open`, `close` and `list` print JSON. `check` closes every ask that is over, prints `{"closed": [...], "open": [...]}`
 and exits 3 while one is still open. A refusal exits 1.
 `card` prints a question card's `{"status": ...}` as an adapter reads it, for `approve --question-id`; `unchecked` with a
-built-in store, which holds no card. `session` prints whether an agent session of an installed adapter's runner runs
+built-in store, which holds no card, and an approval counts all the same: none needs an adapter, a card or an id. `session` prints whether an agent session of an installed adapter's runner runs
 this process, so an approval's record can say so.
 `list --adapter` prints only what an adapter holds, `[]` with a built-in store.
 `--repo` uses that repo's GitHub store from anywhere, for a script with no checkout of it, such as a dashboard; a done

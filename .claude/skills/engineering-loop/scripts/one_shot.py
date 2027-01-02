@@ -387,6 +387,7 @@ def verdict(
         f"VERDICT: {counts['blocker']} blocker, {counts['major']} major, {counts['minor']} minor",
         f"SATISFIED: {'yes' if satisfied else 'no'}",
         f"Risk: {review.get('risk', 'high — not rated by the review')}",
+        *([f"Door: {review['door']}"] if review.get("door") else []),
     ]
     return "\n".join(lines) + "\n", None
 

@@ -15,7 +15,8 @@ independent rerun of the head's selection on its tree (default false at every le
 record of `local-ci --record --rerun` on origin that an app pushed (a CI run on the head) or that a verifier pass on
 the head names on a `Rerun: <record commit>` line (a fresh session the verifier started), never the worker's own
 record (rerun_gap).
-`spec.auto` as a list approves by policy, with no record or label, the spec of an issue of each kind it names:
+A `spec` value (policy-keys.md, The `spec` value; `spec.auto` below is its legacy spelling, `true` for `auto`) that
+is a list approves by policy, with no record or label, the spec of an issue of each kind it names:
 `bug`, labelled a bug; `follow-up`, carrying a `Found while #<n>` line in its body (a follow-up an agent raised);
 `sub-issue`, a native sub-issue of an epic with the owner's current spec record and `approved:spec`, opened by an
 account GitHub's collaborator permission gives admin, maintain or write. A high-risk one is still built; its merge

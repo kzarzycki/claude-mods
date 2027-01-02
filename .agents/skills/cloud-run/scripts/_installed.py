@@ -33,37 +33,44 @@ def first(folders: Iterable[Path]) -> Path | None:
     return next((folder / "scripts" for folder in folders if usable(folder)), None)
 
 
-def in_tree(skill: str) -> Path | None:
-    """The scripts folder of `skill` in the tree this file sits in, else None. The tree is: the sibling skill folders
-    (APM's one skills directory, a user-level one), the skills of the plugins beside this one's (a git checkout of the
-    pack, a marketplace Claude Code loads in place, APM's `.agents/plugins/`), the native plugins APM deployed to the
-    project's `.agents/plugins/`, and, in a Claude Code plugin cache entry (`<marketplace>/<plugin>/<version>/`), the
-    newest version of each other plugin of its own marketplace."""
+def in_tree_folders(skill: str = "*") -> list[Path]:
+    """Every folder matching `skill` in the tree this file sits in, in search order."""
     # ponytail: the layouts APM and Claude Code use; a host with another adds its glob here.
     own = Path(__file__).resolve().parents[1]
     plugin = own.parent.parent
     root = plugin.parent
     folders = [
-        own.parent / skill,
+        *(sorted(own.parent.glob(skill)) if "*" in skill else [own.parent / skill]),
         *sorted(root.glob(f"[!.]*/skills/{skill}")),
         *sorted(root.glob(f".agents/plugins/*/skills/{skill}")),
     ]
     # a cache entry is a plugin version with no marketplace at its root: its marketplace is the folder above the plugin
     if (plugin / PLUGIN).is_file() and not (root / MARKETPLACE).is_file():
         folders += newest(root.parent.glob(f"[!.]*/[!.]*/skills/{skill}"))
-    return first(folders)
+    return folders
+
+
+def in_tree(skill: str) -> Path | None:
+    """The scripts folder of `skill` in the tree this file sits in, else None. The tree is: the sibling skill folders
+    (APM's one skills directory, a user-level one), the skills of the plugins beside this one's (a git checkout of the
+    pack, a marketplace Claude Code loads in place, APM's `.agents/plugins/`), the native plugins APM deployed to the
+    project's `.agents/plugins/`, and, in a Claude Code plugin cache entry (`<marketplace>/<plugin>/<version>/`), the
+    newest version of each other plugin of its own marketplace."""
+    return first(in_tree_folders(skill))
+
+
+def cached_folders(skill: str = "*") -> list[Path]:
+    """Every folder matching `skill` in Claude Code's plugin cache under the home directory
+    (`<marketplace>/<plugin>/<version>/`), newest first."""
+    return newest(
+        (Path.home() / ".claude" / "plugins" / "cache").glob(f"[!.]*/[!.]*/[!.]*/skills/{skill}")
+    )
 
 
 def cached(skill: str) -> Path | None:
     """The scripts folder of the newest version of `skill` in Claude Code's plugin cache under the home directory
     (`<marketplace>/<plugin>/<version>/`) that no update has orphaned, else None."""
-    return first(
-        newest(
-            (Path.home() / ".claude" / "plugins" / "cache").glob(
-                f"[!.]*/[!.]*/[!.]*/skills/{skill}"
-            )
-        )
-    )
+    return first(cached_folders(skill))
 
 
 def found(skill: str) -> Path | None:

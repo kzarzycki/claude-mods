@@ -56,10 +56,14 @@ never worked around.
 
 [references/verbs-lint-issue.md](references/verbs-lint-issue.md), with `issue_lint` at the gate.
 
+## `lint-pr`
+
+[references/verbs-lint-pr.md](references/verbs-lint-pr.md), with `pr_lint` at the gate.
+
 ## Reverts, approvals and the spec's identity
 
-[references/verbs-approvals.md](references/verbs-approvals.md). Only people approve: an agent records a person's word,
-never its own judgment.
+[references/verbs-approvals.md](references/verbs-approvals.md). An approval is the owner's word, for one change or in
+advance for many: an agent records it with what it rests on, never on its own judgment.
 
 ## The policy block and its rules
 

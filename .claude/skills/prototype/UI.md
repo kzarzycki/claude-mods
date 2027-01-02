@@ -5,7 +5,8 @@ Several radically different variations of one screen on a single route, switched
 ## Where the variants live
 
 - **Existing page (default).** Render the variants on the page's existing route behind `?variant=`, keeping its data fetching, params and auth; only the rendered subtree swaps. This also covers something new that would naturally live inside an existing page (a dashboard section, a settings card, a step in a flow): mount the variants inside the host. Variants judged in a vacuum all look fine; a real header, sidebar, data and density expose design problems.
-- **New page (last resort).** Only when nothing existing could host it: add a throwaway route following the project's routing convention, with `prototype` in its path or filename, and the same `?variant=` switch.
+- **Board.** Several screens or a whole flow, or a page to share for comments: [BOARD.md](BOARD.md) replaces the rest of this file.
+- **New page (last resort).** Only when nothing existing could host one screen: add a throwaway route following the project's routing convention, with `prototype` in its path or filename, and the same `?variant=` switch.
 
 ## Build
 

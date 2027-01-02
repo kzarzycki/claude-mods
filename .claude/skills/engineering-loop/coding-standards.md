@@ -20,6 +20,39 @@ second occurrence of a mistake; a line that would not change behaviour goes.
 - Property tests co-locate beside the module's tests so `checks.changed` selects only PBTs covering changed code; keep PR
   properties deterministic (`pr` profile) under `timeouts.test_budget`, mark heavy stateful PBTs Nightly-only
   (`@pytest.mark.slow` or stack equivalent), and commit every shrunk counterexample as a permanent regression test.
+- Offline unit and integration test fixtures MUST isolate host state so tests never inherit developer or host machine
+  configuration: set `HOME` and cache/config dirs (`XDG_CACHE_HOME`, `XDG_CONFIG_HOME`) to a temp directory so user files
+  and repo/pack caches (e.g. `~/.agents/loop.yml`, `~/.cache/...`) cannot leak in; clear all inherited `GIT_*` env vars
+  (repo selectors like `GIT_DIR` / `GIT_WORK_TREE` and config injectors like `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`,
+  `GIT_CONFIG_VALUE_*`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG`) before setting `GIT_CONFIG_GLOBAL=/dev/null` (or a fixture
+  config), `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_SYSTEM=/dev/null`, an empty `GIT_TEMPLATE_DIR`, `GIT_CEILING_DIRECTORIES`
+  (or `chdir` to `tmp_path`), and `GIT_TERMINAL_PROMPT=0` so host or checkout-local signing/hooks cannot fire — Git tests
+  must initialize and run inside a separate temporary repository under `tmp_path` rather than the developer checkout; and
+  restrict `PATH` to required stubs/binaries so host CLIs (e.g. `adb`, local tools) cannot leak in. Minimal pytest fixture:
+
+  ```python
+  @pytest.fixture
+  def isolated_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+      home = tmp_path / "home"
+      home.mkdir()
+      empty_templates = tmp_path / "git-templates"
+      (empty_templates / "hooks").mkdir(parents=True)
+      for key in list(os.environ):
+          if key.startswith("GIT_"):
+              monkeypatch.delenv(key, raising=False)
+      monkeypatch.setenv("HOME", str(home))
+      monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
+      monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+      monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+      monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+      monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+      monkeypatch.setenv("GIT_TEMPLATE_DIR", str(empty_templates))
+      monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+      monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+      monkeypatch.setenv("PATH", str(tmp_path / "bin"))  # add only needed stubs/tools
+      monkeypatch.chdir(tmp_path)
+      return home
+  ```
 - Evidence is by kind: a UI change gets one e2e test that fails if the feature breaks,
   plus a link to see it; a data change gets counts and timings from a real run in the
   commit and PR body; any other kind gets what `.agents/loop.md` § Proof on a branch names.

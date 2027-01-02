@@ -30,6 +30,7 @@ checkout, read the label names and the tracker settings through the `gatekeeper`
   its `batch_sha256` and markers (`github`), or writes the manifest as numbered ticket files
   (`local`). Run `github` whenever github.md's Publish an issue batch starts from a manifest; it
   is stdlib only, reads no policy and calls no tracker.
+- `scripts/hierarchy_repair.py` and [hierarchy-repair.yml](hierarchy-repair.yml) repair missing native parent links on newly opened issues (`Part of #<n>` or active triage-inbox parent issue with rollover before 100 total sub-issues), never refusing creation.
 - `scripts/_installed.py` is the one lookup these scripts use to find a skill another package ships; read it to add a host layout.
 
 [local.md](local.md) is the realization for a project that keeps tickets as local files: read it

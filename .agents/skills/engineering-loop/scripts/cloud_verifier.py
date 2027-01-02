@@ -873,18 +873,36 @@ def set_aside(stale: str) -> str:
     )
 
 
+class _CheckedList(list):
+    valid: bool = True
+
+
+class _CheckedSet(set):
+    valid: bool = True
+
+
 def earlier_codex_pass(
-    reviews: list[dict], comments: list[dict], head: str, logins: Iterable[str] = ()
+    reviews: list[dict],
+    comments: list[dict],
+    head: str,
+    logins: Iterable[str] = (),
+    *,
+    allow_evidence_reverify: bool = True,
 ) -> tuple[str, str] | None:
     """The (family, pass) of a Codex verifier pass already posted on `head`, else None, by gatekeeper's one predicate
     (verifier_pass.py, the same rules as its `passes()`: the heading first, a trusted author) so a review that only
     quotes a verdict is none (#2870, #3003)."""
-    return verifier_pass.earlier_codex_pass(reviews, comments, head, logins, can_write)
+    if allow_evidence_reverify:
+        return verifier_pass.earlier_codex_pass(reviews, comments, head, logins, can_write)
+    return verifier_pass.earlier_codex_pass(
+        reviews, comments, head, logins, can_write, allow_evidence_reverify=False
+    )
 
 
 def pass_history(pr: int) -> tuple[list[dict], list[dict]]:
-    """The PR's reviews and issue comments through REST, as lists (anything else answers as none)."""
-    both = []
+    """The PR's reviews and issue comments through REST, as lists (marking blank or non-JSON responses invalid so
+    the evidence-only exception cannot fire on incomplete history)."""
+    both: list[list[dict]] = []
     for path in ("pulls", "issues"):
         got = run(
             "gh",
@@ -892,7 +910,14 @@ def pass_history(pr: int) -> tuple[list[dict], list[dict]]:
             "--paginate",
             f"repos/{{owner}}/{{repo}}/{path}/{pr}/{'reviews' if path == 'pulls' else 'comments'}",
         ).stdout
-        both.append(json_arrays(got))
+        try:
+            parsed = verifier_pass.parse_json_arrays(got)
+            items = _CheckedList(item for item in parsed if isinstance(item, dict))
+            items.valid = True
+        except (ValueError, TypeError):
+            items = _CheckedList(json_arrays(got))
+            items.valid = False
+        both.append(items)
     return both[0], both[1]
 
 
@@ -910,15 +935,26 @@ def can_write(login: str) -> bool:
 
 
 def pass_logins(pr: int) -> set[str]:
-    """The PR's author and the account running this: the logins whose Codex pass counts beside a writer's. One GitHub
-    can't answer is no login, which only narrows what counts."""
-    found = set()
-    for path, owner in ((f"repos/{{owner}}/{{repo}}/pulls/{pr}", "user"), ("user", None)):
-        try:
-            got = json.loads(run("gh", "api", path).stdout)
-            found.add((got[owner] if owner else got)["login"])
-        except (Refused, ValueError, KeyError, TypeError):
-            pass
+    """The PR's author and the account running this: the logins whose Codex pass counts beside a writer's. Marks a
+    missing or empty PR author login invalid so the evidence-only exception fails closed."""
+    found = _CheckedSet()
+    try:
+        pull = json.loads(run("gh", "api", f"repos/{{owner}}/{{repo}}/pulls/{pr}").stdout)
+        author = verifier_pass.pr_author_login(pull)
+    except (Refused, ValueError, KeyError, TypeError):
+        author = None
+    if author:
+        found.add(author)
+        found.valid = True
+    else:
+        found.valid = False
+    try:
+        me = json.loads(run("gh", "api", "user").stdout)
+        login = me.get("login") if isinstance(me, dict) else None
+        if isinstance(login, str) and login.strip():
+            found.add(login)
+    except (Refused, ValueError, KeyError, TypeError):
+        pass
     return found
 
 
@@ -936,10 +972,23 @@ def require_budget(brief: str) -> None:
 
 def refuse_repeat_codex_pass(pr: int, head: str) -> None:
     """The one place every Codex route (`verify`, `thread`) refuses a second pass on `head`, naming the first."""
-    if again := earlier_codex_pass(*pass_history(pr), head, pass_logins(pr)):
+    reviews, comments = pass_history(pr)
+    logins = pass_logins(pr)
+    allow_reverify = (
+        getattr(reviews, "valid", True)
+        and getattr(comments, "valid", True)
+        and getattr(logins, "valid", True)
+    )
+    again = (
+        earlier_codex_pass(reviews, comments, head, logins)
+        if allow_reverify
+        else earlier_codex_pass(reviews, comments, head, logins, allow_evidence_reverify=False)
+    )
+    if again:
         raise Refused(
             f"PR #{pr} head {head[:12]} already has a Codex verifier pass ({again[0]}, pass {again[1]}): a second pass on"
-            " an unchanged head repeats it. Push a fix and verify the new head, or use another route"
+            " an unchanged head repeats it. Push a fix and verify the new head, post new evidence after a SATISFIED: no"
+            " verdict, or use another route"
         )
 
 
@@ -1223,9 +1272,9 @@ def relay_exec(cmd: list[str], brief: str, keep: Path | None = None) -> int:
         threads.append(
             threading.Thread(target=relay, args=(child.stderr, sys.stderr, None), daemon=True)
         )
+    RELAYED[0] = RAN[0] = ""
     for thread in threads:
         thread.start()
-    RELAYED[0] = RAN[0] = ""
     code = child.wait()
     # a background descendant of the CLI can hold the pipe open long after it exits: wait only briefly for the tail
     for thread in threads:
@@ -1503,6 +1552,7 @@ def review(
     # an earlier pass's file is not this pass's answer: one counts only when this pass wrote it
     before = {p: written(p) for p in (report, question) if p}
     code, wrote, stuck, started, ended, ran = 1, {}, "", None, None, ""
+    RELAYED[0] = RAN[0] = ""
     try:
         started = time.time()
         code = (
@@ -1583,7 +1633,7 @@ def review(
 
 # the lines a reader of the comment needs in view: the verdict, as omnigent_agent.py's verdict_outcome reads them
 VERDICT_LINES = re.compile(
-    r"^(?:Head|VERDICT|SATISFIED|Risk|Logic change|Behaviour change):.*$", re.MULTILINE
+    r"^(?:Head|VERDICT|SATISFIED|Risk|Door|Logic change|Behaviour change):.*$", re.MULTILINE
 )
 
 

@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
@@ -260,16 +261,67 @@ def open_ask(store: OmnigentStore, args: Any) -> Ask:
     }
 
 
+MAX_LINEAGE_SESSIONS = 16
+
+
+def _card_status_for(og: Any, sid: str, card: str) -> str:
+    found = og.call("GET", f"/v1/sessions/{sid}/questions/{card}")
+    status = "resolved_by_session" if found.get("resolved_by") else found.get("status")
+    return str(status or "unknown")
+
+
 def card_status(og: Any, card: str) -> dict[str, str]:
-    """The status of a card the running session posted: `answered` only when the owner answered it themselves."""
-    sid = own_session()
-    if not sid:
+    """The status of a card this session or an ancestor posted: `answered` only when the owner answered it themselves."""
+    override = os.environ.get("OMNIGENT_QUESTION_SESSION_ID", "").strip()
+    own = own_session()
+    primary = os.environ.get("OMNIGENT_RUNNER_PRIMARY_SESSION_ID", "").strip()
+    if not override and not own:
         raise LookupError(
             "no running session is named, and a card is read from the one that posted it"
         )
-    found = og.call("GET", f"/v1/sessions/{sid}/questions/{card}")
-    status = "resolved_by_session" if found.get("resolved_by") else found.get("status")
-    return {"status": str(status or "unknown")}
+
+    queue: deque[str] = deque()
+    seen: set[str] = set()
+
+    def enqueue(candidate: Any) -> None:
+        cid = str(candidate).strip() if candidate else ""
+        if cid and cid not in seen:
+            seen.add(cid)
+            queue.append(cid)
+
+    enqueue(override)
+    enqueue(own)
+
+    first_sid = queue[0]
+    first_error: Exception | None = None
+    visited = 0
+
+    while queue and visited < MAX_LINEAGE_SESSIONS:
+        sid = queue.popleft()
+        visited += 1
+        try:
+            status = _card_status_for(og, sid, card)
+        except Exception as exc:  # noqa: BLE001 - ancestor lookup errors should not abort the walk
+            if sid == first_sid and first_error is None:
+                first_error = exc
+        else:
+            if status != "unknown":
+                return {"status": status}
+
+        try:
+            info = og.info(sid)
+        except Exception:  # noqa: BLE001 - ancestor info errors (e.g. 403/404) should not abort the walk
+            info = None
+        if isinstance(info, dict):
+            enqueue(info.get("parent_session_id"))
+            labels = info.get("labels")
+            if isinstance(labels, dict):
+                enqueue(labels.get("omnigent.created_by_session_id"))
+        enqueue(primary)
+
+    if first_error is not None and visited == 1:
+        raise first_error
+    return {"status": "unknown"}
 
 
 def running() -> dict[str, Any]:

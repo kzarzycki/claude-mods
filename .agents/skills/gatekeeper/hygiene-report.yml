@@ -1,0 +1,56 @@
+# Pack template: copy to .github/workflows/hygiene-report.yml in adopting repositories (#5777, #5778).
+# Runs the deterministic nightly backlog & PR hygiene report; updates `hygiene.report_issue` in place
+# when configured in `.gatekeeper.yml` and publishes the report to the job summary.
+name: hygiene report
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      measurements_file:
+        description: "Optional path to measurements JSON file (defaults to .agents/hygiene-measurements.json when present)"
+        required: false
+        default: ".agents/hygiene-measurements.json"
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  checks: read
+  statuses: read
+
+concurrency:
+  group: hygiene-report
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Generate nightly hygiene report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEASUREMENTS_FILE: ${{ inputs.measurements_file || '.agents/hygiene-measurements.json' }}
+        run: |
+          for dir in gatekeeper/skills/gatekeeper .agents/skills/gatekeeper .claude/skills/gatekeeper; do
+            if [ -f "$dir/scripts/hygiene_report.py" ]; then
+              rc=0
+              if [ -n "$MEASUREMENTS_FILE" ] && [ -f "$MEASUREMENTS_FILE" ]; then
+                uv run "$dir/scripts/hygiene_report.py" --out hygiene-report.md --wake --measurements "$MEASUREMENTS_FILE" || rc=$?
+              else
+                uv run "$dir/scripts/hygiene_report.py" --out hygiene-report.md --wake || rc=$?
+              fi
+              if [ -f hygiene-report.md ]; then
+                cat hygiene-report.md >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit "$rc"
+            fi
+          done
+          echo "::warning title=hygiene report::hygiene_report.py not found in checkout"

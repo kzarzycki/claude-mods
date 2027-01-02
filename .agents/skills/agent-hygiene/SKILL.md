@@ -89,7 +89,7 @@ A round outside a schedule (a low disk, a pty pool near its limit) is the same s
     checkout's copy at the same path; a `.terraform/`; an ignored directory holding no file (only empty directories); `.apm-local/`; a `.claude/settings.local.json`
     holding only the cloud-environment pin (`remote.defaultEnvironmentId`); anything under
     `logs/`, `tmp/` or `.bootstrap-state/`; or what `apm.lock.yaml` lists as deployed by
-    `apm install`. `git worktree remove` deletes ignored files, so a `.env`, a hand-written
+    `apm install` (in a folder it deploys to, each other file is judged by this same list). `git worktree remove` deletes ignored files, so a `.env`, a hand-written
     skill or a nested worktree keeps the worktree; a clone SwiftPM keeps under
     `.build/checkouts/` does not.
 

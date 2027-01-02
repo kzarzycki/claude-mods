@@ -542,7 +542,7 @@ def worktrees(run, found, dev, procs, asks):
         if changes := [line for line in kept if not line.startswith('!! ')]:
             why.append(f'not clean: {", ".join(changes)}')
         # `git worktree remove` deletes ignored files: kept are those neither disposable nor APM payload
-        if ignored := [p for line in kept if line.startswith('!! ') for p in not_payload(path, line[3:], deployed)]:
+        if ignored := [p for line in kept if line.startswith('!! ') for p in not_payload(path, line[3:], deployed, root)]:
             why.append(f'ignored files that may not rebuild: {", ".join(ignored)}')
         if nested:
             why.append('another checkout is inside it')  # even under an ignored build/, which disposable() passes
@@ -717,9 +717,9 @@ def apm_deployed(checkout):
     return deployed
 
 
-def not_payload(checkout, entry, deployed):
+def not_payload(checkout, entry, deployed, main=None):
     """What under an ignored entry `apm install` does not deploy (neither listed in the lockfile nor in a
-    listed directory): the entry itself when none of it is, else those files."""
+    listed directory) and disposable() does not pass: the entry itself when none of it is, else those files."""
     top = checkout / entry
     try:
         files = [top] if not deployed or top.is_symlink() or not top.is_dir() else [
@@ -728,7 +728,7 @@ def not_payload(checkout, entry, deployed):
         return [entry]
     rels = [f.relative_to(checkout) for f in files]
     rest = [rel.as_posix() for rel in rels if not any(p.as_posix() in deployed for p in [rel, *rel.parents][:-1])
-            and not (rel.as_posix().endswith('.claude/settings.local.json') and pin_only(checkout / rel))]  # as disposable() does
+            and not disposable('!! ' + rel.as_posix(), checkout, main)]
     target = entry.rstrip('/')  # an APM target such as .claude/skills/: name each file apm doesn't own in it
     apm = any(d == target or d.startswith(target + '/') for d in deployed)
     return [entry] if rest and len(rest) == len(rels) and not apm else rest
@@ -921,6 +921,54 @@ def tree_state(path):
     return newest, size
 
 
+def rmtree_owned(path):
+    """Remove a directory tree owned by the current UID, restoring owner rwx on failing owned paths and parents."""
+    uid = os.getuid()
+    top = os.path.realpath(path)
+
+    def restore(target):
+        if not target:
+            return False
+        real = os.path.realpath(target)
+        if real != top and not real.startswith(top + os.sep):
+            return False
+        try:
+            info = os.lstat(target)
+        except OSError:
+            return False
+        mode = stat.S_IMODE(info.st_mode)
+        if info.st_uid == uid and not stat.S_ISLNK(info.st_mode) and (mode & stat.S_IRWXU) != stat.S_IRWXU:
+            os.chmod(target, mode | stat.S_IRWXU)
+            return True
+        return False
+
+    def onexc(func, failing, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        try:
+            info = os.lstat(failing)
+        except OSError:
+            raise exc
+        if info.st_uid != uid:
+            raise exc
+        changed = restore(os.path.dirname(failing))
+        changed = restore(failing) or changed
+        if not changed:
+            raise exc
+        if not stat.S_ISLNK(info.st_mode) and (func in (os.open, os.scandir, os.listdir) or stat.S_ISDIR(info.st_mode)):
+            real = os.path.realpath(failing)
+            if real != top and not real.startswith(top + os.sep):
+                raise exc
+            rmtree_owned(failing)
+        else:
+            func(failing)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=onexc)
+    else:
+        shutil.rmtree(path, onerror=lambda func, failing, exc_info: onexc(func, failing, exc_info[1]))
+
+
 def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=TEST_IDLE_HOURS):
     """Directories this user owns directly under the temp folders that no process holds and nothing changed in for more
     than idle_days (test_idle_hours for one named by a TEST_PREFIXES prefix): removed, each with its size. Kept and
@@ -952,7 +1000,7 @@ def temp_dirs(run, procs, roots=None, idle_days=TEMP_IDLE_DAYS, test_idle_hours=
                 run.say(f'would remove tmp {path}: {size / GB:.2f} GB')
             else:
                 try:
-                    shutil.rmtree(path)
+                    rmtree_owned(path)
                 except OSError as error:
                     if refused_by_macos(root, path, error):
                         run.say(f'skip tmp {path}: macOS protects it ({error})')

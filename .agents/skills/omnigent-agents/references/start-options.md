@@ -18,6 +18,8 @@ A claude-cloud child takes `auto` or `bypassPermissions`, sent as the session cr
 named mode gives `auto`, since in the cloud `auto` still prompts and a child never gets more than its starter.
 With neither, `start` sends no mode and the host's agent default applies. A variable naming any other mode
 is not applied to it, and `start` says so on stderr. `start` refuses a flag naming any other mode for it.
+Another cloud harness's child (`agy-cloud`) takes no mode, from the flag (refused), the variable or the starter,
+since the server answers HTTP 400 to bypass for an agent whose definition declares no default that skips approval.
 Omnigent hands bypass on only from a session that runs in it itself and answers any other creator's
 bypass request with HTTP 400, which `start` reports as the create's failure. Either way `start` prints the mode
 the session got, read back from its record (`session <id>: permission mode <mode>`, `unknown` when
@@ -103,7 +105,8 @@ runs in, read at runtime (Codex's rollout, Claude Code's `$CLAUDE_EFFORT` and tr
 however the session started. It reads the session's Omnigent record first (`llm_model` once the harness has
 reported it, and `reasoning_effort`), since a Codex child's rollout sits under a private `CODEX_HOME`. The
 `AGENT_SIGNATURE=` line `start` puts atop a brief names the model the server took for the session (its
-`model_override`, `?` for the harness default), never the id asked for. A lead's line ends `· Session: <its link>`, so the
+`model_override`, `?` for the harness default), never the id asked for. A lead's line ends `· Session: <its link>` (`/c/<id>`, with no server, where the host is private and GitHub does not say the
+workspace's repository is private, #5741), so the
 `Impl:` line it copies into its PR body names its session (#2825), a convention nothing gates on (#4679).
 
 **Permission prompts.** An agent's workspace is the directory it was started in, so its

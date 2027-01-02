@@ -152,10 +152,21 @@ validated from `origin/<base>` (else the default branch), never the working tree
 it is judged by; the working tree's copy only with `working_tree=True` (a pre-commit check, `check setup`) or with no such
 ref. Each start prints `model: <id> (from flag|setup|machine|repo|checkout|harness), effort: ...` on
 stderr, beside a verifier's harness and `Harnesses:` lines; the brief's
-`AGENT_SIGNATURE` still names the model and effort the server recorded. `start` refuses a model the agent's harness doesn't
-list on the host the child runs on (`GET /v1/hosts/<host>/harnesses/<harness>/model-options`: each row's `id` and `model`, so
-`sonnet` and `claude-sonnet-5-5` both pass), naming the ids it does, refuses a Codex model (`gpt-<generation>-<tier>`) when
-the list has a newer generation, naming it (`--allow-older-model` for a deliberate pin), and one it can't check because the
-list doesn't load (an ACP harness has no host list: `start` passes the id on, saying so): Omnigent launches an unlisted id on
-the harness default with no error. A launch that fails on capacity (`server_overloaded`, a rate limit) is retried later
-with backoff on the same model, never on another, which would leave the work on a model nobody chose.
+`AGENT_SIGNATURE` still names the model and effort the server recorded. `start` enforces a cross-harness family guard
+pre-launch: a model from another vendor family (`claude` including `opus`/`sonnet`/`haiku`/`fable`, `gemini`, `codex`)
+is refused before creating a session or VM, even when the host exposes no model list. Without `--model`, a role's
+configured default model is used only when it is compatible with the target harness and (when a target catalog is
+available) listed there; otherwise `start` walks the role's `fallback` entries for that harness and then matching
+`cloud.pools` defaults, skipping entries with no usable model ID. If no compatible, available model ID is found from the
+role default, fallbacks, or pool (including when another role configures an incompatible model or a matching fallback
+omits `model`), `start` fails fast pre-launch naming `--model`. Explicit `--model` is always validated strictly with no
+fallback. `start` refuses a model the agent's harness doesn't list on the host the child runs on
+(`GET /v1/hosts/<host>/harnesses/<harness>/model-options`: each row's `id` and `model`, so `sonnet` and
+`claude-sonnet-5-5` both pass), naming the ids it does, refuses a Codex model (`gpt-<generation>-<tier>`) when the list
+has a newer generation, naming it (`--allow-older-model` for a deliberate pin), and refuses one it can't check because
+the list doesn't load. When `model-options` is unsupported (HTTP 501, e.g. ACP harnesses such as `agy-cloud`), `start`
+checks the selected host's `/v1/hosts` harness catalog first and falls back to the server agent record only when the
+selected host has no list for that harness; only when neither exposes a list does `start` pass a family-compatible id on
+unchecked, saying so: Omnigent launches an unlisted id on the harness default with no error. A launch that fails on
+capacity (`server_overloaded`, a rate limit) is retried later with backoff on the same model, never on another, which
+would leave the work on a model nobody chose.

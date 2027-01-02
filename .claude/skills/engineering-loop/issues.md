@@ -93,6 +93,27 @@ The loop's own renames need no line: `bug`, `enhancement`, `chore` and `document
 become their `kind:` names, and a listed component's or extra category's
 bare name becomes its label. A line stays harmless once its old name is gone.
 
+## Titles
+
+Every title is imperative: it names the change to make, so a reader knows it without the labels. Write
+`<area>: <Verb> ...`, `<Verb> ...`, or `Exx-yy · <Verb> ...` where tickets are numbered.
+
+- A bug opens with a repair verb (`Fix`, `Stop`, `Prevent`, `Avoid`, `Clear`, `Drop`) and names the symptom or its
+  trigger, not a guess at the implementation.
+- An enhancement, chore, doc or epic opens with a build or change verb (`Add`, `Support`, `Enable`, `Remove`, `Move`,
+  `Migrate`, `Document`, `Update`, `Replace`, `Require`, `Split`, `Rename`).
+- No bare declarative present-tense title: it can't be told whether it says what is broken or what should be true.
+
+| Bad | Good |
+|---|---|
+| `android: background socket stays open while hidden` | `android: stop the background socket staying open while hidden` |
+| `ci: nightly shard hangs when a test worker dies` | `ci: fix the nightly shard hang when a test worker dies` |
+| `A passed check is not run again` | `Skip a check that already passed` |
+| `android: push notifications arrive while the app is closed` | `android: add push notifications while the app is closed` |
+
+The titles the loop files itself (`Flaky: ...`, `Nightly red ...`) are exempt. `lint-issue` warns on a title that
+opens with no imperative verb (`INT-003`).
+
 ## Assignee
 
 The assignee says whose issue it is; who is working on it shows in its board column.
@@ -110,29 +131,24 @@ The assignee says whose issue it is; who is working on it shows in its board col
   stays.
 - Agents are never assignees, since the column, not the assignee, says which agent is on it.
 
-## Epics
+## Hierarchy: Goal -> Epic -> Issue
 
-An epic is an issue whose goal is an outcome the owner tracks; its work items are its
-native sub-issues. It carries the `epic` label next to its category, so a board view can
-filter for epics, and it closes when its outcome holds, that is when its sub-issues are
-done. Prefer converting an existing issue whose spec already states the outcome over
-filing a new one. Its stories are filed before its approval is asked for (lead.md,
-Spec). An epic lands as its sub-issues' PRs, one per sub-issue, each off
-main, with no epic or integration branch; a sub-issue whose work isn't usable yet lands
-unexposed, and the sub-issue that exposes it comes last (SKILL.md, Land small and soon).
-A slice's PR says `Closes #<its sub-issue>`: GitHub shows a PR in an issue's Development panel only for a closing
-keyword, so `Part of #<epic>` alone leaves the epic and the PR unlinked, and `check build` refuses a PR with no
-`Closes` of an open issue. The epic shows progress through its sub-issues and closes when the last one does. One issue is one PR: the merge closes the issue, and `check build` already refuses a second open PR for it, so more work gets its own sub-issue. A PR may close several issues, but one is the norm.
-Two levels only: a sub-issue never has sub-issues of its own, since the
-board's Parent issue field names only the direct parent and a grandchild would not show
-under its epic.
+The backlog uses a three-level outcome-oriented hierarchy (full operational procedure in [references/hygiene-routine.md](references/hygiene-routine.md)):
+
+- **Goal (`kind:goal` / native `Goal` type):** a concrete outcome + measure + end that closes when reached (and a recurring automated check keeps it true, handing ongoing ownership to a Standing Promise). Agents may open a `proposed` Goal and attach epics immediately while an owner confirms, edits, or merges it asynchronously.
+- **Standing Promise (`kind:promise` / native `Promise` type):** never ends; defines a limit/SLO + near-limit threshold + real measurement + turns-red condition and holds only work bringing it back or tightening it (never loosen a limit to make a red check pass). Because closed sub-issues count toward GitHub's 100-sub-issue ceiling, a Standing Promise holds **epics** from the start, never single-PR issues directly.
+- **Single charter for owning teams (#5781):** a Goal or Standing Promise issue holds `Owner team`, `Outcome`, `Measure`, `Limit`/`Target` (strict `<op> <number>[unit]`, e.g. `<= 200ms`, `>= 99.5%`, `== 0`), `Near-limit` (or `End`), `Ratchet` (`target` | `kept`), and `Decision boundary`, plus one in-place `## Lead state` resumption comment (no session IDs) — no second charter file is maintained. Unowned Goals/Promises are surfaced in the nightly report as `unowned` (never an error).
+- **Component (`area:` label):** a code area, never a Goal.
+- **Epic (`epic` / `kind:epic`):** an issue under a Goal or Standing Promise whose work items are its native sub-issues. Agents create epics freely. Prefer converting an existing issue whose spec already states the outcome over filing a new one. Its stories are filed before its approval is asked for (lead.md, Spec). An epic lands as its sub-issues' PRs, one per sub-issue, each off main, with no epic or integration branch; a sub-issue whose work isn't usable yet lands unexposed, and the sub-issue that exposes it comes last (SKILL.md, Land small and soon). A slice's PR says `Closes #<its sub-issue>`: GitHub shows a PR in an issue's Development panel only for a closing keyword, so `Part of #<epic>` alone leaves the epic and the PR unlinked, and `check build` refuses a PR with no `Closes` of an open issue. The epic shows progress through its sub-issues and closes when the last one does (never close a parent while children stay open). One issue is one PR: the merge closes the issue, and `check build` already refuses a second open PR for it, so more work gets its own sub-issue. A PR may close several issues, but one is the norm.
+
+Every non-root issue carries a native GitHub parent: set optionally via `issue.py create --parent <n>`, or repaired automatically on issue open by `hierarchy-repair.yml` (`Part of #<n>` -> native link, else active triage-inbox parent issue).
 
 ## Placing what a PR leaves unfixed
 
-The test is whether closing the spec's issue without it would be dishonest.
+The test is whether closing the spec's issue without it would be dishonest. **Small-finding rule:** open its own issue only when the finding needs its own PR; otherwise fix it in the current PR or note it inline.
 
 - **Within the issue's own acceptance:** the issue stays open, the PR says `Part of #n` and closes a new sub-issue of #n that holds the part done (`check build` refuses a PR with no `Closes`), and a comment on the issue names what remains (a comment, since an edit to the spec needs approving again).
-- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `loop:hold`, found outside the spec's diff): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Epics): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise it stands alone. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
+- **Outside it** (a ledger entry, or a bug, a flaky test or a problem only the owner can fix, `loop:hold`, found outside the spec's diff — only when it needs its own PR): a new issue stating problem, cause, fix, acceptance and a `Found while #n …` line. It is a native sub-issue of the originating issue's epic, or of the originating issue itself when that issue's own goal contains it and it has no parent, which makes it an epic (Hierarchy: Goal -> Epic -> Issue): the PR then says `Closes #<that issue>`, since an epic stays open until its sub-issues are done. Otherwise the repair workflow routes it to the active triage-inbox parent issue. Attached, it counts toward the epic's progress instead of starting a flat chain of follow-ups.
 - **Its cause is in another repo** (a shared skill, a tool, a project template): two issues. In the repo that owns the cause, a generic one: problem, cause, fix and acceptance, the case described so it holds anywhere; when that repo is more public than this one, it names none of this project's names, products, customers, tickets or links. Here, one for this project's side: what happened, the plan (adopting the fix, a workaround meanwhile), and a link to the generic issue. Links point from the less public repo to the more public one, never back.
 
 ## Board

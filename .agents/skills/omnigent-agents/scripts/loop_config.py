@@ -65,7 +65,7 @@ LOCAL_FILE = Path(".agents") / "loop.local.yml"
 # operational keys SCHEMA's `loop` names, LOOP_OPERATIONAL)
 POLICY_KEYS = (
     "spec", "levels", "loop", "land", "risk", "select", "timeouts", "breakglass", "bot", "incubating",
-    "signoff", "issue_lint", "tracker", "forge", "adapters", "plan", "policy", "checks", "mutate",
+    "signoff", "issue_lint", "pr_lint", "tracker", "forge", "adapters", "plan", "policy", "checks", "mutate",
     "verifier", "bot_lanes", "branches",
 )  # fmt: skip
 REPO_SLUG = re.compile(r"[\w.-]+/[\w.-]+")
@@ -578,6 +578,47 @@ def _auto(where: str, value: Any) -> str | None:
     )
 
 
+def _level_spec(where: str, value: Any) -> str | None:
+    """`risk.levels[].spec`: `auto`, `approval`, the legacy `policy`, or a list as `spec.auto` takes."""
+    if value in ("policy", "approval", "auto") or (
+        isinstance(value, list) and not _auto(where, value)
+    ):
+        return None
+    return f"{where}: {value!r} is not one of policy, approval, auto or a list of spec classes"
+
+
+def _spec_value(value: Any, where: str) -> Any:
+    """A `spec` value (`auto`, `approval` or a list) as `spec.auto` holds it."""
+    if isinstance(value, list):
+        return value
+    if value in ("auto", "approval"):
+        return value == "auto"
+    raise ConfigError(f"{where}: must be auto, approval or a list of spec classes, not {value!r}")
+
+
+def current_spec(data: dict[str, Any], where: str) -> dict[str, Any]:
+    """`data`, a parsed .gatekeeper.yml, with `spec: <value>` and `spec.default` read as `spec.auto`, in a `branches:`
+    entry too, as gatekeeper.py's current_spec reads them (#5711); both `auto` and `default` set is refused."""
+    data = dict(data)
+    value = data.get("spec")
+    if isinstance(value, (str, list)):
+        data["spec"] = {"auto": _spec_value(value, f"{where}: spec")}
+    elif isinstance(value, dict) and "default" in value:
+        if "auto" in value:
+            raise ConfigError(f"{where}: sets both spec.auto and spec.default: keep spec.default")
+        data["spec"] = {k: v for k, v in value.items() if k != "default"}
+        data["spec"]["auto"] = _spec_value(value["default"], f"{where}: spec.default")
+    branches = data.get("branches")
+    if isinstance(branches, dict):
+        data["branches"] = {
+            pattern: current_spec(entry, f"{where}: branches.{pattern}")
+            if isinstance(entry, dict)
+            else entry
+            for pattern, entry in branches.items()
+        }
+    return data
+
+
 BOT_WAIVABLE = ("issue", "evidence")
 
 
@@ -608,7 +649,7 @@ RISK_LEVEL = Required(
     name=_text,
     label=_text,
     when={"always": _bool, "labels": _strings, "paths": _strings, "verifier": _bool},
-    spec=("policy", "approval"),
+    spec=_level_spec,
     merge=("gates", "go", "approval"),
     rerun=_bool,
     # what reviews the level's merge (gatekeeper.py's REVIEWERS, #4754)
@@ -674,6 +715,22 @@ GATEKEEPER_SCHEMA: dict[str, Any] = {
         "public_repo_hygiene": _bool,
         "since": _text,
     },
+    "hygiene": {
+        "triage_inbox": _strings,
+        "triage_inbox_label": _text,
+        "goals": _strings,
+        "sub_issue_warn_at": _int,
+        "sub_issue_rollover_at": _int,
+        "stale_issue_days": _int,
+        "stale_draft_days": _int,
+        "report_issue": _int,
+        "measurements_file": _text,
+        "wake_command": _command,
+        "restart_command": _command,
+        "team_sessions": _text,
+        "teams": ("list", Required("name", "max_open_prs", name=_text, max_open_prs=_int)),
+    },
+    "pr_lint": {"mode": ("off", "warn", "enforce"), "exempt_bots": _strings},
     "bot_lanes": (
         "map",
         None,
@@ -795,7 +852,7 @@ def current_keys(data: dict[str, Any], where: str) -> dict[str, Any]:
     """`data`, the base's parsed policy, with each old key read under its current name, or dropped where it is no
     merge rule, one `ignored:` line each, as gatekeeper.py's current_keys reads it: a PR that bumps the pack across a
     rename can't change the base's copy. A key set under both its names is refused."""
-    data = dict(data)
+    data = current_spec(data, where)
 
     def holds(section: str, key: str) -> bool:
         return isinstance(data.get(section), dict) and key in data[section]
@@ -901,6 +958,7 @@ def validate_gatekeeper(data: Any, where: str, strict: bool = True) -> dict[str,
         raise ConfigError(f"{where}: must hold a map of sections, not {type(data).__name__}")
     if errors := old_spellings(data, where):
         raise ConfigError("\n".join(errors))
+    data = current_spec(data, where)
     for key, value in data.items():
         if key in OPERATIONAL_KEYS:
             errors.append(
