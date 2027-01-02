@@ -33,7 +33,7 @@ jobs:
         with:
           fetch-depth: 0 # the base and the merge base, on every event
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           cache: false
           install: false # listing the parts needs only mise and python3, which the runner has
@@ -75,7 +75,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # mise installs the pinned tools; each part is the same task agents run.
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
       # The hooks' tools, which setup:dev installs: gitleaks and actionlint are built from source, a minute or two uncached.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/pre-commit, key: "pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}" }
@@ -102,7 +102,7 @@ jobs:
         with:
           fetch-depth: 0 # the merge base of the change
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
       # The hooks' tools, which setup:dev installs: gitleaks and actionlint are built from source, a minute or two uncached.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: { path: ~/.cache/pre-commit, key: "pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}" }
@@ -124,7 +124,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
         with:
           cache: false
           install: false # ci:check needs only gh, which the runner has
